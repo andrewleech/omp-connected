@@ -114,7 +114,6 @@ const destDefaults: Handlers = {
   "transfer.dest.info": () => ({
     home: "/home/user",
     hostId: DEST_HOST,
-    acceptIncoming: true,
     allowedRoots: ["~"],
     hasHelper: true,
   }),
@@ -1512,7 +1511,6 @@ function infoOf(
   return () => ({
     home: `/home/${hostId}`,
     hostId,
-    acceptIncoming: true,
     allowedRoots: ["~"],
     hasHelper: true,
     ...fields,
@@ -1536,14 +1534,6 @@ describe("transfer-routes: hub-computed destinations", () => {
   test("lists the live hosts except the source and says why a host cannot receive", async () => {
     const env = setup({}, { routes: { destinationInfoTimeoutMs: 20 } });
     addHost(env, "user@host-b", {}, ["session.v1"]);
-    addHost(
-      env,
-      "user@host-c",
-      {
-        "transfer.dest.info": infoOf("user@host-c", { acceptIncoming: false }),
-      },
-      DEST_FEATURES,
-    );
     addHost(
       env,
       "user@host-d",
@@ -1575,49 +1565,36 @@ describe("transfer-routes: hub-computed destinations", () => {
         label: "user@host-b",
         available: false,
         reason: expect.stringContaining(TRANSFER_DEST_FEATURE),
-        acceptIncoming: false,
-      },
-      {
-        hostId: "user@host-c",
-        label: "user@host-c",
-        available: false,
-        reason: "incoming transfers are disabled on this host",
-        acceptIncoming: false,
       },
       {
         hostId: "user@host-d",
         label: "user@host-d",
         available: false,
         reason: expect.stringContaining("ompc-transfer-helper"),
-        acceptIncoming: true,
       },
       {
         hostId: "user@host-e",
         label: "user@host-e",
         available: false,
         reason: "the destination query failed on this host",
-        acceptIncoming: false,
       },
       {
         hostId: "user@host-f",
         label: "user@host-f",
         available: false,
         reason: expect.stringContaining("did not answer"),
-        acceptIncoming: false,
       },
       {
         hostId: "user@host-g",
         label: "user@host-g",
         available: false,
         reason: expect.stringContaining("invalid"),
-        acceptIncoming: false,
       },
       {
         hostId: DEST_HOST,
         label: DEST_HOST,
         available: true,
         home: "/home/user",
-        acceptIncoming: true,
       },
     ]);
     // The hub answered; the source session was not asked.
@@ -1656,7 +1633,6 @@ describe("transfer-routes: hub-computed destinations", () => {
             return {
               home: "/home/user",
               hostId: DEST_HOST,
-              acceptIncoming: true,
               allowedRoots: ["~"],
               hasHelper: true,
             };
@@ -2387,7 +2363,6 @@ describe("transfer-routes: destination list hardening", () => {
       label: "user@host-b",
       available: false,
       reason: "the host reported a different host id",
-      acceptIncoming: false,
     });
   });
 
@@ -2397,7 +2372,7 @@ describe("transfer-routes: destination list hardening", () => {
       env,
       "user@host-b",
       {
-        "transfer.dest.info": infoOf("user@host-b", { acceptIncoming: false }),
+        "transfer.dest.info": infoOf("user@host-b", { hasHelper: false }),
       },
       DEST_FEATURES,
     );

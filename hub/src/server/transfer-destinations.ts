@@ -2,8 +2,8 @@
 // hostId with at least one connected agent), except the source host. A host
 // can receive a transfer when one of its connected sessions advertises
 // `transfer.dest.v1`; the list asks that session for `transfer.dest.info`
-// (home directory, whether incoming transfers are accepted, whether the
-// helper is installed) and caches the answer for a short time, failures
+// (home directory, whether the helper is installed) and caches the answer
+// for a short time, failures
 // included, so the dropdown does not query every host on each open.
 //
 // Everything the list shows that came from a host is either validated data
@@ -20,14 +20,13 @@ import {
 export const DEST_INFO_TIMEOUT_MS = 10_000;
 export const DEST_CACHE_MS = 30_000;
 const MAX_HOME = 4096;
-const NO_FEATURE_REASON = `no connected session on this host advertises ${TRANSFER_DEST_FEATURE} (the extension is outdated or incoming transfers are off)`;
+const NO_FEATURE_REASON = `no connected session on this host advertises ${TRANSFER_DEST_FEATURE} (the omp-connected extension is outdated; update it and restart an ompc session)`;
 const TIMEOUT_REASON = "the host did not answer the destination query in time";
 const OFFLINE_REASON =
   "no connected session on this host answered the destination query";
 const FAILED_REASON = "the destination query failed on this host";
 const INVALID_REASON = "the host sent an invalid destination reply";
 const WRONG_HOST_REASON = "the host reported a different host id";
-const DISABLED_REASON = "incoming transfers are disabled on this host";
 const NO_HELPER_REASON = "ompc-transfer-helper is not installed on this host";
 
 /**
@@ -68,21 +67,22 @@ function parseInfo(
   queried: string,
 ): TransferDestInfo | "wrong-host" | undefined {
   if (typeof value !== "object" || value === null) return undefined;
-  const { home, hostId, acceptIncoming, allowedRoots, hasHelper } =
-    value as Record<string, unknown>;
+  const { home, hostId, allowedRoots, hasHelper } = value as Record<
+    string,
+    unknown
+  >;
   if (
     typeof home !== "string" ||
     home === "" ||
     home.length > MAX_HOME ||
     typeof hostId !== "string" ||
-    typeof acceptIncoming !== "boolean" ||
     typeof hasHelper !== "boolean" ||
     !Array.isArray(allowedRoots) ||
     !allowedRoots.every((root) => typeof root === "string")
   )
     return undefined;
   if (hostId !== queried) return "wrong-host";
-  return { home, hostId, acceptIncoming, allowedRoots, hasHelper };
+  return { home, hostId, allowedRoots, hasHelper };
 }
 
 function failureReason(err: unknown): string {
@@ -132,36 +132,14 @@ export class DestinationDirectory {
   private async describe(hostId: string): Promise<TransferDestination> {
     const base = { hostId, label: hostId };
     if (!hostAdvertisesDest(this.registry, hostId))
-      return {
-        ...base,
-        available: false,
-        reason: NO_FEATURE_REASON,
-        acceptIncoming: false,
-      };
+      return { ...base, available: false, reason: NO_FEATURE_REASON };
     const result = await this.info(hostId);
     if ("reason" in result)
-      return {
-        ...base,
-        available: false,
-        reason: result.reason,
-        acceptIncoming: false,
-      };
+      return { ...base, available: false, reason: result.reason };
     const { info } = result;
-    if (!info.acceptIncoming)
-      return {
-        ...base,
-        available: false,
-        reason: DISABLED_REASON,
-        acceptIncoming: false,
-      };
     if (!info.hasHelper)
-      return {
-        ...base,
-        available: false,
-        reason: NO_HELPER_REASON,
-        acceptIncoming: true,
-      };
-    return { ...base, available: true, home: info.home, acceptIncoming: true };
+      return { ...base, available: false, reason: NO_HELPER_REASON };
+    return { ...base, available: true, home: info.home };
   }
 
   private info(hostId: string): Promise<InfoResult> {

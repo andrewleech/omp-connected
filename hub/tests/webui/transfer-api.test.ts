@@ -223,14 +223,12 @@ describe("transfer API requests", () => {
           label: "worker-host",
           available: true,
           home: "/home/user",
-          acceptIncoming: true,
         },
         {
           hostId: "user@idle-host",
           label: "idle-host",
           available: false,
-          reason: "does not accept incoming transfers",
-          acceptIncoming: false,
+          reason: "ompc-transfer-helper is not installed on this host",
         },
         { hostId: "", label: "ignored", available: true },
       ]),
@@ -245,14 +243,12 @@ describe("transfer API requests", () => {
         label: "worker-host",
         available: true,
         home: "/home/user",
-        acceptIncoming: true,
       },
       {
         hostId: "user@idle-host",
         label: "idle-host",
         available: false,
-        reason: "does not accept incoming transfers",
-        acceptIncoming: false,
+        reason: "ompc-transfer-helper is not installed on this host",
       },
     ]);
     expect(calls).toEqual([
@@ -273,7 +269,6 @@ describe("transfer API requests", () => {
         hostId: "user@worker-host",
         label: "user@worker-host",
         available: false,
-        acceptIncoming: false,
       },
     ]);
   });

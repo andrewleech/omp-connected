@@ -42,7 +42,6 @@ export interface TransferDestination {
   /** Why an unavailable host cannot receive. */
   reason?: string;
   home?: string;
-  acceptIncoming: boolean;
 }
 
 export interface TransferCommand {
@@ -471,7 +470,6 @@ export function createTransferApi(
             hostId: str(item.hostId),
             label: str(item.label) || str(item.hostId),
             available: item.available === true,
-            acceptIncoming: item.acceptIncoming === true,
             ...(typeof item.reason === "string" ? { reason: item.reason } : {}),
             ...(typeof item.home === "string" ? { home: item.home } : {}),
           }),

@@ -301,8 +301,7 @@ const OFFLINE = {
   hostId: "offline-host",
   label: "offline-host",
   available: false,
-  reason: "No ompc session on this host accepts incoming transfers",
-  acceptIncoming: false,
+  reason: "ompc-transfer-helper is not installed on this host",
 };
 
 async function openDialog(page: Page) {
@@ -331,11 +330,11 @@ test("the destination is a dropdown of hub hosts with unavailable ones disabled"
   await expect(host).toBeEnabled();
   await expect(dialog.locator(".transfer-path")).toBeHidden();
   await expect(
-    dialog.getByText("No other host with an ompc session"),
+    dialog.getByText("No other host with a connected ompc session"),
   ).toHaveCount(0);
 });
 
-test("with no available host the dialog explains how to accept transfers", async ({
+test("with no available host the dialog tells the user to update the destination", async ({
   page,
 }) => {
   await page.route("**/transfer/destinations", (route) =>
@@ -343,10 +342,11 @@ test("with no available host the dialog explains how to accept transfers", async
   );
   const dialog = await openDialog(page);
   await expect(dialog).toContainText(
-    "No other host with an ompc session that accepts incoming transfers is connected.",
+    "No other host with a connected ompc session is available for incoming transfers.",
   );
-  await expect(dialog).toContainText('"acceptIncoming": true');
-  await expect(dialog).toContainText("omp-connected/transfer.json");
+  await expect(dialog).toContainText(
+    "A destination host needs the updated omp-connected extension and a restarted ompc session.",
+  );
   await expect(dialog.locator("select.transfer-host")).toBeDisabled();
 });
 

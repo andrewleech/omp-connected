@@ -4,14 +4,14 @@ Supersedes the ssh/rsync transport and the configured `destinations` list in `20
 
 ## Why
 
-`transfer.json` destinations with ssh targets and allowed roots meant the dashboard had nothing to offer until each host was hand configured, and the ompc host id (`user@hostname`) is not the name in a user's ssh config. The hub already knows every host with a connected ompc session and already moves file bytes between the dashboard and a host over its per-host websocket. The transfer uses that channel, so no ssh, rsync, host names or keys are involved.
+Configured `transfer.json` destinations with ssh targets and allowed roots meant the dashboard had nothing to offer until each host was hand configured, and the ompc host id (`user@hostname`) is not the name in a user's ssh config. The hub already knows every host with a connected ompc session and already moves file bytes between the dashboard and a host over its per-host websocket. The transfer uses that channel, so no ssh, rsync, host names or keys are involved.
 
 ## Model
 
-- **Destinations** are the hub's live hosts (a hostId with at least one connected agent), excluding the source host. The hub lists all of them. A host is available when one of its connected agents advertises `transfer.dest.v1` and answers `transfer.dest.info` with `acceptIncoming: true` and `hasHelper: true`. Any other host is listed with `available: false` and a reason (no connected session advertises the feature, no answer, incoming transfers disabled, helper not installed). The dashboard shows them in a dropdown and disables the unavailable ones.
-- **Destination path** is pre-filled with the source project path mapped to the destination home (same home-relative path; the destination home comes from the helper `hello`). The plan result returns it as `destinationPath` with `destinationHome`. The user can edit it; editing re-plans 500 ms after the last keystroke. A custom path is absolute or `~/...`. The destination host accepts it only when the project is strictly beneath one of its `allowedRoots` (default: its home) and outside every protected path.
+- **Destinations** are the hub's live hosts (a hostId with at least one connected agent), excluding the source host. The hub lists all of them. A host is available when one of its connected agents advertises `transfer.dest.v1` and answers `transfer.dest.info` with `hasHelper: true`. Any other host is listed with `available: false` and a reason (no connected session advertises the feature, no answer, helper not installed). The dashboard shows them in a dropdown and disables the unavailable ones.
+- **Destination path** is pre-filled with the source project path mapped to the destination home (same home-relative path; the destination home comes from the helper `hello`). The plan result returns it as `destinationPath` with `destinationHome`. The user can edit it; editing re-plans 500 ms after the last keystroke. A custom path is absolute or `~/...`. The destination host accepts it only when the project is strictly beneath its home directory and outside every protected path.
 - **Control and data both go through the hub.** The source worker (detached process) talks only to the hub with its per-operation Bearer token. The hub relays to an agent connection on the destination host via `callOnHost`, so the destination needs at least one connected ompc session until its own session has launched. After the launch there is no further dependency.
-- **Policy lives at the destination.** `acceptIncoming`, `allowedRoots` and `protectedPaths` are read from the destination host's `transfer.json`. The source host config needs only `enabled`. The destination extension replaces any policy in a relayed helper request with its own. `destinations` and all ssh options are removed from the config schema (an old `destinations` key is ignored with a logged warning).
+- **Policy lives at the destination.** The destination's fixed `allowedRoots` and `protectedPaths` (see "No config file") apply. The destination extension replaces any policy in a relayed helper request with its own. `destinations` and all ssh options are gone.
 - **No ssh, no rsync.** Project and archive bytes move as raw chunks from the worker to the hub (`/worker/put` body) and as base64 from the hub to the destination extension (`transfer.put`), 256 KiB per chunk, the same limit as `files.write`. Deduplication is file level: the existing project plan (manifest diff of source vs destination, `add`/`replace`/`unchanged`) decides which files are sent, and unchanged files are not sent. If the destination path exists the conflict box still offers: Update project (send changed files only), Leave untouched (session only, default), Cancel. Block-level delta is out of scope.
 - **One operation is capped at 256 MiB** (`MAX_UPLOAD_BYTES`) at the hub, counted as the archive plus every sent project file. The destination also refuses a chunk that takes the bytes under the stage directory above the total declared by `stage-dir`.
 - **Regular files only.** Uploads carry regular files, so the plan reports a blocker for any symlink entry it would send in `create` or `update` mode, and for any empty directory in `create` mode. `session-only` plans send no project.
@@ -19,13 +19,13 @@ Supersedes the ssh/rsync transport and the configured `destinations` list in `20
 
 ## Extension destination service (`transfer.dest.v1`)
 
-Code: `extension/src/transfer/dest-service.ts`. The extension on the destination host serves these methods on any live session of that host, registered next to `transfer.plan`/`transfer.commit`. They are host-level: the session's share level does not gate them. The feature is advertised at session start when `acceptIncoming` is true and `ompc-transfer-helper` exists. Every call re-reads `transfer.json` and refuses with a forbidden error unless `acceptIncoming` is true.
+Code: `extension/src/transfer/dest-service.ts`. The extension on the destination host serves these methods on any live session of that host, registered next to `transfer.plan`/`transfer.commit`. They are host-level: the session's share level does not gate them. The feature is advertised at session start when `ompc-transfer-helper` exists. The host's fixed limits apply to every call.
 
 | Method | Params | Result |
 |---|---|---|
 | `transfer.helper` | `{ request: <helper request object> }` | the helper reply object (exactly what `ompc-transfer-helper` prints). The extension runs the fixed helper executable with the JSON on stdin, one request per call, 10 minute timeout, stdout limit 4 MiB, request limit 1 MiB, argv fixed (no user values). `request.policy` is discarded and replaced by the host's own `allowedRoots` and `protectedPaths`. |
 | `transfer.put` | `{ operationId, stagePath, offset, data(base64), final, sha256?, mode? }` | `{ ok: true, size }`, the bytes held for that part file (the whole file after `final`). |
-| `transfer.dest.info` | `{}` | `{ home, hostId, acceptIncoming, allowedRoots, hasHelper }` for the dropdown and the default path. `allowedRoots` has `~` resolved against `home`. |
+| `transfer.dest.info` | `{}` | `{ home, hostId, allowedRoots, hasHelper }` for the dropdown and the default path. `allowedRoots` has `~` resolved against `home`. |
 
 `transfer.put` rules:
 
@@ -38,7 +38,7 @@ Code: `extension/src/transfer/dest-service.ts`. The extension on the destination
 
 ## Hub
 
-- `POST /api/hosts/:host/sessions/:instance/transfer/destinations` (dashboard): the hub computes the list itself from the registry (it is not forwarded to the source extension): `[{ hostId, label, available, reason?, home?, acceptIncoming }]`, calling `transfer.dest.info` on each candidate host (10 s timeout, cached 30 s, failures included, a failure marks the host unavailable). The source host is excluded. The source session must be live and advertise `session.transfer.v1`.
+- `POST /api/hosts/:host/sessions/:instance/transfer/destinations` (dashboard): the hub computes the list itself from the registry (it is not forwarded to the source extension): `[{ hostId, label, available, reason?, home? }]`, calling `transfer.dest.info` on each candidate host (10 s timeout, cached 30 s, failures included, a failure marks the host unavailable). The source host is excluded. The source session must be live and advertise `session.transfer.v1`.
 - `plan` and `commit` request bodies: `destination` is a hostId; `destinationPath` is optional (absolute, or home-relative `~/...`). Both routes answer 400 when the destination is the source host and 503 `destination-offline` when no connected agent of the destination advertises `transfer.dest.v1`. The hub passes `destination` and `destinationPath` to the source extension unchanged. The `plan` result includes `destinationPath` (the default or the validated custom one) and `destinationHome`.
 - **Plan credential.** `plan` issues a credential for the request and passes it to `transfer.plan` as `planCredential: { id, token, expiresAt, hubUrl }`. The id is `plan-<uuid>`, the token is a random secret held in hub memory as a SHA-256 verifier, and the credential lives 5 minutes (`TRANSFER_PLAN_TOKEN_TTL_MS`). It is bound to the source host, source instance and destination host. It is used in place of an operation id in the helper relay path, relays only `hello` and `inspect`, cannot renew, and cannot put (403 `plan-credential`). The extension writes it into the private plan request file for `ompc-send plan`.
 - **Worker routes** (Bearer operation token, same renewal rules): `POST /api/transfers/:id/worker/helper` body `{ request, destination? }` -> `{ reply }`; `POST /api/transfers/:id/worker/put` raw body chunk with query `stagePath, offset, final, sha256?, mode?, destination?`. The operation must exist and be unfinished (409 `finished`). A `destination` in the request must equal the operation's bound destination (403 `destination-mismatch`). The hub picks the longest-connected live agent on that host that advertises `transfer.dest.v1` and forwards.
@@ -63,26 +63,17 @@ Code: `extension/src/transfer/dest-service.ts`. The extension on the destination
 
 ## Dashboard
 
-- The dialog replaces the destination picker with a dropdown of hub hosts (unavailable ones disabled with the reason) and a destination path input. Choosing a host plans with the default path; the input is then pre-filled from the plan result and shows the destination home as a hint. Changing either re-plans (debounced). With no available host the dialog says that a host needs a connected ompc session with incoming transfers enabled. The conflict box labels are **Update project**, **Leave project untouched; transfer session only** and **Cancel**. Everything after plan (preview, commit, progress, recovery) is unchanged.
+- The dialog replaces the destination picker with a dropdown of hub hosts (unavailable ones disabled with the reason) and a destination path input. Choosing a host plans with the default path; the input is then pre-filled from the plan result and shows the destination home as a hint. Changing either re-plans (debounced). With no available host the dialog says that no other host with a connected ompc session is available and that a destination needs the updated omp-connected extension and a restarted ompc session. The conflict box labels are **Update project**, **Leave project untouched; transfer session only** and **Cancel**. Everything after plan (preview, commit, progress, recovery) is unchanged.
 
-## Config (`transfer.json`)
+## No config file; fixed defaults
 
-```json
-{
-  "enabled": true,
-  "acceptIncoming": true,
-  "allowedRoots": ["~"],
-  "protectedPaths": ["~/.ssh", "~/.omp", "~/.config", "~/.local/state"],
-  "timing": {}
-}
-```
+`transfer.json` is removed: every host can send and receive, and nothing reads a config file (a leftover file is ignored without a warning). `extension/src/transfer/config.ts` holds the defaults:
 
-- `enabled`: this host may send. `acceptIncoming`: this host may receive. Both default to false. A missing file means both are off.
-- `allowedRoots`: roots (absolute or `~`-prefixed) under which this host accepts a destination project path; default `["~"]`; never empty; `/` is refused. Replaces per-destination roots.
-- `protectedPaths`: always includes `~/.ssh`, `~/.omp`, `~/.config` and `~/.local/state`.
-- `timing`: optional positive millisecond values by name.
-- A `destinations` key is ignored with a warning (once per file and process). Any other unknown field or invalid value is an error and leaves the feature off.
-- `enabled` is read on the source host and `acceptIncoming` on the destination host. A host that does both sets both.
+- `allowedRoots` is `["~"]`: a destination project must be strictly beneath the destination's home directory. `/` and the home directory itself are refused.
+- `protectedPaths` are `~/.ssh`, `~/.omp`, `~/.claude`, `~/.config`, `~/.local/state`, `~/.local/bin`, `~/.local/share`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.docker` and the common shell start-up files; the destination service adds every dotfile directly in home.
+- `maxTransferBytes` is 8 GiB for one incoming transfer (the hub's 256 MiB cap per operation is lower).
+- Worker timing and retry values are the worker's own defaults.
+- `session.transfer.v1` is advertised when `bin/ompc-send` exists and `transfer.dest.v1` when `bin/ompc-transfer-helper` exists, both decided at session start.
 
 ## No omp fork
 

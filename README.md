@@ -24,7 +24,7 @@ Each omp session started with `ompc` registers with a hub you run on one always-
   Use the resume button to resume each selected conversation with its own path and remembered name. If selected sessions need the same tmux label, the launcher assigns distinct suffixes. A label already used by a live session causes an error; close that session or retry with another name. Filtering does not clear the selection. If some launches fail, the dialog shows the errors and keeps only those sessions selected for retry. Click **New session** to clear the selection.
   Use **Browse folders** beside Path to open a folder tree, select a folder on the host or create a new one. Folder suggestions appear as you type. Browsing requires an updated extension with a control-shared session on the host; manual path entry remains available on older hosts.
 - **Rewind or fork from a prompt.** In a writable browser session, right-click a user-authored prompt (long-press on touch) to rewind the idle host to before it, restoring the prompt text and images to the composer, or fork it into a separately named session. Actions are available only when the host is idle and no UI request or command suggestions are open. A fork is a new detached OMP process with its own session file, not a branch of the current conversation. This needs the forked OMP host and Collab guest. See [hub architecture](hub/ARCHITECTURE.md#collab-rewind-and-fork) for the flow.
-- **Send to another host.** Right-click a control-shared session and choose **Send to host** to move the conversation (same UUID) to another host connected to the hub, optionally copying the project. Data goes through the hub; no ssh or rsync is involved. Off by default; see [Send a session to another host](#send-a-session-to-another-host). It works with stock OMP on both hosts.
+- **Send to another host.** Right-click a control-shared session and choose **Send to host** to move the conversation (same UUID) to another host connected to the hub, optionally copying the project. Data goes through the hub; no ssh or rsync is involved. See [Send a session to another host](#send-a-session-to-another-host). It works with stock OMP on both hosts.
 - **Send later.** Hold the Send button for a moment to open the send options. Three of them queue a prompt for later instead, either after a delay, at a time of day or when the agent is idle. The session itself holds the prompt, so it still goes out with the browser closed; a strip above the prompt box counts down to each one and lets you cancel it. Waiting prompts are dropped if the omp session exits.
 - **Side request.** The same send options include **Side request** when the browser has control access, the Collab host supports it and no question from the host is waiting. **Start** begins an independent subagent from a snapshot of the current conversation and sends it the text in the prompt box; the main session keeps running and is not steered. The new subagent appears in the Collab subagent panel, where you can read its progress and send follow-ups. The subagent shares the working directory with the main session, so edits from the two can conflict; nothing isolates or locks them. Text only: attached images disable **Start**. The option needs the forked OMP host and Collab guest, and works even when the session does not offer scheduled prompts (then it is the only option).
 - **Session panel.** The inspector shows the selected session's working directory, state, model, thinking level and context usage, and lets you search available models before switching, change the thinking level, compact the context or abort a turn.
@@ -453,31 +453,11 @@ Once two sessions are registered with the same hub, they can exchange messages:
 
 **Send to host** moves one conversation to another host that has a connected `ompc` session and resumes it there with the same conversation UUID. The source OMP process stops, the session files that stock OMP keeps on disk (the journal, its nested subagent transcripts and artifacts, and the image blobs it references) are archived, and a detached `ompc` session resumes the copy at the same path relative to the destination's home directory, or at a path you choose. The project directory can be copied too. All data moves through the hub over the existing host websockets, in 256 KiB chunks; there is no ssh or rsync, and no `omp session` subcommand or OMP fork is involved. The source files stay in place unchanged. The source copy remains resumable, and resuming it later continues a conversation that has diverged from the destination copy. Processes, live subagents, tool sessions, terminal state, provider credentials and hardware connections do not move.
 
-### Enable
+### Availability
 
-The feature is off by default. It is configured per host in `${XDG_CONFIG_HOME:-~/.config}/omp-connected/transfer.json`. `enabled` is read on the source host and `acceptIncoming` on the destination host; a host that does both sets both. A source host:
+There is no configuration file. Every host with omp-connected installed can send and receive. A session offers **Send to host** when `ompc-send` is installed, and a host is offered as a destination while one of its connected `ompc` sessions advertises `transfer.dest.v1`, which needs an installed `ompc-transfer-helper`. Sessions advertise the features when they start, so update the extension and restart running `ompc` sessions on both hosts. A `transfer.json` left over from an earlier version is ignored.
 
-```json
-{
-  "enabled": true
-}
-```
-
-A destination host:
-
-```json
-{
-  "acceptIncoming": true,
-  "allowedRoots": ["~/work"],
-  "protectedPaths": ["~/.ssh", "~/.omp", "~/.config", "~/.local/state"]
-}
-```
-
-- `enabled` (default `false`): sessions on this host can be sent. The **Send to host** menu item needs it.
-- `acceptIncoming` (default `false`): this host can receive sessions. The destination dropdown offers a host only while one of its connected `ompc` sessions advertises `transfer.dest.v1`, which needs `acceptIncoming` and an installed `ompc-transfer-helper`.
-- `allowedRoots` (default `["~"]`): the destination project must be strictly beneath one of these on the destination host. `protectedPaths` always include the four defaults shown; the destination project cannot be inside, equal to or above a protected path, the home directory or the filesystem root. Entries are absolute or start with `~/`, resolved against the destination's home. The destination host's own policy always applies; nothing the source sends can widen it.
-- `timing` (optional): positive millisecond values keyed by worker timing name. It is validated on load and normally left out.
-- Unknown fields or invalid values turn the feature off and the extension logs the reason. A `destinations` key from the earlier ssh-based schema is ignored with a warning. Sessions advertise the features when they start, so restart running `ompc` sessions after changing the file.
+The destination host applies fixed limits that nothing the source sends can widen. The project must be strictly beneath the destination's home directory. It cannot be inside, equal to or above a protected path (`~/.ssh`, `~/.omp`, `~/.claude`, `~/.config`, `~/.local/state`, `~/.local/bin`, `~/.local/share`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.docker`, the shell start-up files and any other dotfile directly in home), the home directory itself or the filesystem root. One incoming transfer may declare at most 8 GiB; the hub's 256 MiB cap per operation is lower.
 
 ### Requirements
 
@@ -489,7 +469,7 @@ A destination host:
 ### From the dashboard
 
 1. Right-click the session and choose **Send to host**. The item needs control access and a session that advertises transfer, and is disabled while the agent is busy. A session with queued messages, background jobs, scheduled prompts or an unanswered question refuses to stop.
-2. Pick a destination host from the dropdown. It lists the hub's connected hosts except the source; a host that cannot receive is shown disabled with the reason (no session advertising `transfer.dest.v1`, incoming transfers off, helper missing, or no answer). The destination path field is prefilled with the source project path mapped to the destination's home; edit it to use another location, which plans again. A path outside the destination's home is accepted only inside that host's `allowedRoots`. The dialog shows the source and destination project paths, UUID, title, launcher name, nested history count, archive size, warnings and blockers.
+2. Pick a destination host from the dropdown. It lists the hub's connected hosts except the source; a host that cannot receive is shown disabled with the reason (no session advertising `transfer.dest.v1`, helper missing, or no answer). The destination path field is prefilled with the source project path mapped to the destination's home; edit it to use another location, which plans again. The destination refuses a path outside its home directory or inside a protected path. The dialog shows the source and destination project paths, UUID, title, launcher name, nested history count, archive size, warnings and blockers.
 3. If the destination project does not exist it is created from the source. If it exists, a confirmation box offers:
    - **Update project**: adds and replaces files; files only present on the destination are kept and nothing is deleted. A change preview is shown first.
    - **Leave project untouched; transfer session only** (default): only session data moves. The destination directory must already be usable.
@@ -526,7 +506,7 @@ ompc-send recover --operation <id> --action <resume|retry-launch|rollback|restor
 - The session is imported before the project is touched. A destination that already holds a copy of the session UUID in any project directory blocks planning, and the import itself never overwrites a session: an identical copy is reused, anything else is refused. To send a session back to a host that still holds its old copy, delete that copy first.
 - A new or updated project is staged under the destination's `${XDG_STATE_HOME:-~/.local/state}/omp-connected/transfers/` and moved into place, so that directory and the destination project must be on one filesystem. Planning reports a blocker when they are not. A session-only transfer is not affected.
 - Nothing locks the session. The worker waits for the session's own OMP process to exit before it reads the files, but it cannot stop another OMP from resuming the source copy later. Do not resume the source session during or after a transfer unless you accept a diverged conversation.
-- The hub's REST API has no user authentication. Anyone who can reach the dashboard with control access to a session can start a transfer to any connected host that accepts incoming transfers, inside that host's `allowedRoots`. Operation tokens only scope the worker to one operation and its bound destination host. Enable the feature only on a trusted network.
+- The hub's REST API has no user authentication. Anyone who can reach the dashboard with control access to a session can start a transfer to any connected host that has the transfer helper installed, inside that host's home directory. Operation tokens only scope the worker to one operation and its bound destination host. Run the hub only on a trusted network.
 - The destination runs the copied project's configuration and extensions. Dependencies may need rebuilding on a different architecture.
 - Nothing installs OMP or credentials on the destination. Messages addressed to the old agent are not forwarded. To return a session, delete its old copy on the original host and send it back with a new transfer.
 
@@ -578,7 +558,7 @@ fork sessions are launched.
   key lives only in the URL fragment (never sent to a server in an HTTP
   request). The hub never logs the links it brokers.
 - **Terminal capabilities.** The hub creates a random terminal capability for each request and sends it to the extension over the existing agent connection. It is not an HMAC signed with `OMP_HUB_HOST_TOKEN`. Same-origin checks and the Collab control check do not authenticate a dashboard user; the hub has no dashboard-user authentication.
-- **Send to host.** Any dashboard client with control access to a session can start an enabled transfer to any connected host that accepts incoming transfers; the dashboard does not authenticate a person. The worker holds a short-lived (10 minute) token for one operation and renews it with a private renewal secret until the operation finishes. The hub stores only SHA-256 verifiers of both. The token relays helper requests and file chunks only to the operation's destination host. The destination's own `transfer.json` (`acceptIncoming`, `allowedRoots`, `protectedPaths`) decides what it accepts, and its extension replaces any policy the source sends. Plan requests use a separate credential that lasts 5 minutes and relays only the read-only `hello` and `inspect` operations.
+- **Send to host.** Any dashboard client with control access to a session can start a transfer to any connected host that has the transfer helper installed; the dashboard does not authenticate a person. The worker holds a short-lived (10 minute) token for one operation and renews it with a private renewal secret until the operation finishes. The hub stores only SHA-256 verifiers of both. The token relays helper requests and file chunks only to the operation's destination host. The destination's own fixed limits (a project strictly beneath its home directory, outside the protected paths) decide what it accepts, and its extension replaces any policy the source sends. Plan requests use a separate credential that lasts 5 minutes and relays only the read-only `hello` and `inspect` operations.
 - **The relay is content-blind.** It forwards encrypted binary frames between
   host and guests. It cannot read session content.
 

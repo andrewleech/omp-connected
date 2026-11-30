@@ -37,7 +37,7 @@ export const MENU_LABEL = "Send to host";
 export const REASON_NOT_CONTROL =
   "Send to host needs control access to this session.";
 export const REASON_UNSUPPORTED =
-  "This session cannot be sent: transfer is not enabled for it. Enable it in the transfer configuration and restart the session.";
+  "This session cannot be sent: it does not advertise transfer. Update the omp-connected extension and restart the session.";
 export const REASON_BUSY =
   "The agent is busy. Wait until it is idle, then send the session.";
 
@@ -507,9 +507,9 @@ export function destinationLabel(
 }
 
 export const NO_DESTINATION_MESSAGE =
-  "No other host with an ompc session that accepts incoming transfers is connected.";
-export const ENABLE_INCOMING_HELP =
-  'To receive sessions, set "acceptIncoming": true in omp-connected/transfer.json (under the XDG config directory) on the destination host, then restart an ompc session there.';
+  "No other host with a connected ompc session is available for incoming transfers.";
+export const UPDATE_HOST_HELP =
+  "A destination host needs the updated omp-connected extension and a restarted ompc session.";
 /** Delay before an edited destination path is planned. */
 export const PATH_DEBOUNCE_MS = 500;
 
@@ -525,7 +525,7 @@ export function destinationOptionText(
 ): string {
   const name = destination.label || destination.hostId;
   if (destination.available) return name;
-  return `${name} (unavailable: ${destination.reason || "not accepting transfers"})`;
+  return `${name} (unavailable: ${destination.reason || "cannot receive transfers"})`;
 }
 
 export interface PathInputState {
@@ -1713,7 +1713,7 @@ export class TransferDialog {
     if (!hasAvailableDestination(destinations))
       this.#body.append(
         notice("warning", NO_DESTINATION_MESSAGE),
-        el("p", { className: "empty", text: ENABLE_INCOMING_HELP }),
+        el("p", { className: "empty", text: UPDATE_HOST_HELP }),
       );
   }
 

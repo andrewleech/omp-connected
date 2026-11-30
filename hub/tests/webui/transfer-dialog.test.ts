@@ -13,12 +13,12 @@ import {
   CONFLICT_LABELS,
   DEFAULT_CONFLICT_CHOICE,
   type DialogState,
-  ENABLE_INCOMING_HELP,
   type Handoff,
   NO_DESTINATION_MESSAGE,
   REASON_BUSY,
   REASON_NOT_CONTROL,
   REASON_UNSUPPORTED,
+  UPDATE_HOST_HELP,
   abandonInfo,
   cancelInfo,
   changePreviewSummary,
@@ -63,21 +63,18 @@ const DESTINATION: TransferDestination = {
   label: "worker",
   available: true,
   home: "/home/user",
-  acceptIncoming: true,
 };
 const OTHER: TransferDestination = {
   hostId: "other-host",
   label: "other",
   available: true,
   home: "/home/other",
-  acceptIncoming: true,
 };
 const OFFLINE: TransferDestination = {
   hostId: "user@idle-host",
   label: "idle-host",
   available: false,
-  reason: "does not accept incoming transfers",
-  acceptIncoming: false,
+  reason: "ompc-transfer-helper is not installed on this host",
 };
 
 /** The state right after choosing the default host. */
@@ -1273,10 +1270,10 @@ describe("destination dropdown", () => {
   test("an unavailable host shows its reason and cannot be selected", () => {
     expect(destinationOptionText(DESTINATION)).toBe("worker");
     expect(destinationOptionText(OFFLINE)).toBe(
-      "idle-host (unavailable: does not accept incoming transfers)",
+      "idle-host (unavailable: ompc-transfer-helper is not installed on this host)",
     );
     expect(destinationOptionText({ ...OFFLINE, reason: undefined })).toBe(
-      "idle-host (unavailable: not accepting transfers)",
+      "idle-host (unavailable: cannot receive transfers)",
     );
     const loaded = reduceDialog(initialDialogState(), {
       type: "destinations-loaded",
@@ -1296,12 +1293,13 @@ describe("destination dropdown", () => {
     expect(hasAvailableDestination([OFFLINE, DESTINATION])).toBe(true);
   });
 
-  test("the empty state explains how a destination accepts transfers", () => {
+  test("the empty state tells the user to update the destination host", () => {
     expect(NO_DESTINATION_MESSAGE).toBe(
-      "No other host with an ompc session that accepts incoming transfers is connected.",
+      "No other host with a connected ompc session is available for incoming transfers.",
     );
-    expect(ENABLE_INCOMING_HELP).toContain('"acceptIncoming": true');
-    expect(ENABLE_INCOMING_HELP).toContain("omp-connected/transfer.json");
+    expect(UPDATE_HOST_HELP).toBe(
+      "A destination host needs the updated omp-connected extension and a restarted ompc session.",
+    );
   });
 
   test("a host is shown by its label, or its id until the list is known", () => {

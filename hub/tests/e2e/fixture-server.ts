@@ -293,21 +293,18 @@ const transferDestinations = [
     label: "buildbox",
     available: true,
     home: "/home/dev",
-    acceptIncoming: true,
   },
   {
     hostId: "viewer",
     label: "viewer",
     available: true,
     home: "/home/viewer",
-    acceptIncoming: true,
   },
   {
     hostId: "offline-host",
     label: "offline-host",
     available: false,
-    reason: "No ompc session on this host accepts incoming transfers",
-    acceptIncoming: false,
+    reason: "ompc-transfer-helper is not installed on this host",
   },
 ];
 const transferSequence = [

@@ -692,7 +692,6 @@ export interface TransferDestination {
   reason?: string;
   /** The host's home directory, when it reported one. */
   home?: string;
-  acceptIncoming: boolean;
 }
 export type TransferDestinationsResult = TransferDestination[];
 
@@ -700,7 +699,6 @@ export type TransferDestinationsResult = TransferDestination[];
 export interface TransferDestInfo {
   home: string;
   hostId: string;
-  acceptIncoming: boolean;
   allowedRoots: string[];
   hasHelper: boolean;
 }
