@@ -1,5 +1,7 @@
 # Send an OMP session to another host
 
+> Historical design. The ssh/rsync transport, the OMP fork runtime (`omp session` CLI, reservations, input fence, departure markers) and the `source-departed` state described here were replaced; see [the hub transport contract](20261130_send_to_host_hub_transport.md), including its "No omp fork" section.
+
 Written: 2026-11-20. Source revision: `4325f99ddb7631f932f7d1ca2f4ef9ad8ff9a54f` of omp-connected. Inspected OMP fork revision: `fb352288873a1268ec829407a2dddc3caac0e22d`. Status: implemented; the interfaces as built are in [the implementation contracts](20261121_send_to_host_contracts.md).
 
 ## Outcome

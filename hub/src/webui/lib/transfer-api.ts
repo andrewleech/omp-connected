@@ -17,7 +17,7 @@ export const TRANSFER_STATES = [
   "source-stopped",
   "staged",
   "publishing",
-  "source-departed",
+  "published",
   "destination-starting",
   "completed",
   "aborting",
@@ -28,7 +28,7 @@ export type TransferProjectMode = "create" | "session-only" | "update";
 export const TRANSFER_RECOVER_ACTIONS = [
   "resume",
   "retry-launch",
-  "rollback-source",
+  "rollback",
   "restore-project",
   "cleanup",
 ] as const;

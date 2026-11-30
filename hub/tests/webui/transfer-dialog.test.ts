@@ -766,34 +766,30 @@ describe("recover actions", () => {
     expect(actions(makeView({ state: "staged" }))).toEqual([]);
   });
 
-  test("failure before publication offers source rollback and cleanup", () => {
+  test("failure before publication offers rollback and cleanup", () => {
     for (const state of [
       "prepared",
       "source-stopping",
       "source-stopped",
       "staged",
     ] as const)
-      expect(actions(failed(state))).toEqual([
-        "resume",
-        "rollback-source",
-        "cleanup",
-      ]);
+      expect(actions(failed(state))).toEqual(["resume", "rollback", "cleanup"]);
   });
 
   test("a failed publication offers project restore only for an update", () => {
     expect(actions(failed("publishing", { projectMode: "update" }))).toEqual([
       "resume",
       "restore-project",
-      "rollback-source",
+      "rollback",
       "cleanup",
     ]);
     expect(
       actions(failed("publishing", { projectMode: "session-only" })),
-    ).toEqual(["resume", "rollback-source", "cleanup"]);
+    ).toEqual(["resume", "rollback", "cleanup"]);
   });
 
   test("resume is offered only before the destination is touched or while publishing", () => {
-    expect(actions(failed("source-departed"))).not.toContain("resume");
+    expect(actions(failed("published"))).not.toContain("resume");
     expect(actions(failed("destination-starting"))).not.toContain("resume");
     expect(actions(failed("aborting"))).not.toContain("resume");
     expect(actions(makeView({ state: "staged" }))).not.toContain("resume");
@@ -807,18 +803,15 @@ describe("recover actions", () => {
   });
 
   test("a failed launch offers retry and a checked rollback", () => {
-    expect(actions(failed("source-departed"))).toEqual([
-      "retry-launch",
-      "rollback-source",
-    ]);
+    expect(actions(failed("published"))).toEqual(["retry-launch", "rollback"]);
     expect(actions(failed("destination-starting"))).toEqual([
       "retry-launch",
-      "rollback-source",
+      "rollback",
     ]);
   });
 
   test("a failed abort offers rollback and cleanup", () => {
-    expect(actions(failed("aborting"))).toEqual(["rollback-source", "cleanup"]);
+    expect(actions(failed("aborting"))).toEqual(["rollback", "cleanup"]);
   });
 
   test("finished operations offer cleanup or restore until the worker finishes", () => {
@@ -835,7 +828,7 @@ describe("recover actions", () => {
   });
 
   test("every option carries a label and description", () => {
-    for (const option of recoverOptions(failed("source-departed"))) {
+    for (const option of recoverOptions(failed("published"))) {
       expect(option.label.length).toBeGreaterThan(0);
       expect(option.description.length).toBeGreaterThan(0);
     }
@@ -848,15 +841,14 @@ describe("recover actions", () => {
       payload: { action: "retry-launch" },
       createdAt: at(6),
     };
-    const waiting = failed("source-departed", { commands: [command] });
+    const waiting = failed("published", { commands: [command] });
     expect(
       recoverOptions(waiting).find((o) => o.action === "retry-launch")?.pending,
     ).toBe(true);
     expect(
-      recoverOptions(waiting).find((o) => o.action === "rollback-source")
-        ?.pending,
+      recoverOptions(waiting).find((o) => o.action === "rollback")?.pending,
     ).toBe(false);
-    const acked = failed("source-departed", {
+    const acked = failed("published", {
       commands: [{ ...command, ackedAt: at(7) }],
     });
     expect(
@@ -881,7 +873,7 @@ describe("cancel", () => {
   });
 
   test("once the destination starts it points to a reverse transfer", () => {
-    for (const state of ["source-departed", "destination-starting"] as const) {
+    for (const state of ["published", "destination-starting"] as const) {
       const info = cancelInfo(makeView({ state }));
       expect(info.available).toBe(true);
       expect(info.explanation).toContain("send it back");
@@ -939,7 +931,7 @@ describe("progress", () => {
       "source-stopped",
       "staged",
       "publishing",
-      "source-departed",
+      "published",
       "destination-starting",
       "completed",
     ]);

@@ -12,7 +12,7 @@ import { TRANSFER_PLAN_TOKEN_TTL_MS } from "./types";
 export const HELPER_OPS: readonly string[] = [
   "hello",
   "inspect",
-  "reserve",
+  "prepare",
   "stage-dir",
   "stage-status",
   "import-session",
@@ -23,7 +23,7 @@ export const HELPER_OPS: readonly string[] = [
   "verify-arrival",
   "status",
   "restore-project",
-  "release",
+  "complete",
   "cleanup",
 ];
 /** The only operations a plan credential relays. */

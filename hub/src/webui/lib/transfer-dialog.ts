@@ -616,7 +616,7 @@ export const STATE_LABELS: Record<TransferState, string> = {
   "source-stopped": "Source session stopped",
   staged: "Session and project staged on the destination",
   publishing: "Publishing on the destination",
-  "source-departed": "Source marked as departed",
+  published: "Session and project placed on the destination",
   "destination-starting": "Starting the destination session",
   completed: "Completed",
   aborting: "Stopping the transfer",
@@ -629,7 +629,7 @@ const PATH_STATES: TransferState[] = [
   "source-stopped",
   "staged",
   "publishing",
-  "source-departed",
+  "published",
   "destination-starting",
   "completed",
 ];
@@ -727,7 +727,7 @@ const DOWNTIME_STATES: TransferState[] = [
   "source-stopped",
   "staged",
   "publishing",
-  "source-departed",
+  "published",
   "destination-starting",
 ];
 
@@ -759,10 +759,10 @@ const RECOVER_TEXT: Record<
     description:
       "Starts the destination session again from the imported data. The worker checks that no destination session owns it first.",
   },
-  "rollback-source": {
-    label: "Roll back source",
+  rollback: {
+    label: "Roll back transfer",
     description:
-      "Cancels the pending destination launch, then lets the source session resume. Refused when the destination already started.",
+      "Cancels the pending destination launch and removes the session files this transfer placed on the destination. The source copy was never changed. Refused when the destination already started.",
   },
   "restore-project": {
     label: "Restore project",
@@ -782,14 +782,14 @@ export function recoverOptions(transfer: TransferView): RecoverOption[] {
   const { state } = transfer;
   if (transfer.error && !isSettled(transfer)) {
     if (BEFORE_PUBLISH.includes(state))
-      actions.push("resume", "rollback-source", "cleanup");
+      actions.push("resume", "rollback", "cleanup");
     else if (state === "publishing") {
       actions.push("resume");
       if (transfer.projectMode === "update") actions.push("restore-project");
-      actions.push("rollback-source", "cleanup");
-    } else if (state === "source-departed" || state === "destination-starting")
-      actions.push("retry-launch", "rollback-source");
-    else if (state === "aborting") actions.push("rollback-source", "cleanup");
+      actions.push("rollback", "cleanup");
+    } else if (state === "published" || state === "destination-starting")
+      actions.push("retry-launch", "rollback");
+    else if (state === "aborting") actions.push("rollback", "cleanup");
   } else if (!transfer.finished) {
     if (state === "rolled-back") {
       if (transfer.projectMode === "update") actions.push("restore-project");
@@ -835,7 +835,7 @@ export function cancelInfo(transfer: TransferView): CancelInfo {
       available: true,
       label: "Cancel transfer",
       explanation:
-        "Nothing is published yet. Cancelling removes staged data and the source session can then be recovered; the project and session data on the destination stay unchanged.",
+        "Nothing is published yet. Cancelling removes staged data; the stopped source session can be resumed with omp, and the project and session data on the destination stay unchanged.",
       pending,
     };
   if (state === "publishing")
@@ -1989,14 +1989,14 @@ export class TransferDialog {
       this.#body.append(
         notice(
           "info",
-          "The session continues on the destination. This dashboard selects it once it registers. The source files stay as a recovery copy.",
+          "The session continues on the destination. This dashboard selects it once it registers. The stopped source session is unchanged and can be resumed with omp, but resuming it diverges from the destination copy.",
         ),
       );
     if (transfer.state === "rolled-back")
       this.#body.append(
         notice(
           "info",
-          "The transfer was rolled back; the source session can be resumed.",
+          "The transfer was rolled back; the source session is unchanged and can be resumed with omp.",
         ),
       );
 

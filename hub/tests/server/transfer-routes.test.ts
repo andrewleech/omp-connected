@@ -1031,7 +1031,7 @@ describe("transfer-routes: commands", () => {
   test.each([
     "resume",
     "retry-launch",
-    "rollback-source",
+    "rollback",
     "restore-project",
     "cleanup",
   ])(
@@ -1172,12 +1172,12 @@ describe("TransferStore persistence", () => {
       request(
         `${TRANSFERS}/${started.id}/worker/events`,
         "POST",
-        { state: "source-departed" },
+        { state: "published" },
         started.token,
       ),
     );
     expect(response.status).toBe(200);
-    expect(reloaded.view(started.id)?.state).toBe("source-departed");
+    expect(reloaded.view(started.id)?.state).toBe("published");
     expect(
       (
         await app.handle(
@@ -2574,7 +2574,7 @@ describe("transfer-routes: helper identity and limits", () => {
       relayPost(env, started.id, "helper", { request }, started.token);
     for (const request of [
       { op: "stage-dir" },
-      { op: "release", operationId: "another-operation" },
+      { op: "complete", operationId: "another-operation" },
       { op: "cleanup", operationId: 7 },
     ]) {
       const response = await send(request);
@@ -2583,7 +2583,7 @@ describe("transfer-routes: helper identity and limits", () => {
     }
     expect(destCallsOf(env, "transfer.helper")).toEqual([]);
     expect(
-      (await send({ op: "release", operationId: started.id })).status,
+      (await send({ op: "complete", operationId: started.id })).status,
     ).toBe(200);
     // hello and inspect read the destination and carry no operation.
     expect((await send({ op: "hello" })).status).toBe(200);
