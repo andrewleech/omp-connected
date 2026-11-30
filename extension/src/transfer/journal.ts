@@ -16,7 +16,6 @@ export type TransferState =
 	| "aborting"
 	| "rolled-back";
 export type TransferRole = "source" | "destination";
-export type ProjectMode = "create" | "session-only" | "update";
 
 export interface LaunchIntent {
 	nonce: string;
@@ -34,7 +33,6 @@ export interface OperationRecord {
 	/** Last state a transition confirmed outside the abort path. Unchanged by `fail` and by entering `aborting` or `rolled-back`. */
 	lastConfirmedState: TransferState;
 	planDigest: string;
-	projectMode: ProjectMode;
 	destinationName?: string;
 	sourceProject?: string;
 	destinationProject?: string;
@@ -51,7 +49,6 @@ export interface CreateOperationInit {
 	role: TransferRole;
 	sessionId: string;
 	planDigest: string;
-	projectMode: ProjectMode;
 	destinationName?: string;
 	sourceProject?: string;
 	destinationProject?: string;
@@ -113,7 +110,6 @@ export function isTerminalState(state: TransferState): boolean {
 export const OPERATION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const NONCE_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const ROLES: readonly TransferRole[] = ["source", "destination"];
-const PROJECT_MODES: readonly ProjectMode[] = ["create", "session-only", "update"];
 const LAUNCH_STATUSES = ["recorded", "cancelled", "consumed"];
 const DEFAULT_LOCK_TIMEOUT_MS = 30_000;
 /** An unparseable lock file is only taken over after this age, in case a writer is mid-flight. */
@@ -346,7 +342,6 @@ function parseRecord(id: string, text: string): OperationRecord {
 	if (!ROLES.includes(value.role as TransferRole)) throw corrupt("invalid role");
 	if (!isString(value.sessionId) || !isString(value.planDigest)) throw corrupt("invalid sessionId or planDigest");
 	if (!isState(value.state) || !isState(value.lastConfirmedState)) throw corrupt("invalid state");
-	if (!PROJECT_MODES.includes(value.projectMode as ProjectMode)) throw corrupt("invalid projectMode");
 	if (!isString(value.createdAt) || !isString(value.updatedAt)) throw corrupt("invalid timestamps");
 	if (
 		!isOptionalString(value.destinationName) ||
@@ -463,7 +458,6 @@ export class OperationJournal {
 	async create(init: CreateOperationInit): Promise<OperationRecord> {
 		assertId(init.operationId);
 		if (!ROLES.includes(init.role)) throw new JournalError("invalid-argument", "Invalid role");
-		if (!PROJECT_MODES.includes(init.projectMode)) throw new JournalError("invalid-argument", "Invalid projectMode");
 		if (!isString(init.sessionId) || init.sessionId === "") throw new JournalError("invalid-argument", "sessionId is required");
 		if (!isString(init.planDigest)) throw new JournalError("invalid-argument", "planDigest is required");
 		for (const key of ["destinationName", "sourceProject", "destinationProject", "sessionName"] as const) {
@@ -481,7 +475,6 @@ export class OperationJournal {
 				state: "prepared",
 				lastConfirmedState: "prepared",
 				planDigest: init.planDigest,
-				projectMode: init.projectMode,
 				...(init.destinationName !== undefined && { destinationName: init.destinationName }),
 				...(init.sourceProject !== undefined && { sourceProject: init.sourceProject }),
 				...(init.destinationProject !== undefined && { destinationProject: init.destinationProject }),

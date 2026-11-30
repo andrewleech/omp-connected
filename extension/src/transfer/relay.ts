@@ -9,7 +9,7 @@ import { type FileHandle, open } from "node:fs/promises";
 import { HubRelayFailure, type HubTransferClient, isRecord } from "./hub-client.js";
 
 /** Version of the helper request protocol this worker speaks. */
-export const TRANSFER_PROTOCOL = 1;
+export const TRANSFER_PROTOCOL = 2;
 /** Bytes per `transfer.put` chunk; the same limit as `files.write`. */
 export const PUT_CHUNK_BYTES = 256 * 1024;
 

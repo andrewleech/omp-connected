@@ -234,6 +234,15 @@ export interface PackFacts {
 	id: string;
 	/** The `cwd` recorded in the journal header. */
 	cwd: string;
+	/** Journal file name as stock OMP files it: `<timestamp>_<id>.jsonl`. */
+	fileName: string;
+	journalBytes: number;
+	/** Regular files under the artifacts directory. */
+	artifactCount: number;
+	artifactBytes: number;
+	/** Image blobs that travel with the session. */
+	blobCount: number;
+	blobBytes: number;
 	/** Nested journals under the artifacts directory. */
 	children: number;
 	/** Sum of the member sizes. */
@@ -299,6 +308,9 @@ async function scanSession(sessionFile: string, layout: Layout): Promise<Scanned
 	if (!located) throw new SessionArchiveError("missing-input", "the file is not an OMP session journal (no session header)");
 	const id = checkSessionId(located.header.id, "the journal header id");
 	const cwd = typeof located.header.cwd === "string" ? located.header.cwd : "";
+	const timestamp = located.header.timestamp;
+	if (typeof timestamp !== "string" || timestamp === "") throw new SessionArchiveError("missing-input", "the journal header has no timestamp");
+	const fileName = sessionFileName(timestamp, id);
 	const manifest = Buffer.from(`${JSON.stringify({ version: SESSION_ARCHIVE_VERSION, id, cwd, omp: "ompc-send" }, null, 2)}\n`);
 	const members: Scanned["members"] = [
 		{ name: MANIFEST_MEMBER, source: { buffer: manifest } },
@@ -318,11 +330,15 @@ async function scanSession(sessionFile: string, layout: Layout): Promise<Scanned
 	const references = new Set<string>(headerReferences(located.header));
 	const skippedSymlinks: string[] = [];
 	let children = 0;
+	let artifactCount = 0;
+	let artifactBytes = 0;
 	if (artifactsDir !== undefined) {
 		for (const file of await listFiles(artifactsDir, skippedSymlinks)) {
 			const full = path.join(artifactsDir, ...file.rel.split("/"));
 			members.push({ name: `${ARTIFACTS_PREFIX}${file.rel}`, source: { path: full, size: file.size } });
 			bytes += file.size;
+			artifactCount++;
+			artifactBytes += file.size;
 			if (!file.rel.endsWith(".jsonl")) continue;
 			const content = await readFile(full);
 			const text = content.toString("utf8");
@@ -335,12 +351,16 @@ async function scanSession(sessionFile: string, layout: Layout): Promise<Scanned
 	}
 	const blobRoot = blobsDir(layout);
 	const missingBlobs: string[] = [];
+	let blobCount = 0;
+	let blobBytes = 0;
 	for (const hash of [...hashes].sort()) {
 		const blobPath = path.join(blobRoot, hash);
 		const info = await stat(blobPath).catch(() => undefined);
 		if (info?.isFile()) {
 			members.push({ name: `${BLOBS_PREFIX}${hash}`, source: { path: blobPath, size: info.size } });
 			bytes += info.size;
+			blobCount++;
+			blobBytes += info.size;
 		} else {
 			missingBlobs.push(hash);
 		}
@@ -348,6 +368,12 @@ async function scanSession(sessionFile: string, layout: Layout): Promise<Scanned
 	return {
 		id,
 		cwd,
+		fileName,
+		journalBytes: journal.length,
+		artifactCount,
+		artifactBytes,
+		blobCount,
+		blobBytes,
 		children,
 		bytes,
 		missingBlobs,

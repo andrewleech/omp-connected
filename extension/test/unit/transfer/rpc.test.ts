@@ -49,7 +49,7 @@ interface SpawnerState {
 	detachError?: Error;
 }
 
-const PLAN_OUTPUT = JSON.stringify({ planId: "plan-1", digest: "digest-1", plan: { entries: [] }, preflight: {} });
+const PLAN_OUTPUT = JSON.stringify({ planId: "plan-1", digest: "digest-1", preflight: {} });
 
 function fakeSpawner(): { spawner: TransferSpawner; state: SpawnerState } {
 	const state: SpawnerState = {
@@ -134,7 +134,6 @@ function commitParams(overrides: Record<string, unknown> = {}) {
 	return {
 		planId: "plan-1",
 		planDigest: "digest-1",
-		projectMode: "session-only",
 		acceptIncomplete: false,
 		operation: { id: "op-1", token: TOKEN, renewalSecret: RENEWAL, hubUrl: "http://hub-host:8787" },
 		...overrides,
@@ -196,8 +195,8 @@ test("plan needs no configured destination: any other host id is passed to the w
 
 test("plan writes the session facts to a private request file and returns the worker's JSON", async () => {
 	const { rpc, state } = harness();
-	const result = await rpc.plan({ destination: DEST, projectMode: "update", destinationPath: "/home/user/other/" });
-	expect(result).toEqual({ planId: "plan-1", digest: "digest-1", plan: { entries: [] }, preflight: {} });
+	const result = await rpc.plan({ destination: DEST, destinationPath: "/home/user/other/" });
+	expect(result).toEqual({ planId: "plan-1", digest: "digest-1", preflight: {} });
 	expect(state.runs).toHaveLength(1);
 	const argv = state.runs[0];
 	expect(argv.slice(0, 3)).toEqual([WORKER, "plan", "--request"]);
@@ -207,7 +206,6 @@ test("plan writes the session facts to a private request file and returns the wo
 	expect(state.planRequestMode).toBe(0o600);
 	expect(state.planRequest).toEqual({
 		destination: DEST,
-		projectMode: "update",
 		destinationPath: "/home/user/other",
 		planCredential: { ...PLAN_CREDENTIAL, hubUrl: "http://hub-host:8787/" },
 		session: {
@@ -229,7 +227,6 @@ test("plan rejects bad input before spawning", async () => {
 	const { rpc, state } = harness();
 	expect(await rpcCode(rpc.plan({ destination: "has space" }))).toBe(RpcCode.Invalid);
 	expect(await rpcCode(rpc.plan({}))).toBe(RpcCode.Invalid);
-	expect(await rpcCode(rpc.plan({ destination: DEST, projectMode: "overwrite" }))).toBe(RpcCode.Invalid);
 	for (const destinationPath of ["", "relative/path", "~other/x", "/a/../b", "/tmp/a\nb", 5, `/${"a".repeat(4096)}`]) {
 		expect(await rpcCode(rpc.plan({ destination: DEST, destinationPath }))).toBe(RpcCode.Invalid);
 	}
@@ -273,7 +270,6 @@ test("commit writes request.json with mode 0600 and spawns the worker without se
 		renewalSecret: RENEWAL,
 		planId: "plan-1",
 		planDigest: "digest-1",
-		projectMode: "session-only",
 		acceptIncomplete: false,
 		destination: DEST,
 		session: {
@@ -289,7 +285,7 @@ test("commit writes request.json with mode 0600 and spawns the worker without se
 	});
 });
 
-test("commit validates ids, digest, mode, credentials and plan identity before touching disk", async () => {
+test("commit validates ids, digest, credentials and plan identity before touching disk", async () => {
 	const { rpc, state } = harness();
 	await rpc.plan({ destination: DEST });
 	const op = (over: Record<string, unknown>) => ({ ...commitParams().operation, ...over });
@@ -297,7 +293,6 @@ test("commit validates ids, digest, mode, credentials and plan identity before t
 		commitParams({ planId: "../plan" }),
 		commitParams({ planId: 5 }),
 		commitParams({ planDigest: "bad digest;" }),
-		commitParams({ projectMode: "overwrite" }),
 		commitParams({ acceptIncomplete: "yes" }),
 		commitParams({ operation: "op-1" }),
 		commitParams({ operation: op({ id: "../escape" }) }),
@@ -314,13 +309,6 @@ test("commit validates ids, digest, mode, credentials and plan identity before t
 	expect(await rpcCode(rpc.commit(commitParams({ planDigest: "digest-2" })))).toBe(RpcCode.Changed);
 	expect(state.detached).toHaveLength(0);
 	expect(await fs.readdir(journalDir)).not.toContain("op-1");
-});
-
-test("commit refuses a project mode that differs from an explicitly planned one", async () => {
-	const { rpc } = harness();
-	await rpc.plan({ destination: DEST, projectMode: "update" });
-	expect(await rpcCode(rpc.commit(commitParams({ projectMode: "session-only" })))).toBe(RpcCode.Changed);
-	expect((await rpc.commit(commitParams({ projectMode: "update" }))).operationId).toBe("op-1");
 });
 
 test("a second commit is refused while the first operation is active, and for an existing operation id", async () => {
@@ -477,7 +465,6 @@ test("polling stops once the operation record is terminal", async () => {
 		role: "source",
 		sessionId: "session-1",
 		planDigest: "digest-1",
-		projectMode: "session-only",
 	});
 	await journal.transition("op-1", "aborting");
 	await journal.transition("op-1", "rolled-back");
@@ -495,7 +482,6 @@ test("a non-terminal operation record does not stop polling", async () => {
 		role: "source",
 		sessionId: "session-1",
 		planDigest: "digest-1",
-		projectMode: "session-only",
 	});
 	await writeStopRequest();
 	await rpc.pollNow();
@@ -634,7 +620,6 @@ test("an operation that is aborting turns the ok ack into a nack and does not sh
 		role: "source",
 		sessionId: "session-1",
 		planDigest: "digest-1",
-		projectMode: "session-only",
 	});
 	await journal.transition("op-1", "aborting");
 	await writeStopRequest();
@@ -702,7 +687,6 @@ test("clearArrivalEnv removes both arrival variables and leaves others", () => {
 const PLAN_WITH_PATH = JSON.stringify({
 	planId: "plan-1",
 	digest: "digest-1",
-	plan: { entries: [] },
 	preflight: {},
 	destinationPath: "/home/other/project",
 	destinationHome: "/home/other",

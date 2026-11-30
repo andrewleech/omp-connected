@@ -17,45 +17,32 @@ import {
 	OPERATION_ID_PATTERN,
 	OperationJournal,
 	type OperationRecord,
-	type ProjectMode,
 	type TransferState,
 } from "./journal.js";
+import { DestinationPathError, validateDestinationPath } from "./destination-path.js";
 import {
-	applyProjectUpdate,
-	buildManifest,
-	computePlanDigest,
-	ProjectSyncError,
-	publishNewProject,
-	restoreProjectUpdate,
-	validateDestinationPath,
-	type ProjectPlan,
-	type TreeManifest,
-} from "./project-sync.js";
-import {
+	blobsDir,
+	findSessionCopies,
 	type Layout,
-	locateSession,
 	removePlacedSession,
 	SessionArchiveError,
 	sessionDirFor,
 	unpackSession,
 } from "./session-archive.js";
 
-export const HELPER_PROTOCOL = 1;
+export const HELPER_PROTOCOL = 2;
 export const MAX_REQUEST_BYTES = 1024 * 1024;
 
 const STDIN_TIMEOUT_MS = 60_000;
 const SPAWN_SETTLE_MS = 15_000;
 const MAX_PATH_LENGTH = 4096;
-const MAX_LIST_ENTRIES = 256;
-const MAX_KNOWN_USERS = 50;
 const MAX_ARRIVAL_BYTES = 64 * 1024;
-/** An undo manifest lists every touched path, so it can be much larger than the small marker files. */
-const MAX_UNDO_BYTES = 64 * 1024 * 1024;
 
 const SESSION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const NONCE_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 const DIGEST_PATTERN = /^[\x21-\x7e]{1,256}$/;
+const SESSION_FILE_PATTERN = /^[\w-]{1,64}_[A-Za-z0-9][A-Za-z0-9_-]{0,127}\.jsonl$/;
 // biome-ignore lint/suspicious/noControlCharactersInRegex: rejecting control characters is the point
 const CONTROL_PATTERN = /[\x00-\x1f\x7f]/;
 
@@ -93,12 +80,6 @@ export interface SpawnResult {
 	stderr?: string;
 }
 
-export interface KnownUser {
-	pid: number;
-	cwd: string;
-	command: string;
-}
-
 export interface HelperDeps {
 	env: NodeJS.ProcessEnv;
 	home: string;
@@ -108,15 +89,12 @@ export interface HelperDeps {
 	/** Absolute OMP binary (or `OMP_BIN` value), or null when none is installed. */
 	resolveOmpBin(): string | null;
 	resolveOmpc(): string | null;
-	hasRsync(): boolean;
 	ompVersion(bin: string): Promise<string | null>;
 	spawnDetached(
 		command: string,
 		args: string[],
 		options: { cwd: string; env: NodeJS.ProcessEnv },
 	): Promise<SpawnResult>;
-	gitDirty(dir: string): Promise<boolean | null>;
-	knownUsers(dir: string): Promise<KnownUser[]>;
 	pidAlive(pid: number): boolean;
 	freeBytes(target: string): Promise<number | null>;
 	log(line: string): void;
@@ -188,56 +166,6 @@ function defaultSpawnDetached(
 	});
 }
 
-function defaultGitDirty(dir: string): Promise<boolean | null> {
-	return fs.lstat(path.join(dir, ".git")).then(
-		() =>
-			new Promise<boolean | null>((resolve) => {
-				execFile(
-					"git",
-					["-c", "core.fsmonitor=false", "-C", dir, "status", "--porcelain"],
-					{
-						timeout: 20_000,
-						maxBuffer: 1024 * 1024,
-						env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" },
-					},
-					(error, stdout) => resolve(error ? null : String(stdout).trim().length > 0),
-				);
-			}),
-		() => null,
-	);
-}
-
-async function defaultKnownUsers(dir: string): Promise<KnownUser[]> {
-	let names: string[];
-	try {
-		names = await fs.readdir("/proc");
-	} catch {
-		return [];
-	}
-	const users: KnownUser[] = [];
-	for (const name of names) {
-		if (!/^\d+$/.test(name)) continue;
-		const pid = Number(name);
-		if (pid === process.pid) continue;
-		let cwd: string;
-		try {
-			cwd = await fs.readlink(`/proc/${name}/cwd`);
-		} catch {
-			continue;
-		}
-		if (cwd !== dir && !cwd.startsWith(`${dir}/`)) continue;
-		let command = "";
-		try {
-			command = (await fs.readFile(`/proc/${name}/comm`, "utf8")).trim();
-		} catch {
-			// process ended or is not readable
-		}
-		users.push({ pid, cwd, command });
-		if (users.length >= MAX_KNOWN_USERS) break;
-	}
-	return users;
-}
-
 function defaultPidAlive(pid: number): boolean {
 	try {
 		process.kill(pid, 0);
@@ -285,11 +213,8 @@ export function createDeps(overrides: Partial<HelperDeps> = {}): HelperDeps {
 			},
 			resolveOmpBin: () => resolveBinary("omp", env, home, "OMP_BIN"),
 			resolveOmpc: () => resolveBinary("ompc", env, home),
-			hasRsync: () => resolveBinary("rsync", env, home) !== null,
 			ompVersion: defaultOmpVersion,
 			spawnDetached: defaultSpawnDetached,
-			gitDirty: defaultGitDirty,
-			knownUsers: defaultKnownUsers,
 			pidAlive: defaultPidAlive,
 			freeBytes: defaultFreeBytes,
 			log: (line: string) => {
@@ -333,13 +258,6 @@ function checkPath(value: unknown, label: string): string {
 	return value;
 }
 
-function optionalBool(req: Record<string, unknown>, key: string): boolean {
-	const value = req[key];
-	if (value === undefined) return false;
-	if (typeof value !== "boolean") throw invalid(`${key} must be a boolean`);
-	return value;
-}
-
 function optionalText(req: Record<string, unknown>, key: string): string | undefined {
 	const value = req[key];
 	if (value === undefined) return undefined;
@@ -347,17 +265,6 @@ function optionalText(req: Record<string, unknown>, key: string): string | undef
 		throw invalid(`${key} must be a short plain string`);
 	}
 	return value;
-}
-
-function stringList(value: unknown, label: string): string[] | undefined {
-	if (value === undefined) return undefined;
-	if (!Array.isArray(value) || value.length > MAX_LIST_ENTRIES) throw invalid(`${label} must be an array of at most ${MAX_LIST_ENTRIES} strings`);
-	for (const entry of value) {
-		if (typeof entry !== "string" || entry === "" || entry.length > MAX_PATH_LENGTH || entry.includes("\0")) {
-			throw invalid(`${label} entries must be non-empty strings`);
-		}
-	}
-	return value as string[];
 }
 
 /** Options for `validateDestinationPath`: `~` expands against home, and the journal directory is never a project target. */
@@ -382,8 +289,6 @@ interface Ctx {
 const opDir = (ctx: Ctx, id: string) => path.join(ctx.deps.journalDir, id);
 const stageRoot = (ctx: Ctx, id: string) => path.join(opDir(ctx, id), "stage");
 const archivePathOf = (ctx: Ctx, id: string) => path.join(stageRoot(ctx, id), "archive", "session.tar");
-const projectStagingOf = (ctx: Ctx, id: string) => path.join(stageRoot(ctx, id), "project");
-const undoDirOf = (ctx: Ctx, id: string) => path.join(opDir(ctx, id), "undo");
 
 async function ensurePrivateDir(dir: string): Promise<void> {
 	await fs.mkdir(dir, { recursive: true, mode: 0o700 });
@@ -465,7 +370,7 @@ function layoutOf(deps: HelperDeps): Layout {
 
 async function recordFailure(ctx: Ctx, id: string, error: unknown): Promise<void> {
 	const known =
-		error instanceof HelperError || error instanceof ProjectSyncError || error instanceof JournalError || error instanceof SessionArchiveError;
+		error instanceof HelperError || error instanceof DestinationPathError || error instanceof JournalError || error instanceof SessionArchiveError;
 	const code = known ? (error as { code: string }).code : "internal";
 	const message = error instanceof Error ? error.message : String(error);
 	await ctx.journal.fail(id, { code, message: message.slice(0, 500) }).catch(() => {});
@@ -485,7 +390,7 @@ async function checkCwd(ctx: Ctx, record: OperationRecord, raw: unknown, mustExi
 	}
 	if (mustExist) {
 		const stat = await fs.stat(cwd).catch(() => undefined);
-		if (!stat?.isDirectory()) throw new HelperError("cwd-missing", "cwd is not an existing directory");
+		if (!stat?.isDirectory()) throw new HelperError("cwd-missing", "The project folder does not exist.");
 	}
 	return cwd;
 }
@@ -505,56 +410,55 @@ async function opHello(ctx: Ctx): Promise<Record<string, unknown>> {
 		ompBin,
 		ompVersion: ompBin ? await deps.ompVersion(ompBin) : null,
 		ompc: deps.resolveOmpc(),
-		rsync: deps.hasRsync(),
 		freeBytes: await deps.freeBytes(deps.home),
 		transferProtocol: HELPER_PROTOCOL,
 	};
 }
 
-/** `st_dev` of the deepest existing ancestor of `target`. */
-async function deviceOf(target: string): Promise<number> {
+/** The deepest existing ancestor of `target` (itself when it exists). */
+async function existingAncestor(target: string): Promise<string> {
 	let current = target;
 	for (;;) {
 		try {
-			return (await fs.stat(current)).dev;
+			await fs.stat(current);
+			return current;
 		} catch (error) {
 			const code = (error as NodeJS.ErrnoException).code;
 			if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
 		}
 		const parent = path.dirname(current);
-		if (parent === current) throw new HelperError("stage-unsafe", `no existing ancestor for ${target}`);
+		if (parent === current) return current;
 		current = parent;
 	}
 }
 
+/** Where the session files would go for a project path, what is already there, and the free space. */
 async function opInspect(ctx: Ctx): Promise<Record<string, unknown>> {
 	const { deps, req } = ctx;
 	const sessionId = reqSessionId(req);
-	const projectPath = checkPath(req.projectPath, "projectPath");
-	const exclude = stringList(req.exclude, "exclude") ?? [];
-	const resolvedProject = await validateDestinationPath(projectPath, pathOptions(deps));
-
-	const stat = await fs.lstat(resolvedProject).catch((error: NodeJS.ErrnoException) => {
-		if (error.code === "ENOENT" || error.code === "ENOTDIR") return undefined;
-		throw error;
-	});
-	const isDirectory = stat?.isDirectory() ?? false;
-	let manifest: TreeManifest | undefined;
-	if (isDirectory) manifest = await buildManifest(resolvedProject, { exclude });
-
-	const sessionFile = await locateSession(sessionId, resolvedProject, layoutOf(deps));
-	// A created project is renamed out of staging, which only works within one filesystem.
-	const stagingSameFilesystem = (await deviceOf(deps.journalDir)) === (await deviceOf(resolvedProject));
-
+	const fileName = reqPattern(req, "fileName", SESSION_FILE_PATTERN);
+	if (!fileName.endsWith(`_${sessionId}.jsonl`)) throw invalid("fileName is malformed");
+	const resolvedProject = await validateDestinationPath(checkPath(req.projectPath, "projectPath"), pathOptions(deps));
+	const project = await fs.stat(resolvedProject).catch(() => undefined);
+	const layout = layoutOf(deps);
+	const sessionDir = sessionDirFor(resolvedProject, layout);
+	const landing = {
+		journal: path.join(sessionDir, fileName),
+		artifacts: path.join(sessionDir, fileName.slice(0, -".jsonl".length)),
+		blobs: blobsDir(layout),
+	};
+	const existing: string[] = [];
+	for (const target of [landing.journal, landing.artifacts]) {
+		if (await fs.lstat(target).then(() => true, () => false)) existing.push(target);
+	}
+	for (const copy of await findSessionCopies(sessionId, layout)) if (copy !== landing.journal) existing.push(copy);
 	return {
 		resolvedProject,
-		exists: stat !== undefined,
-		isDirectory,
-		stagingSameFilesystem,
-		...(manifest && { manifest }),
-		gitDirty: isDirectory ? await deps.gitDirty(resolvedProject) : null,
-		knownUsers: isDirectory ? await deps.knownUsers(resolvedProject) : [],
-		session: { existsLocally: sessionFile !== null, sessionFile },
+		projectExists: project?.isDirectory() ?? false,
+		sessionDir,
+		landing,
+		existing,
+		freeBytes: await deps.freeBytes(await existingAncestor(sessionDir)),
 	};
 }
 
@@ -563,10 +467,6 @@ async function opPrepare(ctx: Ctx): Promise<Record<string, unknown>> {
 	const operationId = reqOperationId(req);
 	const sessionId = reqSessionId(req);
 	const planDigest = reqPattern(req, "planDigest", DIGEST_PATTERN);
-	const projectMode = (req.projectMode ?? "session-only") as ProjectMode;
-	if (projectMode !== "create" && projectMode !== "session-only" && projectMode !== "update") {
-		throw invalid("projectMode is malformed");
-	}
 	let destinationProject: string | undefined;
 	if (req.destinationProject !== undefined) {
 		destinationProject = await validateDestinationPath(
@@ -596,7 +496,6 @@ async function opPrepare(ctx: Ctx): Promise<Record<string, unknown>> {
 				role: "destination",
 				sessionId,
 				planDigest,
-				projectMode,
 				...(destinationName !== undefined && { destinationName }),
 				...(destinationProject !== undefined && { destinationProject }),
 				...(sessionName !== undefined && { sessionName }),
@@ -624,10 +523,8 @@ async function opStageDir(ctx: Ctx): Promise<Record<string, unknown>> {
 	const record = await loadRecord(ctx, operationId);
 	assertStateAtMost(record, "publishing");
 	const archivePath = archivePathOf(ctx, operationId);
-	const projectStaging = projectStagingOf(ctx, operationId);
-	const undoDir = undoDirOf(ctx, operationId);
 	const root = stageRoot(ctx, operationId);
-	for (const dir of [opDir(ctx, operationId), root, path.dirname(archivePath), projectStaging, undoDir]) {
+	for (const dir of [opDir(ctx, operationId), root, path.dirname(archivePath)]) {
 		await ensurePrivateDir(dir);
 	}
 	const metaFile = path.join(opDir(ctx, operationId), STAGE_META_FILE);
@@ -639,7 +536,7 @@ async function opStageDir(ctx: Ctx): Promise<Record<string, unknown>> {
 		const meta = await readJsonFile(metaFile, MAX_ARRIVAL_BYTES).catch(() => undefined);
 		if (isObject(meta) && typeof meta.totalBytes === "number") totalBytes = meta.totalBytes;
 	}
-	return { stagingRoot: root, archivePath, projectStaging, undoDir, totalBytes };
+	return { stagingRoot: root, archivePath, totalBytes };
 }
 
 /** Regular files under the stage directory, by relative POSIX path. Symlinks and special files are not followed or listed. */
@@ -707,176 +604,6 @@ async function opImportSession(ctx: Ctx): Promise<Record<string, unknown>> {
 		await recordFailure(ctx, operationId, error);
 		throw error;
 	}
-}
-
-function summarisePlan(plan: ProjectPlan | undefined, backupDir: string | null): Record<string, unknown> {
-	const entries = plan?.entries ?? [];
-	const count = (action: string) => entries.filter((entry) => entry.action === action).length;
-	return {
-		entries: entries.length,
-		created: count("add"),
-		replaced: count("replace"),
-		modeChanged: count("mode-change"),
-		backupDir,
-	};
-}
-
-function checkPlan(plan: unknown, mode: "create" | "update", record: OperationRecord, req: Record<string, unknown>): ProjectPlan {
-	if (!isObject(plan) || !Array.isArray(plan.entries) || typeof plan.digest !== "string") {
-		throw new ProjectSyncError("invalid-plan", "plan is missing or malformed");
-	}
-	const typed = plan as unknown as ProjectPlan;
-	if (typed.mode !== mode) throw new ProjectSyncError("invalid-plan", `plan mode ${String(typed.mode)} does not match ${mode}`);
-	let digest: string;
-	try {
-		digest = computePlanDigest(typed);
-	} catch {
-		throw new ProjectSyncError("invalid-plan", "plan cannot be hashed");
-	}
-	if (digest !== typed.digest) throw new ProjectSyncError("invalid-plan", "plan digest does not match its content");
-	if (Array.isArray(typed.conflicts) && typed.conflicts.length > 0) {
-		throw new ProjectSyncError("conflicts", "plan has unresolved conflicts", typed.conflicts.map((c) => c.path));
-	}
-	const bound = req.planDigest === undefined ? typed.digest : reqPattern(req, "planDigest", DIGEST_PATTERN);
-	if (bound !== record.planDigest) throw new HelperError("plan-mismatch", "plan is not the plan this operation prepared");
-	return typed;
-}
-
-/** A created tree is published only when it is exactly what the plan lists. */
-async function verifyStaging(stagingDir: string, plan: ProjectPlan): Promise<void> {
-	const manifest = await buildManifest(stagingDir);
-	const got = new Map(manifest.entries.map((entry) => [entry.path, entry]));
-	const want = new Map(plan.entries.map((entry) => [entry.path, entry]));
-	const bad: string[] = [];
-	for (const [rel, entry] of want) {
-		const seen = got.get(rel);
-		if (
-			!seen ||
-			seen.kind !== entry.kind ||
-			(entry.kind === "file" && seen.sha256 !== entry.sha256) ||
-			(entry.kind === "symlink" && seen.target !== entry.target)
-		) {
-			bad.push(rel);
-		}
-	}
-	for (const rel of got.keys()) if (!want.has(rel)) bad.push(rel);
-	if (bad.length > 0) {
-		throw new ProjectSyncError("staging-mismatch", `staged tree does not match the plan: ${bad.slice(0, 20).join(", ")}`, bad.slice(0, 50));
-	}
-}
-
-/** Staged directories are private (0700); a published project gets ordinary directory modes. Files keep their staged modes. */
-async function normaliseDirModes(root: string): Promise<void> {
-	const mode = (0o777 & ~process.umask()) | 0o700;
-	const pending = [root];
-	while (pending.length > 0) {
-		const dir = pending.pop() as string;
-		await fs.chmod(dir, mode);
-		for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
-			if (entry.isDirectory()) pending.push(path.join(dir, entry.name));
-		}
-	}
-}
-
-/** True when a create was already renamed into place and holds exactly the planned tree. */
-async function createAlreadyApplied(destRoot: string, plan: ProjectPlan): Promise<boolean> {
-	const stat = await fs.lstat(destRoot).catch(() => undefined);
-	if (!stat?.isDirectory()) return false;
-	return verifyStaging(destRoot, plan).then(() => true, () => false);
-}
-
-/** True when the undo manifest records a finished apply of exactly this plan. */
-async function updateAlreadyApplied(undoDir: string, plan: ProjectPlan): Promise<boolean> {
-	// "undo.json" is the manifest file name written by applyProjectUpdate.
-	const undo = await readJsonFile(path.join(undoDir, "undo.json"), MAX_UNDO_BYTES).catch(() => undefined);
-	return isObject(undo) && undo.status === "applied" && undo.planDigest === plan.digest;
-}
-
-async function opPublishProject(ctx: Ctx): Promise<Record<string, unknown>> {
-	const { req, deps } = ctx;
-	const operationId = reqOperationId(req);
-	const mode = req.mode;
-	if (mode !== "create" && mode !== "update" && mode !== "session-only") throw invalid("mode is malformed");
-	const record = await loadRecord(ctx, operationId);
-	const destRoot = await validateDestinationPath(checkPath(req.destRoot, "destRoot"), pathOptions(deps));
-	if (record.destinationProject !== undefined) {
-		const project = await validateDestinationPath(record.destinationProject, pathOptions(deps));
-		if (project !== destRoot) throw new HelperError("destination-mismatch", "destRoot is not the operation's destination project");
-	}
-
-	const markerFile = path.join(opDir(ctx, operationId), "project-published.json");
-	const applyingFile = path.join(opDir(ctx, operationId), "project-applying.json");
-	const marker = await readJsonFile(markerFile, MAX_ARRIVAL_BYTES);
-	if (marker !== undefined) {
-		if (isObject(marker) && marker.restored === true) {
-			throw new HelperError("project-restored", "the project change was restored; this operation cannot publish or launch it again");
-		}
-		if (isObject(marker) && marker.mode === mode && marker.destRoot === destRoot) {
-			return { mode, destRoot, undo: marker.undo ?? null, replayed: true };
-		}
-		throw new HelperError("already-published", "this operation already published a different project change");
-	}
-
-	if (mode === "session-only") {
-		const stat = await fs.stat(destRoot).catch(() => undefined);
-		if (!stat?.isDirectory()) throw new HelperError("destination-missing", "session-only requires an existing project directory");
-		return { mode, destRoot, undo: summarisePlan(undefined, null) };
-	}
-
-	assertStateAtMost(record, "publishing");
-	const plan = checkPlan(req.plan, mode, record, req);
-	const undoDir = undoDirOf(ctx, operationId);
-	const finish = async (undo: Record<string, unknown>, replayed: boolean): Promise<Record<string, unknown>> => {
-		await writeJsonPrivate(markerFile, { mode, destRoot, undo, planDigest: plan.digest, at: new Date().toISOString() });
-		return { mode, destRoot, undo, ...(replayed && { replayed: true }) };
-	};
-
-	// A previous call that wrote the applying marker may have finished before it could write the final one.
-	const applying = await readJsonFile(applyingFile, MAX_ARRIVAL_BYTES).catch(() => undefined);
-	if (isObject(applying) && applying.mode === mode && applying.destRoot === destRoot && applying.planDigest === plan.digest) {
-		const done = mode === "create" ? await createAlreadyApplied(destRoot, plan) : await updateAlreadyApplied(undoDir, plan);
-		if (done) return finish(summarisePlan(plan, mode === "create" ? null : undoDir), true);
-	}
-
-	const staging = projectStagingOf(ctx, operationId);
-	const stagingStat = await fs.lstat(staging).catch(() => undefined);
-	if (!stagingStat?.isDirectory()) throw new HelperError("staging-missing", "no project staging directory; run stage-dir first");
-
-	const writeApplying = () =>
-		writeJsonPrivate(applyingFile, { mode, destRoot, planDigest: plan.digest, at: new Date().toISOString() });
-	let undo: Record<string, unknown>;
-	if (mode === "create") {
-		if (await fs.lstat(destRoot).then(() => true, () => false)) {
-			throw new ProjectSyncError("destination-exists", `destination already exists: ${destRoot}`);
-		}
-		await verifyStaging(staging, plan);
-		await advanceTo(ctx.journal, operationId, "publishing", "publish-project");
-		try {
-			await writeApplying();
-			// Upload chunks live beside the project staging directory, never inside it.
-			await fs.rm(path.join(stageRoot(ctx, operationId), ".parts"), { recursive: true, force: true });
-			await normaliseDirModes(staging);
-			await publishNewProject(staging, destRoot);
-		} catch (error) {
-			await recordFailure(ctx, operationId, error);
-			throw error;
-		}
-		undo = summarisePlan(plan, null);
-	} else {
-		const rootStat = await fs.stat(destRoot).catch(() => undefined);
-		if (!rootStat?.isDirectory()) throw new HelperError("destination-missing", "update requires an existing project directory");
-		await advanceTo(ctx.journal, operationId, "publishing", "publish-project");
-		try {
-			await ensurePrivateDir(undoDir);
-			await writeApplying();
-			await applyProjectUpdate({ stagingDir: staging, destRoot, plan, undoDir });
-		} catch (error) {
-			await recordFailure(ctx, operationId, error);
-			throw error;
-		}
-		undo = summarisePlan(plan, undoDir);
-	}
-	return finish(undo, false);
 }
 
 type LaunchPhase = "attempt" | "spawning" | "spawned" | "failed";
@@ -964,13 +691,6 @@ async function opLaunch(ctx: Ctx): Promise<Record<string, unknown>> {
 		if (imported.sessionFile !== sessionFileRaw) throw new HelperError("session-mismatch", "sessionFile is not the imported session");
 		const sessionFileStat = await fs.lstat(sessionFileRaw).catch(() => undefined);
 		if (!sessionFileStat?.isFile()) throw new HelperError("session-file-missing", "imported session file does not exist");
-		if (record.projectMode !== "session-only") {
-			const published = await readJsonFile(path.join(opDir(ctx, operationId), "project-published.json"), MAX_ARRIVAL_BYTES);
-			if (published === undefined) throw new HelperError("project-not-published", "the project has not been published");
-			if (isObject(published) && published.restored === true) {
-				throw new HelperError("project-restored", "the project change was restored; launching would run against a reverted project");
-			}
-		}
 		const cwd = await checkCwd(ctx, record, req.cwd, true);
 		const ompc = deps.resolveOmpc();
 		if (!ompc) throw new HelperError("ompc-missing", "ompc is not installed on the destination");
@@ -1116,18 +836,6 @@ async function opStatus(ctx: Ctx): Promise<Record<string, unknown>> {
 	};
 }
 
-async function opRestoreProject(ctx: Ctx): Promise<Record<string, unknown>> {
-	const operationId = reqOperationId(ctx.req);
-	await loadRecord(ctx, operationId);
-	const { restored, conflicts } = await restoreProjectUpdate(undoDirOf(ctx, operationId));
-	// Any restore attempt invalidates the published marker: the project no longer matches what was imported for.
-	const markerFile = path.join(opDir(ctx, operationId), "project-published.json");
-	const marker = await readJsonFile(markerFile, MAX_ARRIVAL_BYTES).catch(() => undefined);
-	const flagged = isObject(marker);
-	if (flagged) await writeJsonPrivate(markerFile, { ...marker, restored: true, restoredAt: new Date().toISOString() });
-	return { restored, conflicts, publishedMarkerFlagged: flagged };
-}
-
 interface ImportedRemoval {
 	removed: string[];
 	kept: boolean;
@@ -1238,14 +946,8 @@ async function removeTree(ctx: Ctx, target: string): Promise<boolean> {
 
 async function opCleanup(ctx: Ctx): Promise<Record<string, unknown>> {
 	const operationId = reqOperationId(ctx.req);
-	const removeBackups = optionalBool(ctx.req, "removeBackups");
-	const record = await loadRecord(ctx, operationId);
-	if (removeBackups && record.state !== "completed" && record.state !== "rolled-back") {
-		throw new HelperError("bad-state", "backups are removed only after the operation completed or rolled back");
-	}
-	const stagingRemoved = await removeTree(ctx, stageRoot(ctx, operationId));
-	const backupsRemoved = removeBackups ? await removeTree(ctx, undoDirOf(ctx, operationId)) : false;
-	return { stagingRemoved, backupsRemoved };
+	await loadRecord(ctx, operationId);
+	return { stagingRemoved: await removeTree(ctx, stageRoot(ctx, operationId)) };
 }
 
 /**
@@ -1279,12 +981,10 @@ const HANDLERS = new Map<string, Handler>([
 	["stage-dir", opStageDir],
 	["stage-status", opStageStatus],
 	["import-session", locked(opImportSession)],
-	["publish-project", locked(opPublishProject)],
 	["launch", locked(opLaunch)],
 	["cancel-launch", opCancelLaunch],
 	["verify-arrival", opVerifyArrival],
 	["status", opStatus],
-	["restore-project", locked(opRestoreProject)],
 	["rollback", locked(opRollback)],
 	["complete", opComplete],
 	["cleanup", locked(opCleanup)],
@@ -1294,9 +994,7 @@ const HANDLERS = new Map<string, Handler>([
 
 function failureReply(error: unknown, log: (line: string) => void): HelperReply {
 	if (error instanceof HelperError) return { ok: false, code: error.code, message: error.message, ...error.extra };
-	if (error instanceof ProjectSyncError) {
-		return { ok: false, code: error.code, message: error.message, ...(error.paths.length > 0 && { paths: error.paths }) };
-	}
+	if (error instanceof DestinationPathError) return { ok: false, code: error.code, message: error.message };
 	if (error instanceof JournalError) {
 		return { ok: false, code: error.code === "not-found" ? "operation-not-found" : error.code, message: error.message };
 	}

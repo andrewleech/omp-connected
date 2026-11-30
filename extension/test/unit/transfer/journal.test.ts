@@ -63,7 +63,6 @@ function init(operationId: string, overrides: Partial<CreateOperationInit> = {})
 		role: "source",
 		sessionId: "session-1",
 		planDigest: "digest",
-		projectMode: "session-only",
 		...overrides,
 	};
 }
@@ -227,7 +226,7 @@ describe("operation ids", () => {
 describe("create, load, list", () => {
 	test("create writes a prepared record with one history entry", async () => {
 		const record = await journal.create(
-			init("op1", { role: "destination", projectMode: "update", destinationName: "box", sourceProject: "/home/user/p" }),
+			init("op1", { role: "destination", destinationName: "box", sourceProject: "/home/user/p" }),
 		);
 		expect(record).toMatchObject({
 			operationId: "op1",
@@ -236,7 +235,6 @@ describe("create, load, list", () => {
 			state: "prepared",
 			lastConfirmedState: "prepared",
 			planDigest: "digest",
-			projectMode: "update",
 			destinationName: "box",
 			sourceProject: "/home/user/p",
 		});
@@ -256,7 +254,6 @@ describe("create, load, list", () => {
 	test("create validates its input", async () => {
 		const bad = [
 			init("a", { role: "x" as never }),
-			init("b", { projectMode: "x" as never }),
 			init("c", { sessionId: "" }),
 			init("d", { planDigest: 5 as never }),
 			init("e", { sessionName: 5 as never }),

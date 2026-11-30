@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { appendFile, chmod, copyFile, cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { appendFile, chmod, copyFile, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import {
@@ -14,7 +14,6 @@ import {
 	type SpawnResult,
 } from "../../../src/transfer/helper.js";
 import { OperationJournal } from "../../../src/transfer/journal.js";
-import { buildManifest, diffManifests } from "../../../src/transfer/project-sync.js";
 import {
 	blobsDir,
 	type Layout,
@@ -104,14 +103,11 @@ function makeDeps(overrides: Partial<HelperDeps> = {}): Partial<HelperDeps> {
 		user: () => "user",
 		resolveOmpBin: () => "/fake/omp",
 		resolveOmpc: () => "/fake/ompc",
-		hasRsync: () => true,
 		ompVersion: async () => "omp 1.2.3",
 		spawnDetached: async (command, args, options) => {
 			spawns.push({ command, args, cwd: options.cwd, env: options.env });
 			return spawnResult;
 		},
-		gitDirty: async () => false,
-		knownUsers: async () => [],
 		pidAlive: () => alive,
 		freeBytes: async () => 1234,
 		log: () => {},
@@ -262,19 +258,20 @@ describe("protocol and validation", () => {
 			ompBin: "/fake/omp",
 			ompVersion: "omp 1.2.3",
 			ompc: "/fake/ompc",
-			rsync: true,
 			freeBytes: 1234,
-			transferProtocol: 1,
+			transferProtocol: 2,
 		});
 	});
 
 	test("hello without omp installed still answers", async () => {
-		const reply = await ok({ op: "hello" }, { resolveOmpBin: () => null, resolveOmpc: () => null, hasRsync: () => false });
-		expect(reply).toMatchObject({ ompBin: null, ompVersion: null, ompc: null, rsync: false });
+		const reply = await ok({ op: "hello" }, { resolveOmpBin: () => null, resolveOmpc: () => null });
+		expect(reply).toMatchObject({ ompBin: null, ompVersion: null, ompc: null });
+		expect(reply.rsync).toBeUndefined();
 	});
 
 	test("protocol mismatch, missing protocol and non-object requests are refused", async () => {
-		expect(fail(await runHelper({ protocol: 2, op: "hello" }, makeDeps())).code).toBe("protocol");
+		expect(fail(await runHelper({ protocol: 1, op: "hello" }, makeDeps())).code).toBe("protocol");
+		expect(fail(await runHelper({ protocol: HELPER_PROTOCOL + 1, op: "hello" }, makeDeps())).code).toBe("protocol");
 		expect(fail(await runHelper({ op: "hello" }, makeDeps())).code).toBe("protocol");
 		expect(fail(await runHelper("hello", makeDeps())).code).toBe("invalid-request");
 		expect(fail(await runHelper([], makeDeps())).code).toBe("invalid-request");
@@ -285,7 +282,7 @@ describe("protocol and validation", () => {
 		for (const op of ["nope", "__proto__", "constructor", "", 7]) {
 			expect(fail(await call({ op })).code).toBe("unknown-op");
 		}
-		expect(fail(await runHelper({ protocol: 1 }, makeDeps())).code).toBe("unknown-op");
+		expect(fail(await runHelper({ protocol: HELPER_PROTOCOL }, makeDeps())).code).toBe("unknown-op");
 	});
 
 	test("hostile ids are rejected before any filesystem access", async () => {
@@ -298,7 +295,7 @@ describe("protocol and validation", () => {
 			const reply = await call({ op: "prepare", operationId: newOp(), sessionId, planDigest: "d" });
 			expect(fail(reply).code).toBe("invalid-request");
 		}
-		for (const op of ["stage-dir", "status", "rollback", "complete", "cleanup", "cancel-launch", "restore-project"]) {
+		for (const op of ["stage-dir", "status", "rollback", "complete", "cleanup", "cancel-launch"]) {
 			expect(fail(await call({ op, operationId: "../x" })).code).toBe("invalid-request");
 		}
 		await expect(stat(sessionsRoot(layout))).rejects.toThrow();
@@ -309,7 +306,7 @@ describe("protocol and validation", () => {
 		const op = newOp();
 		await prepare(op);
 		for (const projectPath of ["relative/path", `${home}/../etc`, `${home}/a/../b`, `${home}//x`, `${home}/x\ny`, `${home}/x\0y`, "", 5]) {
-			const reply = await call({ op: "inspect", sessionId: SID, projectPath });
+			const reply = await call({ op: "inspect", sessionId: SID, projectPath, fileName: fixture.fileName });
 			expect(fail(reply).code).toBe("invalid-request");
 		}
 		await stageArchive(op);
@@ -352,9 +349,9 @@ describe("prepare and stage-dir", () => {
 		const opDir = join(journalDir, op);
 		expect(reply.stagingRoot).toBe(join(opDir, "stage"));
 		expect((reply.archivePath as string).startsWith(join(opDir, "stage"))).toBe(true);
-		expect(reply.projectStaging).toBe(join(opDir, "stage", "project"));
-		expect(reply.undoDir).toBe(join(opDir, "undo"));
-		for (const dir of [opDir, reply.stagingRoot, join(reply.archivePath as string, ".."), reply.projectStaging, reply.undoDir]) {
+		expect(reply.totalBytes).toBeNull();
+		expect(Object.keys(reply).sort()).toEqual(["archivePath", "ok", "stagingRoot", "totalBytes"]);
+		for (const dir of [opDir, reply.stagingRoot, join(reply.archivePath as string, "..")]) {
 			const info = await lstat(resolve(dir as string));
 			expect(info.isDirectory()).toBe(true);
 			expect(info.mode & 0o077).toBe(0);
@@ -371,48 +368,137 @@ describe("prepare and stage-dir", () => {
 		const op = newOp();
 		await prepare(op);
 		const first = await ok({ op: "stage-dir", operationId: op });
-		await chmod(first.projectStaging as string, 0o755);
+		await chmod(first.stagingRoot as string, 0o755);
 		await ok({ op: "stage-dir", operationId: op });
-		expect((await stat(first.projectStaging as string)).mode & 0o077).toBe(0);
+		expect((await stat(first.stagingRoot as string)).mode & 0o077).toBe(0);
 	});
 });
 
 describe("inspect", () => {
-	test("an absent project reports exists false", async () => {
-		const reply = await ok({ op: "inspect", sessionId: SID, projectPath: join(home, "new-proj") });
-		expect(reply).toMatchObject({
-			resolvedProject: join(home, "new-proj"),
-			exists: false,
-			isDirectory: false,
-			gitDirty: null,
-			knownUsers: [],
-			session: { existsLocally: false, sessionFile: null },
-		});
-		expect(reply.manifest).toBeUndefined();
-		expect(reply.session).toEqual({ existsLocally: false, sessionFile: null });
+	const inspectRequest = (projectPath: string, extra: Record<string, unknown> = {}) => ({
+		op: "inspect",
+		sessionId: SID,
+		projectPath,
+		fileName: fixture.fileName,
+		...extra,
 	});
 
-	test("an existing project returns its manifest, git state and users", async () => {
+	test("an absent project reports where the session would land and nothing existing", async () => {
+		const project = join(home, "new-proj");
+		const where = placed(project);
+		const reply = await ok(inspectRequest(project));
+		expect(reply).toEqual({
+			ok: true,
+			resolvedProject: project,
+			projectExists: false,
+			sessionDir: where.dir,
+			landing: { journal: where.journal, artifacts: where.artifacts, blobs: blobsDir(layout) },
+			existing: [],
+			freeBytes: 1234,
+		});
+		expect(await listTree(dataRoot())).toEqual([]);
+	});
+
+	test("an existing directory is a project that exists; a file is not", async () => {
 		const project = join(home, "proj");
-		await mkdir(join(project, "sub"), { recursive: true });
-		await writeFile(join(project, "a.txt"), "hello");
-		await writeFile(join(project, "skip.log"), "x");
-		const users = [{ pid: 9, cwd: project, command: "vim" }];
-		const reply = await ok(
-			{ op: "inspect", sessionId: SID, projectPath: project, exclude: ["*.log"] },
-			{ gitDirty: async () => true, knownUsers: async () => users },
-		);
-		expect(reply).toMatchObject({ exists: true, isDirectory: true, gitDirty: true, knownUsers: users });
-		const paths = (reply.manifest as { entries: { path: string }[] }).entries.map((e) => e.path);
-		expect(paths).toEqual(["a.txt", "sub"]);
-		expect(reply.session).toEqual({ existsLocally: false, sessionFile: null });
+		await mkdir(project, { recursive: true });
+		expect((await ok(inspectRequest(project))).projectExists).toBe(true);
+		await writeFile(join(home, "a-file"), "x");
+		expect((await ok(inspectRequest(join(home, "a-file")))).projectExists).toBe(false);
+	});
+
+	test("the landing paths follow the destination's session layout", async () => {
+		const project = join(root, "outside-home", "proj");
+		const reply = await ok(inspectRequest(project));
+		expect(reply.sessionDir).toBe(sessionDirFor(project, layout));
+		expect(reply.landing).toEqual({
+			journal: join(sessionDirFor(project, layout), fixture.fileName),
+			artifacts: join(sessionDirFor(project, layout), fixture.stem),
+			blobs: join(dataRoot(), "blobs"),
+		});
+	});
+
+	test("freeBytes comes from deps.freeBytes for the deepest existing ancestor of the session directory", async () => {
+		const project = join(home, "proj");
+		const asked: string[] = [];
+		const freeBytes = async (target: string) => {
+			asked.push(target);
+			return 987654321;
+		};
+		expect((await ok(inspectRequest(project), { freeBytes })).freeBytes).toBe(987654321);
+		expect(asked).toEqual([home]);
+		const dir = placed(project).dir;
+		await mkdir(dir, { recursive: true });
+		asked.length = 0;
+		await ok(inspectRequest(project), { freeBytes });
+		expect(asked).toEqual([dir]);
+		expect((await ok(inspectRequest(project), { freeBytes: async () => null })).freeBytes).toBeNull();
+	});
+
+	test("reports the journal and artifacts already at the landing place", async () => {
+		const { cwd } = await importedOperation(newOp());
+		const where = placed(cwd);
+		expect((await ok(inspectRequest(cwd))).existing).toEqual([where.journal, where.artifacts]);
+		await rm(where.artifacts, { recursive: true });
+		expect((await ok(inspectRequest(cwd))).existing).toEqual([where.journal]);
+	});
+
+	test("reports copies of the session filed under another name or another project", async () => {
+		const project = join(home, "proj");
+		const where = placed(project);
+		const other = await unpackSession(fixture.archive, { cwd: join(home, "other-proj"), layout });
+		await mkdir(where.dir, { recursive: true });
+		const older = join(where.dir, `2025-12-31T00-00-00-000Z_${SID}.jsonl`);
+		await writeFile(older, "{}\n");
+		const reply = await ok(inspectRequest(project));
+		expect([...(reply.existing as string[])].sort()).toEqual([older, other.sessionFile].sort());
+	});
+
+	test("lists the landing files first, then copies elsewhere", async () => {
+		const project = join(home, "proj");
+		const where = placed(project);
+		const other = await unpackSession(fixture.archive, { cwd: join(home, "other-proj"), layout });
+		await mkdir(where.artifacts, { recursive: true });
+		await copyFile(other.sessionFile, where.journal);
+		expect((await ok(inspectRequest(project))).existing).toEqual([where.journal, where.artifacts, other.sessionFile]);
+	});
+
+	test("ignores journals of other sessions and files that are not journals of this one", async () => {
+		const project = join(home, "proj");
+		const dir = placed(project).dir;
+		await mkdir(dir, { recursive: true });
+		await writeFile(join(dir, "2026-01-01T00-00-00-000Z_other-session.jsonl"), "{}\n");
+		await writeFile(join(dir, `2026-01-01T00-00-00-000Z_${SID}.jsonl.bak`), "{}\n");
+		await writeFile(join(dir, `${SID}.txt`), "x");
+		expect((await ok(inspectRequest(project))).existing).toEqual([]);
+	});
+
+	test("a malformed fileName or sessionId is refused", async () => {
+		const project = join(home, "proj");
+		const stamp = "2026-01-01T10-20-30-123Z";
+		const bad: unknown[] = [
+			`../x_${SID}.jsonl`,
+			`a/b_${SID}.jsonl`,
+			`2026-01-01T10:20:30.123Z_${SID}.jsonl`,
+			`${stamp}_other-session.jsonl`,
+			`${stamp}_${SID}.txt`,
+			`${"a".repeat(65)}_${SID}.jsonl`,
+			"x.jsonl",
+			"",
+			5,
+			null,
+			undefined,
+		];
+		for (const fileName of bad) {
+			expect(fail(await call(inspectRequest(project, { fileName }))).code).toBe("invalid-request");
+		}
+		expect(fail(await call(inspectRequest(project, { sessionId: "../x" }))).code).toBe("invalid-request");
 	});
 
 	test("paths equal to, inside or above the journal directory fail with invalid-path", async () => {
 		await mkdir(journalDir, { recursive: true });
 		for (const projectPath of [journalDir, join(journalDir, "x", "proj"), dirname(journalDir), root, "/"]) {
-			const reply = await call({ op: "inspect", sessionId: SID, projectPath });
-			expect(fail(reply).code).toBe("invalid-path");
+			expect(fail(await call(inspectRequest(projectPath))).code).toBe("invalid-path");
 		}
 	});
 
@@ -421,29 +507,22 @@ describe("inspect", () => {
 		await symlink(journalDir, join(home, "to-journal"));
 		await symlink(join(root, "missing-target"), join(home, "dangling"));
 		for (const projectPath of [join(home, "to-journal", "proj"), join(home, "dangling", "proj")]) {
-			const reply = await call({ op: "inspect", sessionId: SID, projectPath });
-			expect(fail(reply).code).toBe("invalid-path");
+			expect(fail(await call(inspectRequest(projectPath))).code).toBe("invalid-path");
 		}
 	});
 
 	test("any directory outside the journal directory is accepted", async () => {
 		await mkdir(join(home, ".config"), { recursive: true });
 		for (const projectPath of [join(home, ".ssh", "proj"), join(home, ".config"), home, join(root, "outside-home", "proj")]) {
-			const reply = await ok({ op: "inspect", sessionId: SID, projectPath });
-			expect(reply.resolvedProject).toBe(projectPath);
+			expect((await ok(inspectRequest(projectPath))).resolvedProject).toBe(projectPath);
 		}
-		expect((await ok({ op: "inspect", sessionId: SID, projectPath: join(home, ".config") })).exists).toBe(true);
+		expect((await ok(inspectRequest(join(home, ".config")))).projectExists).toBe(true);
 	});
 
 	test("a policy field in the request is ignored", async () => {
 		const projectPath = join(home, ".ssh", "proj");
-		const reply = await ok({ op: "inspect", sessionId: SID, projectPath, policy: { allowedRoots: [1] } });
+		const reply = await ok(inspectRequest(projectPath, { policy: { allowedRoots: [1] } }));
 		expect(reply.resolvedProject).toBe(projectPath);
-	});
-
-	test("malformed exclude is rejected", async () => {
-		const projectPath = join(home, "proj");
-		expect(fail(await call({ op: "inspect", sessionId: SID, projectPath, exclude: "x" })).code).toBe("invalid-request");
 	});
 });
 
@@ -528,27 +607,6 @@ describe("import-session", () => {
 		expect(fail(reply).code).toBe("cwd-mismatch");
 		expect(await listTree(dataRoot())).toEqual([]);
 		await ok({ op: "import-session", operationId: op, sessionId: SID, cwd: project });
-	});
-
-	test("in create mode the session is imported before the project exists, then published and launched", async () => {
-		const src = join(root, "create-src");
-		await mkdir(src, { recursive: true });
-		await writeFile(join(src, "a.txt"), "a");
-		const plan = diffManifests(await buildManifest(src), undefined, "create");
-		const op = newOp();
-		await prepare(op, { planDigest: plan.digest, projectMode: "create" });
-		const staged = await ok({ op: "stage-dir", operationId: op });
-		await copyFile(fixture.archive, staged.archivePath as string);
-		await cp(src, staged.projectStaging as string, { recursive: true });
-		const dest = join(home, "created", "proj");
-		const imported = await ok({ op: "import-session", operationId: op, sessionId: SID, cwd: dest });
-		expect(await exists(dest)).toBe(false);
-		expect(imported.sessionFile).toBe(placed(dest).journal);
-		await ok({ op: "publish-project", operationId: op, mode: "create", destRoot: dest, plan });
-		expect(await readFile(join(dest, "a.txt"), "utf8")).toBe("a");
-		const launched = await ok({ op: "launch", operationId: op, sessionFile: placed(dest).journal, cwd: dest, name: "moved", nonce: "create-1" });
-		expect(launched).toMatchObject({ launched: true, state: "destination-starting" });
-		expect(spawns[0]?.cwd).toBe(dest);
 	});
 });
 
@@ -734,162 +792,6 @@ describe("advanceTo", () => {
 	});
 });
 
-describe("publish-project", () => {
-	async function sourceTree(): Promise<string> {
-		const src = join(root, "src-tree");
-		await mkdir(join(src, "sub"), { recursive: true });
-		await writeFile(join(src, "a.txt"), "new a");
-		await writeFile(join(src, "sub", "b.txt"), "b");
-		return src;
-	}
-
-	test("session-only is a no-op that needs an existing directory", async () => {
-		const op = newOp();
-		await prepare(op);
-		const dest = join(home, "proj");
-		const missing = await call({ op: "publish-project", operationId: op, mode: "session-only", destRoot: dest });
-		expect(fail(missing).code).toBe("destination-missing");
-		await mkdir(dest, { recursive: true });
-		const reply = await ok({ op: "publish-project", operationId: op, mode: "session-only", destRoot: dest });
-		expect(reply).toMatchObject({ mode: "session-only", destRoot: dest, undo: { entries: 0, backupDir: null } });
-		expect((await journal().load(op))?.state).toBe("prepared");
-	});
-
-	test("create renames the verified staging tree into place and replays", async () => {
-		const src = await sourceTree();
-		const plan = diffManifests(await buildManifest(src), undefined, "create");
-		const op = newOp();
-		await prepare(op, { planDigest: plan.digest, projectMode: "create" });
-		const staged = await ok({ op: "stage-dir", operationId: op });
-		await cp(src, staged.projectStaging as string, { recursive: true });
-		const dest = join(home, "created", "proj");
-		const reply = await ok({ op: "publish-project", operationId: op, mode: "create", destRoot: dest, plan });
-		expect(reply).toMatchObject({ mode: "create", destRoot: dest, undo: { created: plan.entries.length, backupDir: null } });
-		expect(await readFile(join(dest, "a.txt"), "utf8")).toBe("new a");
-		expect(await readFile(join(dest, "sub", "b.txt"), "utf8")).toBe("b");
-		expect((await journal().load(op))?.state).toBe("publishing");
-		await expect(stat(staged.projectStaging as string)).rejects.toThrow();
-
-		const replay = await ok({ op: "publish-project", operationId: op, mode: "create", destRoot: dest, plan });
-		expect(replay.replayed).toBe(true);
-		const other = await call({ op: "publish-project", operationId: op, mode: "create", destRoot: join(home, "created", "x"), plan });
-		expect(fail(other).code).toBe("already-published");
-	});
-
-	test("create refuses staging that differs from the plan, and an existing destination", async () => {
-		const src = await sourceTree();
-		const plan = diffManifests(await buildManifest(src), undefined, "create");
-		const op = newOp();
-		await prepare(op, { planDigest: plan.digest });
-		const staged = await ok({ op: "stage-dir", operationId: op });
-		await cp(src, staged.projectStaging as string, { recursive: true });
-		await writeFile(join(staged.projectStaging as string, "extra.txt"), "unplanned");
-		const dest = join(home, "created");
-		const reply = await call({ op: "publish-project", operationId: op, mode: "create", destRoot: dest, plan });
-		expect(fail(reply)).toMatchObject({ code: "staging-mismatch", paths: ["extra.txt"] });
-		await expect(stat(dest)).rejects.toThrow();
-		expect((await journal().load(op))?.state).toBe("prepared");
-
-		await rm(join(staged.projectStaging as string, "extra.txt"));
-		await mkdir(dest, { recursive: true });
-		const exists = await call({ op: "publish-project", operationId: op, mode: "create", destRoot: dest, plan });
-		expect(fail(exists).code).toBe("destination-exists");
-	});
-
-	test("a plan not bound to the prepared digest or with a bad digest is refused", async () => {
-		const src = await sourceTree();
-		const plan = diffManifests(await buildManifest(src), undefined, "create");
-		const op = newOp();
-		await prepare(op, { planDigest: "something-else" });
-		const staged = await ok({ op: "stage-dir", operationId: op });
-		await cp(src, staged.projectStaging as string, { recursive: true });
-		const dest = join(home, "created");
-		expect(fail(await call({ op: "publish-project", operationId: op, mode: "create", destRoot: dest, plan })).code).toBe("plan-mismatch");
-		const bound = await call({ op: "publish-project", operationId: op, mode: "create", destRoot: dest, plan, planDigest: "something-else" });
-		expect(bound.ok).toBe(true);
-
-		const op2 = newOp();
-		await prepare(op2, { planDigest: plan.digest });
-		const tampered = { ...plan, totalBytes: plan.totalBytes + 1 };
-		const reply = await call({ op: "publish-project", operationId: op2, mode: "create", destRoot: join(home, "c2"), plan: tampered });
-		expect(fail(reply).code).toBe("invalid-plan");
-		const wrongMode = await call({ op: "publish-project", operationId: op2, mode: "update", destRoot: join(home, "c2"), plan });
-		expect(fail(wrongMode).code).toBe("invalid-plan");
-		const noPlan = await call({ op: "publish-project", operationId: op2, mode: "create", destRoot: join(home, "c2") });
-		expect(fail(noPlan).code).toBe("invalid-plan");
-	});
-
-	test("update applies the plan, keeps destination-only files, and restore-project undoes it", async () => {
-		const src = await sourceTree();
-		const dest = join(home, "upd");
-		await mkdir(dest, { recursive: true });
-		await writeFile(join(dest, "a.txt"), "old a");
-		await writeFile(join(dest, "extra.txt"), "keep");
-		const plan = diffManifests(await buildManifest(src), await buildManifest(dest), "update");
-		expect(plan.entries.map((e) => `${e.action}:${e.path}`)).toEqual(["replace:a.txt", "add:sub", "add:sub/b.txt"]);
-		const op = newOp();
-		await prepare(op, { planDigest: plan.digest, projectMode: "update" });
-		const staged = await ok({ op: "stage-dir", operationId: op });
-		await cp(src, staged.projectStaging as string, { recursive: true });
-		const reply = await ok({ op: "publish-project", operationId: op, mode: "update", destRoot: dest, plan });
-		expect(reply.undo).toMatchObject({ entries: 3, created: 2, replaced: 1, modeChanged: 0, backupDir: staged.undoDir });
-		expect(await readFile(join(dest, "a.txt"), "utf8")).toBe("new a");
-		expect(await readFile(join(dest, "extra.txt"), "utf8")).toBe("keep");
-		expect(await readFile(join(dest, "sub", "b.txt"), "utf8")).toBe("b");
-
-		const restored = await ok({ op: "restore-project", operationId: op });
-		expect(restored.conflicts).toEqual([]);
-		expect((restored.restored as string[]).sort()).toEqual(["a.txt", "sub", "sub/b.txt"]);
-		expect(await readFile(join(dest, "a.txt"), "utf8")).toBe("old a");
-		await expect(stat(join(dest, "sub"))).rejects.toThrow();
-		expect(await readFile(join(dest, "extra.txt"), "utf8")).toBe("keep");
-	});
-
-	test("update refuses a destination that changed since the plan, and writes nothing", async () => {
-		const src = await sourceTree();
-		const dest = join(home, "upd");
-		await mkdir(dest, { recursive: true });
-		await writeFile(join(dest, "a.txt"), "old a");
-		const plan = diffManifests(await buildManifest(src), await buildManifest(dest), "update");
-		await writeFile(join(dest, "a.txt"), "edited since");
-		const op = newOp();
-		await prepare(op, { planDigest: plan.digest });
-		const staged = await ok({ op: "stage-dir", operationId: op });
-		await cp(src, staged.projectStaging as string, { recursive: true });
-		const reply = await call({ op: "publish-project", operationId: op, mode: "update", destRoot: dest, plan });
-		expect(fail(reply).code).toBe("destination-changed");
-		expect(await readFile(join(dest, "a.txt"), "utf8")).toBe("edited since");
-		expect((await journal().load(op))?.error?.code).toBe("destination-changed");
-	});
-
-	test("destRoot accepts any directory outside the journal directory and checks the recorded project", async () => {
-		const op = newOp();
-		await prepare(op);
-		for (const destRoot of [journalDir, join(journalDir, op), dirname(journalDir)]) {
-			const reply = await call({ op: "publish-project", operationId: op, mode: "session-only", destRoot });
-			expect(fail(reply).code).toBe("invalid-path");
-		}
-		await mkdir(join(home, ".ssh", "p"), { recursive: true });
-		for (const destRoot of [home, join(home, ".ssh", "p")]) {
-			const reply = await ok({ op: "publish-project", operationId: op, mode: "session-only", destRoot });
-			expect(reply).toMatchObject({ mode: "session-only", destRoot });
-		}
-		const op2 = newOp();
-		await mkdir(join(home, "proj"), { recursive: true });
-		await mkdir(join(home, "elsewhere"), { recursive: true });
-		await call({ op: "prepare", operationId: op2, sessionId: "other-session", planDigest: "d", destinationProject: join(home, "proj") });
-		const mismatch = await call({ op: "publish-project", operationId: op2, mode: "session-only", destRoot: join(home, "elsewhere") });
-		expect(fail(mismatch).code).toBe("destination-mismatch");
-	});
-
-	test("restore-project without an undo manifest reports undo-missing", async () => {
-		const op = newOp();
-		await prepare(op);
-		await ok({ op: "stage-dir", operationId: op });
-		expect(fail(await call({ op: "restore-project", operationId: op })).code).toBe("undo-missing");
-	});
-});
-
 describe("launch", () => {
 	const nonce = "nonce-aaaa";
 
@@ -967,11 +869,26 @@ describe("launch", () => {
 		expect(spawns).toHaveLength(0);
 	});
 
-	test("an unpublished project blocks launch for create and update modes", async () => {
+	test("a cwd that is not a directory fails with cwd-missing and leaves the operation as it was", async () => {
 		const op = newOp();
-		const { sessionFile, cwd } = await importedOperation(op, { projectMode: "update" });
-		expect(fail(await call(launchRequest(op, sessionFile, cwd))).code).toBe("project-not-published");
+		await prepare(op);
+		await stageArchive(op);
+		const cwd = join(home, "not", "yet");
+		const imported = await ok({ op: "import-session", operationId: op, sessionId: SID, cwd });
+		const sessionFile = imported.sessionFile as string;
+		expect(fail(await call(launchRequest(op, sessionFile, cwd)))).toMatchObject({
+			code: "cwd-missing",
+			message: "The project folder does not exist.",
+		});
+		await writeFile(join(home, "a-file"), "x");
+		expect(fail(await call(launchRequest(op, sessionFile, join(home, "a-file")))).code).toBe("cwd-missing");
+		const record = await journal().load(op);
+		expect(record?.state).toBe("publishing");
+		expect(record?.launch).toBeUndefined();
 		expect(spawns).toHaveLength(0);
+		await mkdir(cwd, { recursive: true });
+		expect(await ok(launchRequest(op, sessionFile, cwd))).toMatchObject({ launched: true, state: "destination-starting" });
+		expect(spawns[0]?.cwd).toBe(cwd);
 	});
 
 	test("an ompc that exits non-zero fails the launch and records the error", async () => {
@@ -1271,21 +1188,17 @@ describe("status and cleanup", () => {
 		expect(Object.keys(reply).sort()).toEqual(["launch", "launchFailed", "launchPhase", "launched", "ok", "record"]);
 	});
 
-	test("cleanup removes staging and keeps undo backups unless asked", async () => {
+	test("cleanup removes the staging directory, keeps the imported session, and is repeatable", async () => {
 		const op = newOp();
-		await prepare(op);
-		const staged = await ok({ op: "stage-dir", operationId: op });
-		await writeFile(join(staged.undoDir as string, "marker"), "backup");
-		expect(await ok({ op: "cleanup", operationId: op })).toEqual({ ok: true, stagingRemoved: true, backupsRemoved: false });
-		await expect(stat(staged.stagingRoot as string)).rejects.toThrow();
-		expect(await readFile(join(staged.undoDir as string, "marker"), "utf8")).toBe("backup");
-		expect(await ok({ op: "cleanup", operationId: op })).toMatchObject({ stagingRemoved: false });
-
-		expect(fail(await call({ op: "cleanup", operationId: op, removeBackups: true })).code).toBe("bad-state");
-		await ok({ op: "rollback", operationId: op });
-		expect(await ok({ op: "cleanup", operationId: op, removeBackups: true })).toMatchObject({ backupsRemoved: true });
-		await expect(stat(staged.undoDir as string)).rejects.toThrow();
-		expect((await readdir(join(journalDir, op))).includes("undo")).toBe(false);
+		const { sessionFile } = await importedOperation(op);
+		const staging = join(journalDir, op, "stage");
+		expect(await exists(staging)).toBe(true);
+		expect(await ok({ op: "cleanup", operationId: op })).toEqual({ ok: true, stagingRemoved: true });
+		expect(await exists(staging)).toBe(false);
+		expect(await exists(sessionFile)).toBe(true);
+		expect(await ok({ op: "cleanup", operationId: op })).toEqual({ ok: true, stagingRemoved: false });
+		expect((await journal().load(op))?.state).toBe("publishing");
+		expect(fail(await call({ op: "cleanup", operationId: "nope" })).code).toBe("operation-not-found");
 	});
 
 	test("cleanup refuses a symlinked staging directory", async () => {
@@ -1312,7 +1225,7 @@ describe("main", () => {
 	}
 
 	test("one request in, exactly one JSON line out", async () => {
-		const { lines, reply } = await run(chunks('{"protocol":1,', '"op":"hello"}'));
+		const { lines, reply } = await run(chunks('{"protocol":2,', '"op":"hello"}'));
 		expect(lines).toHaveLength(1);
 		expect(JSON.parse(lines[0] as string)).toEqual(reply);
 		expect(reply.ok).toBe(true);
@@ -1327,11 +1240,11 @@ describe("main", () => {
 	});
 
 	test("oversize input is refused with request-too-large", async () => {
-		const big = `{"protocol":1,"op":"hello","pad":"${"x".repeat(1024 * 1024)}"}`;
+		const big = `{"protocol":2,"op":"hello","pad":"${"x".repeat(1024 * 1024)}"}`;
 		const { reply, lines } = await run(chunks(big.slice(0, 600_000), big.slice(600_000)));
 		expect(fail(reply).code).toBe("request-too-large");
 		expect(lines).toHaveLength(1);
-		const small = await run(chunks('{"protocol":1,"op":"hello"}'), 8);
+		const small = await run(chunks('{"protocol":2,"op":"hello"}'), 8);
 		expect(fail(small.reply).code).toBe("request-too-large");
 	});
 });
@@ -1380,14 +1293,14 @@ describe("ompc-transfer-helper executable", () => {
 	}
 
 	test("hello prints exactly one JSON line even when omp writes diagnostics", async () => {
-		const result = await runBin('{"protocol":1,"op":"hello"}');
+		const result = await runBin('{"protocol":2,"op":"hello"}');
 		expect(result.code).toBe(0);
 		const reply = singleReply(result.stdout);
-		expect(reply).toMatchObject({ ok: true, home: binHome, ompBin: stub, ompVersion: "omp 9.9.9", transferProtocol: 1 });
+		expect(reply).toMatchObject({ ok: true, home: binHome, ompBin: stub, ompVersion: "omp 9.9.9", transferProtocol: 2 });
 	});
 
 	test("prepare through the executable writes the record under the state directory", async () => {
-		const request = { protocol: 1, op: "prepare", operationId: "bin-op", sessionId: SID, planDigest: "d" };
+		const request = { protocol: 2, op: "prepare", operationId: "bin-op", sessionId: SID, planDigest: "d" };
 		const result = await runBin(JSON.stringify(request));
 		expect(result.code).toBe(0);
 		expect(singleReply(result.stdout)).toMatchObject({ ok: true, state: "prepared" });
@@ -1396,12 +1309,12 @@ describe("ompc-transfer-helper executable", () => {
 	});
 
 	test("bad input still yields one JSON line and exit code 0", async () => {
-		for (const input of ["", "not json", '{"protocol":9,"op":"hello"}', '{"protocol":1,"op":"bogus"}']) {
+		for (const input of ["", "not json", '{"protocol":9,"op":"hello"}', '{"protocol":2,"op":"bogus"}']) {
 			const result = await runBin(input);
 			expect(result.code).toBe(0);
 			expect(singleReply(result.stdout).ok).toBe(false);
 		}
-		const oversize = await runBin(`{"protocol":1,"op":"hello","pad":"${"x".repeat(1024 * 1024 + 10)}"}`);
+		const oversize = await runBin(`{"protocol":2,"op":"hello","pad":"${"x".repeat(1024 * 1024 + 10)}"}`);
 		expect(singleReply(oversize.stdout)).toMatchObject({ ok: false, code: "request-too-large" });
 	});
 });
@@ -1649,9 +1562,7 @@ describe("per-operation busy lock", () => {
 			expect(fail(await call(request))).toMatchObject({ code: "op-busy", retryable: true });
 			for (const other of [
 				{ op: "rollback", operationId: op },
-				{ op: "restore-project", operationId: op },
 				{ op: "cleanup", operationId: op },
-				{ op: "publish-project", operationId: op, mode: "session-only", destRoot: cwd },
 				{ op: "launch", operationId: op, sessionFile: join(home, "x.jsonl"), cwd, name: "moved", nonce: "busy-nonce" },
 			]) {
 				expect(fail(await call(other)).code).toBe("op-busy");
@@ -1674,182 +1585,6 @@ describe("per-operation busy lock", () => {
 		} finally {
 			await lock.release();
 		}
-	});
-});
-
-describe("publish-project recovery and restore", () => {
-	async function tree(): Promise<string> {
-		const src = join(root, "recovery-src");
-		await mkdir(join(src, "sub"), { recursive: true });
-		await writeFile(join(src, "a.txt"), "new a");
-		await writeFile(join(src, "sub", "b.txt"), "b");
-		return src;
-	}
-	const finalMarker = (op: string) => join(journalDir, op, "project-published.json");
-	const applyingMarker = (op: string) => join(journalDir, op, "project-applying.json");
-
-	test("create: a retry after the rename but before the final marker returns replayed and writes the marker", async () => {
-		const src = await tree();
-		const plan = diffManifests(await buildManifest(src), undefined, "create");
-		const op = newOp();
-		await prepare(op, { planDigest: plan.digest, projectMode: "create" });
-		const staged = await ok({ op: "stage-dir", operationId: op });
-		await cp(src, staged.projectStaging as string, { recursive: true });
-		const dest = join(home, "recovered", "proj");
-		await ok({ op: "publish-project", operationId: op, mode: "create", destRoot: dest, plan });
-		expect(JSON.parse(await readFile(applyingMarker(op), "utf8"))).toMatchObject({ mode: "create", destRoot: dest, planDigest: plan.digest });
-
-		await rm(finalMarker(op));
-		const retry = await ok({ op: "publish-project", operationId: op, mode: "create", destRoot: dest, plan });
-		expect(retry).toMatchObject({ mode: "create", destRoot: dest, replayed: true });
-		expect(JSON.parse(await readFile(finalMarker(op), "utf8"))).toMatchObject({ mode: "create", destRoot: dest, planDigest: plan.digest });
-		expect(await readFile(join(dest, "a.txt"), "utf8")).toBe("new a");
-	});
-
-	test("create: without an applying marker, or with a changed destination, the retry is not treated as done", async () => {
-		const src = await tree();
-		const plan = diffManifests(await buildManifest(src), undefined, "create");
-		const op = newOp();
-		await prepare(op, { planDigest: plan.digest, projectMode: "create" });
-		const staged = await ok({ op: "stage-dir", operationId: op });
-		await cp(src, staged.projectStaging as string, { recursive: true });
-		const dest = join(home, "recovered", "proj");
-		await ok({ op: "publish-project", operationId: op, mode: "create", destRoot: dest, plan });
-
-		await rm(finalMarker(op));
-		await writeFile(join(dest, "extra.txt"), "added later");
-		const changed = await call({ op: "publish-project", operationId: op, mode: "create", destRoot: dest, plan });
-		expect(fail(changed).code).toBe("staging-missing");
-		await rm(applyingMarker(op));
-		await rm(join(dest, "extra.txt"));
-		const unmarked = await call({ op: "publish-project", operationId: op, mode: "create", destRoot: dest, plan });
-		expect(fail(unmarked).code).toBe("staging-missing");
-		await expect(stat(finalMarker(op))).rejects.toThrow();
-	});
-
-	test("update: a retry after the apply finished but before the final marker returns replayed", async () => {
-		const src = await tree();
-		const dest = join(home, "recovered-upd");
-		await mkdir(dest, { recursive: true });
-		await writeFile(join(dest, "a.txt"), "old a");
-		const plan = diffManifests(await buildManifest(src), await buildManifest(dest), "update");
-		const op = newOp();
-		await prepare(op, { planDigest: plan.digest, projectMode: "update" });
-		const staged = await ok({ op: "stage-dir", operationId: op });
-		await cp(src, staged.projectStaging as string, { recursive: true });
-		await ok({ op: "publish-project", operationId: op, mode: "update", destRoot: dest, plan });
-
-		await rm(finalMarker(op));
-		const retry = await ok({ op: "publish-project", operationId: op, mode: "update", destRoot: dest, plan });
-		expect(retry).toMatchObject({ mode: "update", replayed: true, undo: { backupDir: staged.undoDir, replaced: 1, created: 2 } });
-		expect(JSON.parse(await readFile(finalMarker(op), "utf8"))).toMatchObject({ mode: "update", planDigest: plan.digest });
-		expect(await readFile(join(dest, "a.txt"), "utf8")).toBe("new a");
-	});
-
-	test("update: the applying marker is written before the apply, so a failed apply leaves it", async () => {
-		const src = await tree();
-		const dest = join(home, "recovered-upd");
-		await mkdir(dest, { recursive: true });
-		await writeFile(join(dest, "a.txt"), "old a");
-		const plan = diffManifests(await buildManifest(src), await buildManifest(dest), "update");
-		await writeFile(join(dest, "a.txt"), "edited since");
-		const op = newOp();
-		await prepare(op, { planDigest: plan.digest });
-		const staged = await ok({ op: "stage-dir", operationId: op });
-		await cp(src, staged.projectStaging as string, { recursive: true });
-		expect(fail(await call({ op: "publish-project", operationId: op, mode: "update", destRoot: dest, plan })).code).toBe("destination-changed");
-		expect(JSON.parse(await readFile(applyingMarker(op), "utf8"))).toMatchObject({ mode: "update", destRoot: dest, planDigest: plan.digest });
-		await expect(stat(finalMarker(op))).rejects.toThrow();
-		const retry = await call({ op: "publish-project", operationId: op, mode: "update", destRoot: dest, plan });
-		expect(fail(retry).code).toBe("destination-changed");
-	});
-
-	test("restore-project flags the published marker so launch and republish are refused", async () => {
-		const src = await tree();
-		const dest = join(home, "restored-upd");
-		await mkdir(dest, { recursive: true });
-		await writeFile(join(dest, "a.txt"), "old a");
-		const plan = diffManifests(await buildManifest(src), await buildManifest(dest), "update");
-		const op = newOp();
-		const { sessionFile, cwd } = await importedOperation(op, { planDigest: plan.digest, projectMode: "update" });
-		await cp(src, join(journalDir, op, "stage", "project"), { recursive: true });
-		await ok({ op: "publish-project", operationId: op, mode: "update", destRoot: dest, plan });
-
-		const restored = await ok({ op: "restore-project", operationId: op });
-		expect(restored).toMatchObject({ conflicts: [], publishedMarkerFlagged: true });
-		expect(JSON.parse(await readFile(finalMarker(op), "utf8"))).toMatchObject({ restored: true });
-		expect(await readFile(join(dest, "a.txt"), "utf8")).toBe("old a");
-
-		expect(fail(await call({ op: "launch", operationId: op, sessionFile, cwd, name: "moved", nonce: "pr-1" })).code).toBe("project-restored");
-		expect(fail(await call({ op: "publish-project", operationId: op, mode: "update", destRoot: dest, plan })).code).toBe("project-restored");
-		expect(spawns).toHaveLength(0);
-		expect((await journal().load(op))?.launch).toBeUndefined();
-	});
-
-	test("restore-project before any final marker flags nothing", async () => {
-		const op = newOp();
-		await prepare(op);
-		await ok({ op: "stage-dir", operationId: op });
-		await mkdir(join(journalDir, op, "undo"), { recursive: true });
-		await writeFile(join(journalDir, op, "undo", "undo.json"), JSON.stringify({ version: 1, planDigest: "x", destRoot: home, createdAt: "t", status: "applied", entries: [] }));
-		expect(await ok({ op: "restore-project", operationId: op })).toMatchObject({ publishedMarkerFlagged: false });
-	});
-});
-
-describe("inspect stagingSameFilesystem", () => {
-	test("true when the journal directory and the project share a filesystem", async () => {
-		const reply = await ok({ op: "inspect", sessionId: SID, projectPath: join(home, "fresh", "proj") });
-		expect(reply.stagingSameFilesystem).toBe(true);
-		const existing = await ok({ op: "inspect", sessionId: SID, projectPath: home + "/fresh" });
-		expect(existing.stagingSameFilesystem).toBe(true);
-	});
-
-	test("false when the project lives on another filesystem", async () => {
-		const shm = "/dev/shm";
-		const shmStat = await stat(shm).catch(() => undefined);
-		if (!shmStat || shmStat.dev === (await stat(root)).dev) return;
-		const reply = await ok({
-			op: "inspect",
-			sessionId: SID,
-			projectPath: join(shm, `ompc-helper-test-${process.pid}`, "proj"),
-		});
-		expect(reply.stagingSameFilesystem).toBe(false);
-	});
-});
-
-describe("inspect session", () => {
-	const inspectRequest = () => ({ op: "inspect", sessionId: SID, projectPath: join(home, "proj") });
-
-	test("reports no copy, then the imported journal", async () => {
-		expect((await ok(inspectRequest())).session).toEqual({ existsLocally: false, sessionFile: null });
-		const { sessionFile } = await importedOperation(newOp());
-		expect((await ok(inspectRequest())).session).toEqual({ existsLocally: true, sessionFile });
-	});
-
-	test("finds a copy filed under another project", async () => {
-		const other = await unpackSession(fixture.archive, { cwd: join(home, "other-proj"), layout });
-		expect((await ok(inspectRequest())).session).toEqual({ existsLocally: true, sessionFile: other.sessionFile });
-	});
-
-	test("prefers the copy filed under the inspected project", async () => {
-		const other = await unpackSession(fixture.archive, { cwd: join(home, "other-proj"), layout });
-		const own = placed(join(home, "proj"));
-		await mkdir(own.dir, { recursive: true });
-		await copyFile(other.sessionFile, own.journal);
-		expect((await ok(inspectRequest())).session).toEqual({ existsLocally: true, sessionFile: own.journal });
-	});
-
-	test("ignores journals of other sessions and files that are not journals of this one", async () => {
-		const dir = placed(join(home, "proj")).dir;
-		await mkdir(dir, { recursive: true });
-		await writeFile(join(dir, "2026-01-01T00-00-00-000Z_other-session.jsonl"), "{}\n");
-		await writeFile(join(dir, `2026-01-01T00-00-00-000Z_${SID}.jsonl.bak`), "{}\n");
-		await writeFile(join(dir, `${SID}.txt`), "x");
-		expect((await ok(inspectRequest())).session).toEqual({ existsLocally: false, sessionFile: null });
-	});
-
-	test("a malformed session id is refused", async () => {
-		expect(fail(await call({ ...inspectRequest(), sessionId: "../x" })).code).toBe("invalid-request");
 	});
 });
 
@@ -1883,15 +1618,15 @@ describe("stage-dir totalBytes and stage-status", () => {
 		const staged = await ok({ op: "stage-dir", operationId: op });
 		expect(await ok({ op: "stage-status", operationId: op })).toMatchObject({ files: [], totalBytes: 0 });
 		await writeFile(staged.archivePath as string, "abc");
-		const project = staged.projectStaging as string;
-		await mkdir(join(project, "sub"), { recursive: true });
-		await writeFile(join(project, "a.txt"), "hello");
-		await writeFile(join(project, "sub", "b.txt"), "b");
+		const stageRoot = staged.stagingRoot as string;
+		await mkdir(join(stageRoot, "sub"), { recursive: true });
+		await writeFile(join(stageRoot, "a.txt"), "hello");
+		await writeFile(join(stageRoot, "sub", "b.txt"), "b");
 		const reply = await ok({ op: "stage-status", operationId: op });
 		expect(reply.files).toEqual([
+			{ path: "a.txt", size: 5 },
 			{ path: "archive/session.tar", size: 3 },
-			{ path: "project/a.txt", size: 5 },
-			{ path: "project/sub/b.txt", size: 1 },
+			{ path: "sub/b.txt", size: 1 },
 		]);
 		expect(reply.totalBytes).toBe(9);
 	});
@@ -1900,7 +1635,7 @@ describe("stage-dir totalBytes and stage-status", () => {
 		const op = newOp();
 		await prepare(op);
 		const staged = await ok({ op: "stage-dir", operationId: op });
-		const project = staged.projectStaging as string;
+		const project = staged.stagingRoot as string;
 		await mkdir(join(root, "victim-dir"), { recursive: true });
 		await writeFile(join(root, "victim-dir", "secret.txt"), "secret");
 		await writeFile(join(root, "victim-file"), "secret");
@@ -1908,7 +1643,7 @@ describe("stage-dir totalBytes and stage-status", () => {
 		await symlink(join(root, "victim-file"), join(project, "filelink"));
 		await writeFile(join(project, "real.txt"), "x");
 		const reply = await ok({ op: "stage-status", operationId: op });
-		expect(reply.files).toEqual([{ path: "project/real.txt", size: 1 }]);
+		expect(reply.files).toEqual([{ path: "real.txt", size: 1 }]);
 		expect(reply.totalBytes).toBe(1);
 	});
 
@@ -1975,54 +1710,22 @@ describe("session cwd", () => {
 	});
 });
 
-describe("upload chunk directory and published modes", () => {
-	test("stage-status skips the stage-level .parts directory but lists a project's own .parts", async () => {
+describe("stage-status upload chunks", () => {
+	test("skips the stage-level .parts directory but lists a nested .parts", async () => {
 		const op = newOp();
 		await prepare(op);
 		const staged = await ok({ op: "stage-dir", operationId: op });
-		await mkdir(join(staged.stagingRoot as string, ".parts"), { recursive: true });
-		await writeFile(join(staged.stagingRoot as string, ".parts", "abc.part"), "partial");
-		await mkdir(join(staged.projectStaging as string, ".parts"), { recursive: true });
-		await writeFile(join(staged.projectStaging as string, ".parts", "keep.txt"), "kept");
-		await writeFile(join(staged.projectStaging as string, "a.txt"), "a");
+		const stageRoot = staged.stagingRoot as string;
+		await mkdir(join(stageRoot, ".parts"), { recursive: true });
+		await writeFile(join(stageRoot, ".parts", "abc.part"), "partial");
+		await mkdir(join(stageRoot, "sub", ".parts"), { recursive: true });
+		await writeFile(join(stageRoot, "sub", ".parts", "keep.txt"), "kept");
+		await writeFile(join(stageRoot, "a.txt"), "a");
 		const reply = await ok({ op: "stage-status", operationId: op });
 		expect(reply.files).toEqual([
-			{ path: "project/.parts/keep.txt", size: 4 },
-			{ path: "project/a.txt", size: 1 },
+			{ path: "a.txt", size: 1 },
+			{ path: "sub/.parts/keep.txt", size: 4 },
 		]);
 		expect(reply.totalBytes).toBe(5);
-	});
-
-	test("create removes stage/.parts, keeps a project's own .parts, and publishes ordinary directory modes", async () => {
-		const src = join(root, "modes-src");
-		await mkdir(join(src, "sub", "deep"), { recursive: true });
-		await mkdir(join(src, ".parts"), { recursive: true });
-		await writeFile(join(src, ".parts", "x.txt"), "x");
-		await writeFile(join(src, "a.txt"), "a");
-		await writeFile(join(src, "sub", "deep", "b.txt"), "b");
-		const plan = diffManifests(await buildManifest(src), undefined, "create");
-		const op = newOp();
-		await prepare(op, { planDigest: plan.digest, projectMode: "create" });
-		const staged = await ok({ op: "stage-dir", operationId: op });
-		await cp(src, staged.projectStaging as string, { recursive: true });
-		await chmod(join(staged.projectStaging as string, "a.txt"), 0o640);
-		// Staged directories are private, as transfer.put creates them.
-		for (const dir of [staged.projectStaging as string, join(staged.projectStaging as string, "sub"), join(staged.projectStaging as string, "sub", "deep"), join(staged.projectStaging as string, ".parts")]) {
-			await chmod(dir, 0o700);
-		}
-		await mkdir(join(staged.stagingRoot as string, ".parts"), { recursive: true });
-		await writeFile(join(staged.stagingRoot as string, ".parts", "abc.part"), "partial");
-
-		const dest = join(home, "modes", "proj");
-		await ok({ op: "publish-project", operationId: op, mode: "create", destRoot: dest, plan });
-
-		await expect(stat(join(staged.stagingRoot as string, ".parts"))).rejects.toThrow();
-		expect(await readFile(join(dest, ".parts", "x.txt"), "utf8")).toBe("x");
-		const umask = process.umask();
-		const expectedDir = ((0o777 & ~umask) | 0o700) & 0o777;
-		for (const dir of [dest, join(dest, "sub"), join(dest, "sub", "deep"), join(dest, ".parts")]) {
-			expect((await stat(dir)).mode & 0o777).toBe(expectedDir);
-		}
-		expect((await stat(join(dest, "a.txt"))).mode & 0o777).toBe(0o640);
 	});
 });

@@ -101,11 +101,9 @@ async function stageOperation(operationId = OP, totalBytes: number | undefined =
 		role: "destination",
 		sessionId: "session-1",
 		planDigest: "digest-1",
-		projectMode: "update",
 	});
 	const dir = path.join(journalDir, operationId);
 	await fs.mkdir(path.join(dir, "stage", "archive"), { recursive: true });
-	await fs.mkdir(path.join(dir, "stage", "project"), { recursive: true });
 	if (totalBytes !== undefined) await fs.writeFile(path.join(dir, "stage.json"), JSON.stringify({ totalBytes }));
 	return path.join(dir, "stage");
 }
@@ -114,7 +112,7 @@ const b64 = (text: string | Buffer) => Buffer.from(text).toString("base64");
 const sha = (text: string | Buffer) => createHash("sha256").update(text).digest("hex");
 
 function chunk(overrides: Record<string, unknown> = {}) {
-	return { operationId: OP, stagePath: "project/a.txt", offset: 0, data: b64("hello"), final: true, ...overrides };
+	return { operationId: OP, stagePath: "archive/a.txt", offset: 0, data: b64("hello"), final: true, ...overrides };
 }
 
 describe("transfer.dest.info", () => {
@@ -215,8 +213,8 @@ describe("transfer.put", () => {
 	test("a single final chunk creates the file with owner-only mode and leaves no chunk file", async () => {
 		const { service } = setup();
 		const stage = await stageOperation();
-		expect(await service.put(chunk({ stagePath: "project/dir/a.txt", sha256: sha("hello") }))).toEqual({ ok: true, size: 5 });
-		const file = path.join(stage, "project", "dir", "a.txt");
+		expect(await service.put(chunk({ stagePath: "archive/dir/a.txt", sha256: sha("hello") }))).toEqual({ ok: true, size: 5 });
+		const file = path.join(stage, "archive", "dir", "a.txt");
 		expect(await fs.readFile(file, "utf8")).toBe("hello");
 		expect((await fs.stat(file)).mode & 0o777).toBe(0o600);
 		expect(await fs.readdir(path.join(stage, ".parts"))).toEqual([]);
@@ -225,10 +223,10 @@ describe("transfer.put", () => {
 	test("an optional mode is applied with owner read and write kept", async () => {
 		const { service } = setup();
 		const stage = await stageOperation();
-		await service.put(chunk({ stagePath: "project/run.sh", mode: 0o755 }));
-		await service.put(chunk({ stagePath: "project/ro.txt", mode: 0o444 }));
-		expect((await fs.stat(path.join(stage, "project", "run.sh"))).mode & 0o777).toBe(0o755);
-		expect((await fs.stat(path.join(stage, "project", "ro.txt"))).mode & 0o777).toBe(0o644);
+		await service.put(chunk({ stagePath: "archive/run.sh", mode: 0o755 }));
+		await service.put(chunk({ stagePath: "archive/ro.txt", mode: 0o444 }));
+		expect((await fs.stat(path.join(stage, "archive", "run.sh"))).mode & 0o777).toBe(0o755);
+		expect((await fs.stat(path.join(stage, "archive", "ro.txt"))).mode & 0o777).toBe(0o644);
 	});
 
 	test("chunks arrive in order and the checksum of the whole file is verified on the last one", async () => {
@@ -253,39 +251,39 @@ describe("transfer.put", () => {
 		const error = await rpcError(service.put(chunk({ sha256: sha("other") })));
 		expect(error.code).toBe(RpcCode.Invalid);
 		expect(error.message).toContain("checksum");
-		expect(await fs.readdir(path.join(stage, "project"))).toEqual([]);
+		expect(await fs.readdir(path.join(stage, "archive"))).toEqual([]);
 		expect(await fs.readdir(path.join(stage, ".parts"))).toEqual([]);
 	});
 
 	test("repeating a chunk at the same offset is harmless", async () => {
 		const { service } = setup();
 		const stage = await stageOperation();
-		const stagePath = "project/big.bin";
+		const stagePath = "archive/big.bin";
 		await service.put(chunk({ stagePath, offset: 0, data: b64("abcd"), final: false }));
 		await service.put(chunk({ stagePath, offset: 4, data: b64("efgh"), final: false }));
 		expect(await service.put(chunk({ stagePath, offset: 4, data: b64("efgh"), final: false }))).toEqual({ ok: true, size: 8 });
 		await service.put(chunk({ stagePath, offset: 8, data: b64("ij"), final: true }));
-		expect(await fs.readFile(path.join(stage, "project", "big.bin"), "utf8")).toBe("abcdefghij");
+		expect(await fs.readFile(path.join(stage, "archive", "big.bin"), "utf8")).toBe("abcdefghij");
 	});
 
 	test("repeating the final chunk after the file is in place is answered without error", async () => {
 		const { service } = setup();
 		const stage = await stageOperation();
-		const stagePath = "project/big.bin";
+		const stagePath = "archive/big.bin";
 		await service.put(chunk({ stagePath, offset: 0, data: b64("abcd"), final: false }));
 		const last = chunk({ stagePath, offset: 4, data: b64("efgh"), final: true, sha256: sha("abcdefgh") });
 		expect(await service.put(last)).toEqual({ ok: true, size: 8 });
 		expect(await service.put(last)).toEqual({ ok: true, size: 8 });
-		expect(await fs.readFile(path.join(stage, "project", "big.bin"), "utf8")).toBe("abcdefgh");
+		expect(await fs.readFile(path.join(stage, "archive", "big.bin"), "utf8")).toBe("abcdefgh");
 	});
 
 	test("a first chunk starts the file over", async () => {
 		const { service } = setup();
 		const stage = await stageOperation();
-		const stagePath = "project/f.txt";
+		const stagePath = "archive/f.txt";
 		await service.put(chunk({ stagePath, offset: 0, data: b64("old-long-data"), final: false }));
 		await service.put(chunk({ stagePath, offset: 0, data: b64("new"), final: true }));
-		expect(await fs.readFile(path.join(stage, "project", "f.txt"), "utf8")).toBe("new");
+		expect(await fs.readFile(path.join(stage, "archive", "f.txt"), "utf8")).toBe("new");
 	});
 
 	test("an existing file is replaced by a new upload of the same path", async () => {
@@ -293,14 +291,14 @@ describe("transfer.put", () => {
 		const stage = await stageOperation();
 		await service.put(chunk({ data: b64("first") }));
 		await service.put(chunk({ data: b64("second!") }));
-		expect(await fs.readFile(path.join(stage, "project", "a.txt"), "utf8")).toBe("second!");
+		expect(await fs.readFile(path.join(stage, "archive", "a.txt"), "utf8")).toBe("second!");
 	});
 
 	test("an empty file can be put", async () => {
 		const { service } = setup();
 		const stage = await stageOperation();
-		expect(await service.put(chunk({ stagePath: "project/empty", data: "" }))).toEqual({ ok: true, size: 0 });
-		expect((await fs.stat(path.join(stage, "project", "empty"))).size).toBe(0);
+		expect(await service.put(chunk({ stagePath: "archive/empty", data: "" }))).toEqual({ ok: true, size: 0 });
+		expect((await fs.stat(path.join(stage, "archive", "empty"))).size).toBe(0);
 	});
 
 	test("a chunk past the data written so far is refused", async () => {
@@ -315,34 +313,34 @@ describe("transfer.put", () => {
 		const { service } = setup();
 		await stageOperation(OP, 10 * MAX_PUT_CHUNK_BYTES);
 		const full = Buffer.alloc(MAX_PUT_CHUNK_BYTES, 1);
-		expect(await service.put(chunk({ stagePath: "project/full", data: b64(full) }))).toEqual({
+		expect(await service.put(chunk({ stagePath: "archive/full", data: b64(full) }))).toEqual({
 			ok: true,
 			size: MAX_PUT_CHUNK_BYTES,
 		});
 		const over = Buffer.alloc(MAX_PUT_CHUNK_BYTES + 1, 1);
-		expect(await code(service.put(chunk({ stagePath: "project/over", data: b64(over) })))).toBe(RpcCode.Invalid);
+		expect(await code(service.put(chunk({ stagePath: "archive/over", data: b64(over) })))).toBe(RpcCode.Invalid);
 	});
 
 	describe("validation", () => {
-		test("stage paths must be relative files below archive/ or project/ with plain segments", async () => {
+		test("stage paths must be relative files below archive/ with plain segments", async () => {
 			const { service } = setup();
 			await stageOperation();
 			for (const stagePath of [
 				"/etc/passwd",
-				"/project/a",
-				"project/../../etc/x",
-				"../project/a",
-				"project/./a",
-				"project//a",
-				"project/a/",
+				"/archive/a",
+				"archive/../../etc/x",
+				"../archive/a",
+				"archive/./a",
+				"archive//a",
+				"archive/a/",
 				"",
-				"project",
+				"project/a",
 				"archive",
 				"other/a",
 				".parts/x",
-				"project/a\nb",
-				"project/a\u0000b",
-				`project/${"x".repeat(256)}`,
+				"archive/a\nb",
+				"archive/a\u0000b",
+				`archive/${"x".repeat(256)}`,
 				5,
 				null,
 			]) {
@@ -396,11 +394,11 @@ describe("transfer.put", () => {
 			const { service } = setup();
 			await stageOperation();
 			const journal = new OperationJournal(journalDir);
-			expect((await service.put(chunk({ stagePath: "project/one" }))).ok).toBe(true);
+			expect((await service.put(chunk({ stagePath: "archive/one" }))).ok).toBe(true);
 			for (const state of ["source-stopping", "source-stopped", "staged"] as const) await journal.transition(OP, state);
-			expect((await service.put(chunk({ stagePath: "project/two" }))).ok).toBe(true);
+			expect((await service.put(chunk({ stagePath: "archive/two" }))).ok).toBe(true);
 			await journal.transition(OP, "publishing");
-			expect(await code(service.put(chunk({ stagePath: "project/three" })))).toBe(RpcCode.Forbidden);
+			expect(await code(service.put(chunk({ stagePath: "archive/three" })))).toBe(RpcCode.Forbidden);
 
 			await stageOperation("op-2");
 			await journal.transition("op-2", "aborting");
@@ -410,7 +408,7 @@ describe("transfer.put", () => {
 		test("a source-role record never accepts uploads", async () => {
 			const { service } = setup();
 			const journal = new OperationJournal(journalDir);
-			await journal.create({ operationId: OP, role: "source", sessionId: "s", planDigest: "d", projectMode: "update" });
+			await journal.create({ operationId: OP, role: "source", sessionId: "s", planDigest: "d" });
 			await fs.mkdir(path.join(journalDir, OP, "stage"), { recursive: true });
 			await fs.writeFile(path.join(journalDir, OP, "stage.json"), JSON.stringify({ totalBytes: 100 }));
 			expect(await code(service.put(chunk()))).toBe(RpcCode.Forbidden);
@@ -419,7 +417,7 @@ describe("transfer.put", () => {
 		test("the stage directory and its declared total must exist", async () => {
 			const { service } = setup();
 			const journal = new OperationJournal(journalDir);
-			await journal.create({ operationId: OP, role: "destination", sessionId: "s", planDigest: "d", projectMode: "update" });
+			await journal.create({ operationId: OP, role: "destination", sessionId: "s", planDigest: "d" });
 			expect(await code(service.put(chunk()))).toBe(RpcCode.NotFound);
 			await fs.mkdir(path.join(journalDir, OP, "stage"), { recursive: true });
 			const missing = await rpcError(service.put(chunk()));
@@ -436,17 +434,17 @@ describe("transfer.put", () => {
 		test("an upload that would pass the declared total is refused and writes nothing", async () => {
 			const { service } = setup();
 			const stage = await stageOperation(OP, 10);
-			expect(await code(service.put(chunk({ stagePath: "project/big", data: b64("12345678901") })))).toBe(RpcCode.Forbidden);
-			expect(await fs.readdir(path.join(stage, "project"))).toEqual([]);
-			expect((await service.put(chunk({ stagePath: "project/ok", data: b64("1234567890") }))).size).toBe(10);
+			expect(await code(service.put(chunk({ stagePath: "archive/big", data: b64("12345678901") })))).toBe(RpcCode.Forbidden);
+			expect(await fs.readdir(path.join(stage, "archive"))).toEqual([]);
+			expect((await service.put(chunk({ stagePath: "archive/ok", data: b64("1234567890") }))).size).toBe(10);
 		});
 
 		test("the cap counts every file of the operation, including partial ones", async () => {
 			const { service } = setup();
 			await stageOperation(OP, 10);
-			await service.put(chunk({ stagePath: "project/a", data: b64("123456"), final: false }));
-			expect(await code(service.put(chunk({ stagePath: "project/b", data: b64("12345") })))).toBe(RpcCode.Forbidden);
-			expect((await service.put(chunk({ stagePath: "project/b", data: b64("1234") }))).ok).toBe(true);
+			await service.put(chunk({ stagePath: "archive/a", data: b64("123456"), final: false }));
+			expect(await code(service.put(chunk({ stagePath: "archive/b", data: b64("12345") })))).toBe(RpcCode.Forbidden);
+			expect((await service.put(chunk({ stagePath: "archive/b", data: b64("1234") }))).ok).toBe(true);
 		});
 
 		test("replacing a file does not count its old bytes twice", async () => {
@@ -459,12 +457,12 @@ describe("transfer.put", () => {
 		test("files already staged count after a restart of the service", async () => {
 			const first = setup();
 			await stageOperation(OP, 10);
-			await first.service.put(chunk({ stagePath: "project/a", data: b64("123456") }));
-			await first.service.put(chunk({ stagePath: "project/p", data: b64("12"), final: false }));
+			await first.service.put(chunk({ stagePath: "archive/a", data: b64("123456") }));
+			await first.service.put(chunk({ stagePath: "archive/p", data: b64("12"), final: false }));
 
 			const restarted = setup();
-			expect(await code(restarted.service.put(chunk({ stagePath: "project/b", data: b64("12345") })))).toBe(RpcCode.Forbidden);
-			expect((await restarted.service.put(chunk({ stagePath: "project/b", data: b64("12") }))).ok).toBe(true);
+			expect(await code(restarted.service.put(chunk({ stagePath: "archive/b", data: b64("12345") })))).toBe(RpcCode.Forbidden);
+			expect((await restarted.service.put(chunk({ stagePath: "archive/b", data: b64("12") }))).ok).toBe(true);
 		});
 	});
 
@@ -472,8 +470,8 @@ describe("transfer.put", () => {
 		test("a symlinked directory inside the stage cannot be written through", async () => {
 			const { service } = setup();
 			const stage = await stageOperation();
-			await fs.symlink(outside, path.join(stage, "project", "link"));
-			expect(await code(service.put(chunk({ stagePath: "project/link/escape.txt" })))).toBe(RpcCode.Forbidden);
+			await fs.symlink(outside, path.join(stage, "archive", "link"));
+			expect(await code(service.put(chunk({ stagePath: "archive/link/escape.txt" })))).toBe(RpcCode.Forbidden);
 			expect(await fs.readdir(outside)).toEqual([]);
 		});
 
@@ -482,7 +480,7 @@ describe("transfer.put", () => {
 			const stage = await stageOperation();
 			const victim = path.join(outside, "victim");
 			await fs.writeFile(victim, "keep");
-			await fs.symlink(victim, path.join(stage, "project", "a.txt"));
+			await fs.symlink(victim, path.join(stage, "archive", "a.txt"));
 			expect(await code(service.put(chunk()))).toBe(RpcCode.Forbidden);
 			expect(await fs.readFile(victim, "utf8")).toBe("keep");
 		});
@@ -504,14 +502,14 @@ describe("transfer.put", () => {
 		test("a regular file where a directory is needed is refused", async () => {
 			const { service } = setup();
 			await stageOperation();
-			await service.put(chunk({ stagePath: "project/dir" }));
-			expect(await code(service.put(chunk({ stagePath: "project/dir/inner" })))).toBe(RpcCode.Forbidden);
+			await service.put(chunk({ stagePath: "archive/dir" }));
+			expect(await code(service.put(chunk({ stagePath: "archive/dir/inner" })))).toBe(RpcCode.Forbidden);
 		});
 
 		test("a directory where the file should be is refused", async () => {
 			const { service } = setup();
 			const stage = await stageOperation();
-			await fs.mkdir(path.join(stage, "project", "a.txt"));
+			await fs.mkdir(path.join(stage, "archive", "a.txt"));
 			expect(await code(service.put(chunk()))).toBe(RpcCode.Forbidden);
 		});
 
@@ -529,8 +527,8 @@ describe("transfer.put", () => {
 		const { service } = setup();
 		const stage = await stageOperation();
 		const names = ["a", "b", "c", "d", "e"];
-		await Promise.all(names.map((name) => service.put(chunk({ stagePath: `project/${name}`, data: b64(name) }))));
-		for (const name of names) expect(await fs.readFile(path.join(stage, "project", name), "utf8")).toBe(name);
+		await Promise.all(names.map((name) => service.put(chunk({ stagePath: `archive/${name}`, data: b64(name) }))));
+		for (const name of names) expect(await fs.readFile(path.join(stage, "archive", name), "utf8")).toBe(name);
 	});
 });
 
@@ -577,13 +575,11 @@ describe("transfer.helper limits", () => {
 				"stage-dir",
 				"stage-status",
 				"import-session",
-				"publish-project",
 				"rollback",
 				"launch",
 				"cancel-launch",
 				"verify-arrival",
 				"status",
-				"restore-project",
 				"complete",
 				"cleanup",
 			].sort(),
@@ -712,21 +708,21 @@ describe("transfer.put size limits and ledger", () => {
 	test("sends of an unchanged file again from offset 0 work even when the operation is at its cap", async () => {
 		const { service } = setup();
 		const stage = await stageOperation(OP, 10);
-		const stagePath = "project/full.bin";
+		const stagePath = "archive/full.bin";
 		await service.put(chunk({ stagePath, data: b64("0123456789") }));
 		// Offset 0 on a finished file starts a re-send: the old copy does not count against the new one.
 		expect(await service.put(chunk({ stagePath, offset: 0, data: b64("abcde"), final: false }))).toEqual({ ok: true, size: 5 });
 		expect(await service.put(chunk({ stagePath, offset: 5, data: b64("fghij"), final: true }))).toEqual({ ok: true, size: 10 });
-		expect(await fs.readFile(path.join(stage, "project", "full.bin"), "utf8")).toBe("abcdefghij");
+		expect(await fs.readFile(path.join(stage, "archive", "full.bin"), "utf8")).toBe("abcdefghij");
 		// Other files still see the whole 10 bytes as taken.
-		expect(await code(service.put(chunk({ stagePath: "project/other", data: b64("x") })))).toBe(RpcCode.Forbidden);
+		expect(await code(service.put(chunk({ stagePath: "archive/other", data: b64("x") })))).toBe(RpcCode.Forbidden);
 	});
 
 	test("a re-send that is larger than the cap allows is still refused", async () => {
 		const { service } = setup();
 		await stageOperation(OP, 10);
-		await service.put(chunk({ stagePath: "project/a", data: b64("123456") }));
-		expect(await code(service.put(chunk({ stagePath: "project/a", data: b64("12345678901"), final: false })))).toBe(RpcCode.Forbidden);
+		await service.put(chunk({ stagePath: "archive/a", data: b64("123456") }));
+		expect(await code(service.put(chunk({ stagePath: "archive/a", data: b64("12345678901"), final: false })))).toBe(RpcCode.Forbidden);
 	});
 
 	test("the first put refuses when the disk could not hold the declared total plus a gigabyte", async () => {
@@ -751,89 +747,89 @@ describe("transfer.put size limits and ledger", () => {
 			},
 		});
 		await stageOperation(OP, 100);
-		await service.put(chunk({ stagePath: "project/a" }));
-		await service.put(chunk({ stagePath: "project/b" }));
+		await service.put(chunk({ stagePath: "archive/a" }));
+		await service.put(chunk({ stagePath: "archive/b" }));
 		expect(asked).toBe(1);
 	});
 
 	test("a stage directory that was replaced is scanned again", async () => {
 		const { service } = setup();
 		const stage = await stageOperation(OP, 10);
-		await service.put(chunk({ stagePath: "project/a", data: b64("123456") }));
+		await service.put(chunk({ stagePath: "archive/a", data: b64("123456") }));
 		await fs.rm(stage, { recursive: true });
 		await fs.mkdir(path.join(stage, "archive"), { recursive: true });
-		await fs.mkdir(path.join(stage, "project"), { recursive: true });
-		expect((await service.put(chunk({ stagePath: "project/b", data: b64("12345678") }))).size).toBe(8);
+		await fs.mkdir(path.join(stage, "archive"), { recursive: true });
+		expect((await service.put(chunk({ stagePath: "archive/b", data: b64("12345678") }))).size).toBe(8);
 	});
 
 	test("a stage directory that disappears is refused and its ledger is dropped", async () => {
 		const { service } = setup();
 		const stage = await stageOperation(OP, 10);
-		await service.put(chunk({ stagePath: "project/a", data: b64("123456") }));
+		await service.put(chunk({ stagePath: "archive/a", data: b64("123456") }));
 		await fs.rm(stage, { recursive: true });
-		expect(await code(service.put(chunk({ stagePath: "project/b" })))).toBe(RpcCode.NotFound);
+		expect(await code(service.put(chunk({ stagePath: "archive/b" })))).toBe(RpcCode.NotFound);
 		await fs.mkdir(path.join(stage, "archive"), { recursive: true });
-		await fs.mkdir(path.join(stage, "project"), { recursive: true });
-		expect((await service.put(chunk({ stagePath: "project/b", data: b64("1234567890") }))).size).toBe(10);
+		await fs.mkdir(path.join(stage, "archive"), { recursive: true });
+		expect((await service.put(chunk({ stagePath: "archive/b", data: b64("1234567890") }))).size).toBe(10);
 	});
 
 	test("files another process staged are counted once the stage directory shows a change", async () => {
 		const { service } = setup();
 		const stage = await stageOperation(OP, 10);
-		await service.put(chunk({ stagePath: "project/a", data: b64("1234") }));
-		await fs.writeFile(path.join(stage, "project", "from-elsewhere"), "12345");
+		await service.put(chunk({ stagePath: "archive/a", data: b64("1234") }));
+		await fs.writeFile(path.join(stage, "archive", "from-elsewhere"), "12345");
 		const later = new Date(Date.now() + 60_000);
 		await fs.utimes(stage, later, later);
-		expect(await code(service.put(chunk({ stagePath: "project/b", data: b64("1234") })))).toBe(RpcCode.Forbidden);
-		expect((await service.put(chunk({ stagePath: "project/b", data: b64("1") }))).ok).toBe(true);
+		expect(await code(service.put(chunk({ stagePath: "archive/b", data: b64("1234") })))).toBe(RpcCode.Forbidden);
+		expect((await service.put(chunk({ stagePath: "archive/b", data: b64("1") }))).ok).toBe(true);
 	});
 
 	test("a ledger idle for an hour is dropped and rebuilt from disk on the next put", async () => {
 		let clock = 1_000_000;
 		const { service } = setup({ deps: { now: () => clock } });
 		const stage = await stageOperation(OP, 12);
-		await service.put(chunk({ stagePath: "project/a", data: b64("123456") }));
+		await service.put(chunk({ stagePath: "archive/a", data: b64("123456") }));
 		// A file the ledger does not know about; the stage directory itself is unchanged.
-		await fs.writeFile(path.join(stage, "project", "unseen"), "123");
-		expect((await service.put(chunk({ stagePath: "project/b", data: b64("12") }))).ok).toBe(true);
+		await fs.writeFile(path.join(stage, "archive", "unseen"), "123");
+		expect((await service.put(chunk({ stagePath: "archive/b", data: b64("12") }))).ok).toBe(true);
 		clock += LEDGER_IDLE_MS + 1;
-		expect(await code(service.put(chunk({ stagePath: "project/c", data: b64("1234") })))).toBe(RpcCode.Forbidden);
+		expect(await code(service.put(chunk({ stagePath: "archive/c", data: b64("1234") })))).toBe(RpcCode.Forbidden);
 	});
 
 	test("a ledger kept for a finished operation is dropped", async () => {
 		const { service } = setup();
 		const stage = await stageOperation(OP, 10);
 		const journal = new OperationJournal(journalDir);
-		await service.put(chunk({ stagePath: "project/a", data: b64("123456") }));
-		await fs.rm(path.join(stage, "project", "a"));
+		await service.put(chunk({ stagePath: "archive/a", data: b64("123456") }));
+		await fs.rm(path.join(stage, "archive", "a"));
 		await journal.transition(OP, "aborting");
-		expect(await code(service.put(chunk({ stagePath: "project/b" })))).toBe(RpcCode.Forbidden);
+		expect(await code(service.put(chunk({ stagePath: "archive/b" })))).toBe(RpcCode.Forbidden);
 		// The record is usable again (reset by hand); the old ledger must not have survived.
 		const file = path.join(journalDir, `${OP}.json`);
 		const record = JSON.parse(await fs.readFile(file, "utf8"));
 		record.state = "prepared";
 		await fs.writeFile(file, JSON.stringify(record));
-		expect((await service.put(chunk({ stagePath: "project/b", data: b64("12345678") }))).size).toBe(8);
+		expect((await service.put(chunk({ stagePath: "archive/b", data: b64("12345678") }))).size).toBe(8);
 	});
 
 	test("stage-dir, rollback, complete and cleanup through transfer.helper drop the operation's ledger", async () => {
 		const { service } = setup();
 		const stage = await stageOperation(OP, 10);
 		for (const op of ["stage-dir", "rollback", "complete", "cleanup"]) {
-			await service.put(chunk({ stagePath: "project/a", data: b64("123456") }));
-			await fs.rm(path.join(stage, "project", "a"));
+			await service.put(chunk({ stagePath: "archive/a", data: b64("123456") }));
+			await fs.rm(path.join(stage, "archive", "a"));
 			// The stale ledger still counts the deleted file.
-			expect(await code(service.put(chunk({ stagePath: "project/b", data: b64("12345678") })))).toBe(RpcCode.Forbidden);
+			expect(await code(service.put(chunk({ stagePath: "archive/b", data: b64("12345678") })))).toBe(RpcCode.Forbidden);
 			await service.helper({ request: { protocol: 1, op, operationId: OP } });
-			expect((await service.put(chunk({ stagePath: "project/b", data: b64("12345678") }))).ok).toBe(true);
-			await fs.rm(path.join(stage, "project", "b"));
+			expect((await service.put(chunk({ stagePath: "archive/b", data: b64("12345678") }))).ok).toBe(true);
+			await fs.rm(path.join(stage, "archive", "b"));
 			await service.helper({ request: { protocol: 1, op: "stage-dir", operationId: OP } });
 		}
 	});
 });
 
 describe("transfer.put chunk file locks", () => {
-	const stagePath = "project/locked.bin";
+	const stagePath = "archive/locked.bin";
 
 	test("a fresh lock held by another writer makes the put wait and then answer busy", async () => {
 		const { service } = setup({ deps: { lockWaitMs: 60 } });
@@ -845,7 +841,7 @@ describe("transfer.put chunk file locks", () => {
 		expect(error.code).toBe(RpcCode.Busy);
 		// The other writer's lock is left alone and nothing was written.
 		expect(await fs.readFile(lock, "utf8")).toContain(String(process.pid));
-		expect(await fs.readdir(path.join(stage, "project"))).toEqual([]);
+		expect(await fs.readdir(path.join(stage, "archive"))).toEqual([]);
 		await fs.rm(lock);
 		expect((await service.put(chunk({ stagePath }))).ok).toBe(true);
 	});
@@ -887,7 +883,7 @@ describe("transfer.put chunk file locks", () => {
 			second.service.put(chunk({ stagePath, data: b64("from-second!") })),
 		]);
 		expect(results.every((result) => result.ok)).toBe(true);
-		const content = await fs.readFile(path.join(stage, "project", "locked.bin"), "utf8");
+		const content = await fs.readFile(path.join(stage, "archive", "locked.bin"), "utf8");
 		expect(["from-first", "from-second!"]).toContain(content);
 		expect(await fs.readdir(path.join(stage, ".parts"))).toEqual([]);
 	});
@@ -911,10 +907,10 @@ describe("transfer.put error text", () => {
 	test("refusals carry fixed text and no journal path", async () => {
 		const { service } = setup();
 		const stage = await stageOperation();
-		await fs.symlink(outside, path.join(stage, "project", "link"));
+		await fs.symlink(outside, path.join(stage, "archive", "link"));
 		const cases: Promise<unknown>[] = [
 			service.put(chunk({ operationId: "op-missing" })),
-			service.put(chunk({ stagePath: "project/link/x" })),
+			service.put(chunk({ stagePath: "archive/link/x" })),
 			service.put(chunk({ offset: 9, final: false })),
 		];
 		for (const attempt of cases) {

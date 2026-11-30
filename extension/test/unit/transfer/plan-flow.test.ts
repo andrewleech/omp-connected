@@ -95,22 +95,26 @@ beforeEach(async () => {
 						ompVersion: "1.0.0",
 						ompc: "/usr/bin/ompc",
 						rsync: false,
-						freeBytes: 10 ** 12,
-						transferProtocol: 1,
+						transferProtocol: 2,
 					},
 				});
 			}
 			if (op === "inspect") {
+				const sessionDir = path.join(DEST_HOME, ".omp", "agent", "sessions", "-dest");
+				const fileName = String(body.request.fileName);
 				return Response.json({
 					reply: {
 						ok: true,
 						resolvedProject: body.request.projectPath,
-						exists: false,
-						isDirectory: false,
-						gitDirty: null,
-						knownUsers: [],
-						stagingSameFilesystem: true,
-						session: { existsLocally: false, sessionFile: null },
+						projectExists: false,
+						sessionDir,
+						landing: {
+							journal: path.join(sessionDir, fileName),
+							artifacts: path.join(sessionDir, fileName.slice(0, -".jsonl".length)),
+							blobs: path.join(DEST_HOME, ".omp", "agent", "blobs"),
+						},
+						existing: [],
+						freeBytes: 10 ** 12,
 					},
 				});
 			}
@@ -190,12 +194,21 @@ test("a hub-shaped transfer.plan reaches the worker's plan path and returns the 
 
 	expect(result.destinationPath).toBe(path.join(DEST_HOME, "work", "proj"));
 	expect(result.destinationHome).toBe(DEST_HOME);
-	expect(result.preflight).toMatchObject({ destinationHostId: DEST, destinationProject: result.destinationPath, projectMode: "create" });
+	expect(result.preflight).toMatchObject({ destinationHostId: DEST, destinationProject: result.destinationPath, projectExists: false });
 	expect(result.planId).toMatch(/^[0-9a-f]{32}$/);
 	expect(typeof result.digest).toBe("string");
 	// The session is read from its stock-layout files; the owner (this process) is live, so the archive is only estimated.
 	expect(result.preflight).toMatchObject({ live: true, archiveEstimated: true, children: 1, blockers: [] });
-	expect((result.preflight.warnings as string[]).join(" ")).toContain("The original stays in place. Resuming it later will differ from the copy.");
+	const warnings = (result.preflight.warnings as string[]).join(" ");
+	expect(warnings).toContain("The original stays where it is.");
+	expect(warnings).toContain("The project folder does not exist on the destination");
+	const fileName = path.basename(sessionFile);
+	expect(result.preflight.files).toMatchObject([
+		{ kind: "journal", name: fileName, count: 1 },
+		{ kind: "artifacts", name: `${fileName.slice(0, -".jsonl".length)}/`, count: 1 },
+	]);
+	expect((result.preflight.landing as { journal: string }).journal).toBe(path.join(DEST_HOME, ".omp", "agent", "sessions", "-dest", fileName));
+	expect(result.preflight.existing).toEqual([]);
 
 	// The worker used the plan credential, at the extension's own hub URL, for hello and inspect only.
 	expect(hubCalls.map((call) => call.request.op)).toEqual(["hello", "inspect"]);
@@ -203,7 +216,7 @@ test("a hub-shaped transfer.plan reaches the worker's plan path and returns the 
 		expect(call.path).toBe(`/api/transfers/${PLAN_ID}/worker/helper`);
 		expect(call.authorization).toBe(`Bearer ${PLAN_TOKEN}`);
 	}
-	expect(hubCalls[1].request.projectPath).toBe(result.destinationPath);
+	expect(hubCalls[1].request).toMatchObject({ projectPath: result.destinationPath, sessionId: SESSION_ID, fileName });
 
 	// The request file the extension wrote parses as the worker's plan request, and is gone afterwards.
 	const written = requestFiles[0] as { planCredential: { hubUrl: string } };
@@ -236,7 +249,6 @@ test("the plan's id and digest then commit, and request.json parses as the worke
 	const result = await rpc.commit({
 		planId: planned.planId,
 		planDigest: planned.digest,
-		projectMode: "create",
 		acceptIncomplete: false,
 		destination: DEST,
 		destinationPath: "~/custom/place",
@@ -254,7 +266,6 @@ test("the plan's id and digest then commit, and request.json parses as the worke
 		renewalSecret: OPERATION.renewalSecret,
 		planId: planned.planId,
 		planDigest: planned.digest,
-		projectMode: "create",
 		acceptIncomplete: false,
 		destination: DEST,
 		hubUrl: `http://127.0.0.1:${hub.port}/`,

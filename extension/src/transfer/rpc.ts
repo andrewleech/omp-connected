@@ -13,7 +13,6 @@ import { RpcCode, RpcError, paramsRecord } from "../protocol.js";
 import {
 	OPERATION_ID_PATTERN,
 	OperationJournal,
-	type ProjectMode,
 	defaultJournalDir,
 	isTerminalState,
 } from "./journal.js";
@@ -30,7 +29,6 @@ const PLAN_REQUESTS_DIR = "plan-requests";
 const RESERVED_OPERATION_IDS: readonly string[] = ["plans", PLAN_REQUESTS_DIR];
 const NONCE_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const DIGEST_PATTERN = /^[A-Za-z0-9:_.-]{1,256}$/;
-const PROJECT_MODES: readonly ProjectMode[] = ["create", "session-only", "update"];
 const MAX_SECRET_LENGTH = 4096;
 const MAX_PATH_LENGTH = 4096;
 /** The pattern the worker applies to a destination host id. */
@@ -182,7 +180,6 @@ export type TransferHandlers = Pick<TransferRpc, "plan" | "commit">;
 interface PlanMemo {
 	/** The destination host id the plan was made for. */
 	destination: string;
-	projectMode: ProjectMode | undefined;
 	digest: string;
 	/** The destination path asked for, when one was. */
 	requestedPath: string | undefined;
@@ -317,13 +314,6 @@ export function createTransferRpc(deps: TransferRpcDeps): TransferRpc {
 		return value;
 	}
 
-	function projectMode(value: unknown): ProjectMode {
-		if (typeof value !== "string" || !PROJECT_MODES.includes(value as ProjectMode)) {
-			throw new RpcError(RpcCode.Invalid, `projectMode must be one of: ${PROJECT_MODES.join(", ")}`);
-		}
-		return value as ProjectMode;
-	}
-
 	function sessionFacts(ctx: TransferContext) {
 		const sessionFile = ctx.sessionManager.getSessionFile();
 		if (!sessionFile) throw new RpcError(RpcCode.Invalid, "the current session is not persisted");
@@ -388,9 +378,8 @@ export function createTransferRpc(deps: TransferRpcDeps): TransferRpc {
 	}
 
 	async function plan(params: unknown): Promise<unknown> {
-		const { destination, projectMode: mode, destinationPath, planCredential } = paramsRecord(params);
+		const { destination, destinationPath, planCredential } = paramsRecord(params);
 		const name = destinationHost(destination);
-		const requestedMode = mode === undefined ? undefined : projectMode(mode);
 		const requestedPath = destinationPath === undefined ? undefined : checkedDestinationPath(destinationPath);
 		const credential = planCredentialOf(planCredential);
 		const session = sessionFacts(requireContext());
@@ -404,7 +393,6 @@ export function createTransferRpc(deps: TransferRpcDeps): TransferRpc {
 				fileName,
 				JSON.stringify({
 					destination: name,
-					...(requestedMode ? { projectMode: requestedMode } : {}),
 					...(requestedPath === undefined ? {} : { destinationPath: requestedPath }),
 					planCredential: credential,
 					session,
@@ -433,7 +421,6 @@ export function createTransferRpc(deps: TransferRpcDeps): TransferRpc {
 			}
 			remember(planned.planId, {
 				destination: name,
-				projectMode: requestedMode,
 				digest: planned.digest,
 				requestedPath,
 				plannedPath: typeof planned.destinationPath === "string" ? planned.destinationPath : undefined,
@@ -461,7 +448,6 @@ export function createTransferRpc(deps: TransferRpcDeps): TransferRpc {
 		const {
 			planId,
 			planDigest,
-			projectMode: mode,
 			acceptIncomplete,
 			operation,
 			destination: askedDestination,
@@ -471,7 +457,6 @@ export function createTransferRpc(deps: TransferRpcDeps): TransferRpc {
 		if (typeof planDigest !== "string" || !DIGEST_PATTERN.test(planDigest)) {
 			throw new RpcError(RpcCode.Invalid, "planDigest is invalid");
 		}
-		const chosenMode = projectMode(mode);
 		if (typeof acceptIncomplete !== "boolean") throw new RpcError(RpcCode.Invalid, "acceptIncomplete must be a boolean");
 		if (typeof operation !== "object" || operation === null || Array.isArray(operation)) {
 			throw new RpcError(RpcCode.Invalid, "operation must be an object");
@@ -487,9 +472,6 @@ export function createTransferRpc(deps: TransferRpcDeps): TransferRpc {
 		const memo = plans.get(validPlanId);
 		if (!memo) throw new RpcError(RpcCode.NotFound, "no such plan; plan again");
 		if (memo.digest !== planDigest) throw new RpcError(RpcCode.Changed, "the plan changed; plan again");
-		if (memo.projectMode !== undefined && memo.projectMode !== chosenMode) {
-			throw new RpcError(RpcCode.Changed, "the project mode differs from the plan; plan again");
-		}
 		const destination = memo.destination;
 		if (askedDestination !== undefined && askedDestination !== destination) {
 			throw new RpcError(RpcCode.Changed, "the destination differs from the plan; plan again");
@@ -530,7 +512,6 @@ export function createTransferRpc(deps: TransferRpcDeps): TransferRpc {
 					renewalSecret,
 					planId: validPlanId,
 					planDigest,
-					projectMode: chosenMode,
 					acceptIncomplete,
 					destination,
 					session,

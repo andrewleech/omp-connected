@@ -40,13 +40,11 @@ export const HELPER_OPS: readonly string[] = [
 	"stage-dir",
 	"stage-status",
 	"import-session",
-	"publish-project",
 	"rollback",
 	"launch",
 	"cancel-launch",
 	"verify-arrival",
 	"status",
-	"restore-project",
 	"complete",
 	"cleanup",
 ];
@@ -56,8 +54,8 @@ const LEDGER_RESET_OPS: readonly string[] = ["stage-dir", "rollback", "complete"
 const MAX_STAGE_PATH_LENGTH = 4096;
 const MAX_STAGE_COMPONENT_LENGTH = 255;
 /** Top-level stage directories the worker may write into. */
-const STAGE_ROOTS: readonly string[] = ["archive", "project"];
-/** In-flight chunks and their lock files live here, under the stage root and outside both `STAGE_ROOTS`. */
+const STAGE_ROOTS: readonly string[] = ["archive"];
+/** In-flight chunks and their lock files live here, under the stage root and outside `STAGE_ROOTS`. */
 const PARTS_DIR = ".parts";
 const LOCK_SUFFIX = ".lock";
 const STAGE_TOTAL_FILE = "stage.json";
@@ -202,7 +200,7 @@ function isObject(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** The components of a stage path: relative, inside `archive/` or `project/`, plain names only. */
+/** The components of a stage path: relative, inside `archive/`, plain names only. */
 function parseStagePath(value: unknown): string[] {
 	if (typeof value !== "string" || value === "" || value.length > MAX_STAGE_PATH_LENGTH) {
 		throw new RpcError(RpcCode.Invalid, "stagePath must be a non-empty relative path");

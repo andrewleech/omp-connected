@@ -30,7 +30,7 @@ function client(size: number): HubTransferClient {
 test("a regular file is sent", async () => {
 	const file = path.join(root, "plain");
 	await fs.writeFile(file, "hello");
-	const result = await createRelay(client(5)).putFile({ file, stagePath: "project/plain" });
+	const result = await createRelay(client(5)).putFile({ file, stagePath: "archive/plain" });
 	expect(result.bytes).toBe(5);
 	expect(requests).toHaveLength(1);
 });
@@ -41,14 +41,14 @@ test("a symlink is refused, never followed, and the refusal is not retried", asy
 	const link = path.join(root, "link");
 	await fs.symlink(secret, link);
 
-	const error = await createRelay(client(11)).putFile({ file: link, stagePath: "project/link", retries: 3, backoffMs: 1 }).then(
+	const error = await createRelay(client(11)).putFile({ file: link, stagePath: "archive/link", retries: 3, backoffMs: 1 }).then(
 		() => undefined,
 		(caught) => caught as RelayError,
 	);
 	expect(error).toBeInstanceOf(RelayError);
 	expect(error?.code).toBe("rejected");
 	expect(error?.retryable).toBe(false);
-	expect(error?.message).toContain("project/link");
+	expect(error?.message).toContain("archive/link");
 	expect(error?.message).not.toContain(root);
 	expect(requests).toHaveLength(0);
 });
@@ -58,7 +58,7 @@ test("a symlink to a directory is refused too", async () => {
 	await fs.mkdir(dir);
 	const link = path.join(root, "dirlink");
 	await fs.symlink(dir, link);
-	const error = await createRelay(client(0)).putFile({ file: link, stagePath: "project/dirlink", retries: 0 }).then(
+	const error = await createRelay(client(0)).putFile({ file: link, stagePath: "archive/dirlink", retries: 0 }).then(
 		() => undefined,
 		(caught) => caught as RelayError,
 	);

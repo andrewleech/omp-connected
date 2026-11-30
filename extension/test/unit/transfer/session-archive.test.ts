@@ -213,6 +213,13 @@ describe("inspectSession and packSession", () => {
 		expect(facts.skippedSymlinks).toEqual([join(fixture.artifactsDir, "link")]);
 		expect(facts.externalReferences).toEqual([join(srcHome, "work", "old.jsonl"), "/elsewhere/parent.jsonl"].sort());
 		expect(facts.bytes).toBeGreaterThan(fixture.journal.length);
+		expect(facts.fileName).toBe(sessionFileName(TS, ID));
+		expect(facts.journalBytes).toBe(Buffer.byteLength(fixture.journal));
+		// 0-Child.jsonl, nested/out.log and the symlink is skipped.
+		expect(facts.artifactCount).toBe(2);
+		expect(facts.artifactBytes).toBeGreaterThan(0);
+		expect(facts.blobCount).toBe(0);
+		expect(facts.blobBytes).toBe(0);
 	});
 
 	test("a reference to a path inside the session's own tree is not external", async () => {
