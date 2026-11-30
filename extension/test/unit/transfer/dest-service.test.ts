@@ -664,7 +664,7 @@ describe("transfer.helper limits and policy", () => {
 			[
 				"hello",
 				"inspect",
-				"reserve",
+				"prepare",
 				"stage-dir",
 				"stage-status",
 				"import-session",
@@ -675,7 +675,7 @@ describe("transfer.helper limits and policy", () => {
 				"verify-arrival",
 				"status",
 				"restore-project",
-				"release",
+				"complete",
 				"cleanup",
 			].sort(),
 		);
@@ -979,10 +979,10 @@ describe("transfer.put size limits and ledger", () => {
 		expect((await service.put(chunk({ stagePath: "project/b", data: b64("12345678") }))).size).toBe(8);
 	});
 
-	test("stage-dir, rollback, release and cleanup through transfer.helper drop the operation's ledger", async () => {
+	test("stage-dir, rollback, complete and cleanup through transfer.helper drop the operation's ledger", async () => {
 		const { service } = setup();
 		const stage = await stageOperation(OP, 10);
-		for (const op of ["stage-dir", "rollback", "release", "cleanup"]) {
+		for (const op of ["stage-dir", "rollback", "complete", "cleanup"]) {
 			await service.put(chunk({ stagePath: "project/a", data: b64("123456") }));
 			await fs.rm(path.join(stage, "project", "a"));
 			// The stale ledger still counts the deleted file.

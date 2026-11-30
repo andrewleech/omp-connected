@@ -10,7 +10,7 @@ export type TransferState =
 	| "source-stopped"
 	| "staged"
 	| "publishing"
-	| "source-departed"
+	| "published"
 	| "destination-starting"
 	| "completed"
 	| "aborting"
@@ -85,7 +85,7 @@ export const TRANSFER_STATES: readonly TransferState[] = [
 	"source-stopped",
 	"staged",
 	"publishing",
-	"source-departed",
+	"published",
 	"destination-starting",
 	"completed",
 	"aborting",
@@ -98,8 +98,8 @@ export const ALLOWED_TRANSITIONS: Readonly<Record<TransferState, readonly Transf
 	"source-stopping": ["source-stopped", "aborting"],
 	"source-stopped": ["staged", "aborting"],
 	staged: ["publishing", "aborting"],
-	publishing: ["source-departed", "aborting"],
-	"source-departed": ["destination-starting", "aborting"],
+	publishing: ["published", "aborting"],
+	published: ["destination-starting", "aborting"],
 	"destination-starting": ["completed", "aborting"],
 	completed: [],
 	aborting: ["rolled-back"],

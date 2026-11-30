@@ -1,11 +1,12 @@
 // Source-side send-to-host worker. `plan` is a read-only preflight; `run` drives
-// one operation through the commit protocol on the source host (reserve, stop,
-// pack, stage, publish, depart, launch, verify) with every step recorded in the
-// source journal first and mirrored to the hub; `recover` performs the explicit
+// one operation through the commit protocol on the source host (prepare, stop,
+// pack, stage, publish, launch, verify) with every step recorded in the source
+// journal first and mirrored to the hub; `recover` performs the explicit
 // recovery actions. The destination is reached only through the hub relay (`relay.ts`).
+// The source session files are only read: the stopped session stays in place unchanged.
 
 import { createHash, randomBytes } from "node:crypto";
-import { appendFileSync, type Dirent, existsSync } from "node:fs";
+import { appendFileSync, existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import { homedir } from "node:os";
 import * as path from "node:path";
@@ -30,6 +31,7 @@ import {
 	sha256File,
 	type TreeManifest,
 } from "./project-sync.js";
+import { inspectSession, type Layout, packSession, SessionArchiveError } from "./session-archive.js";
 import { createRelay, RelayError, type Relay, TRANSFER_PROTOCOL } from "./relay.js";
 
 // ---------------------------------------------------------------------------
@@ -92,7 +94,7 @@ export interface Preflight {
 	live: boolean;
 	children: number;
 	archiveBytes: number;
-	/** Sizes come from the files, not a pack; missing blobs cannot be known until the source stops. */
+	/** The session is running, so its files can still change; sizes and missing blobs are checked again after it stops. */
 	archiveEstimated: boolean;
 	missingBlobs: string[];
 	externalReferences: string[];
@@ -183,8 +185,8 @@ export interface WorkerContext {
 	afterTransition?: (state: TransferState) => void | Promise<void>;
 }
 
-export type RecoverAction = "resume" | "retry-launch" | "rollback-source" | "restore-project" | "cleanup";
-export const RECOVER_ACTIONS: readonly RecoverAction[] = ["resume", "retry-launch", "rollback-source", "restore-project", "cleanup"];
+export type RecoverAction = "resume" | "retry-launch" | "rollback" | "restore-project" | "cleanup";
+export const RECOVER_ACTIONS: readonly RecoverAction[] = ["resume", "retry-launch", "rollback", "restore-project", "cleanup"];
 
 export interface RunOutcome {
 	operationId: string;
@@ -430,120 +432,16 @@ export function parseRunRequest(raw: unknown): RunRequest {
 }
 
 // ---------------------------------------------------------------------------
-// OMP runtime (source side)
+// Source session
 
-function resolveOmpBin(rt: Runtime): string {
-	if (rt.env.OMP_BIN) return rt.env.OMP_BIN;
-	for (const dir of (rt.env.PATH ?? "").split(":")) {
-		if (dir === "" || !path.isAbsolute(dir)) continue;
-		const candidate = path.join(dir, "omp");
-		if (existsSync(candidate)) return candidate;
-	}
-	for (const dir of [path.join(rt.home, ".bun", "bin"), path.join(rt.home, ".local", "bin")]) {
-		const candidate = path.join(dir, "omp");
-		if (existsSync(candidate)) return candidate;
-	}
-	return "omp";
+/** The OMP data directories of this host, resolved the way stock OMP does. */
+function sessionLayout(rt: Runtime): Layout {
+	return { env: rt.env, home: rt.home };
 }
 
-function stringEnv(env: NodeJS.ProcessEnv): Record<string, string> {
-	return Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
-}
-
-/** Runs `omp <args>` (argv only) and returns the single JSON object it printed; `{ ok: false }` throws. */
-async function runOmp(rt: Runtime, args: string[], timeoutMs = 10 * 60_000): Promise<Record<string, unknown>> {
-	const bin = resolveOmpBin(rt);
-	let proc: Bun.Subprocess<"ignore", "pipe", "pipe">;
-	try {
-		proc = Bun.spawn([bin, ...args], { env: stringEnv(rt.env), stdin: "ignore", stdout: "pipe", stderr: "pipe" });
-	} catch (error) {
-		throw new WorkerError("omp-missing", `cannot start omp: ${(error as Error).message}`);
-	}
-	const timer = setTimeout(() => proc.kill(), timeoutMs);
-	try {
-		const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
-		const exitCode = await proc.exited;
-		if (stderr.trim() !== "") rt.log(`omp ${args.slice(0, 2).join(" ")}: ${stderr.trim().slice(0, 1000)}`);
-		const text = stdout.trim();
-		let parsed: unknown;
-		for (const candidate of [text, text.split("\n").at(-1) ?? ""]) {
-			try {
-				parsed = JSON.parse(candidate);
-				break;
-			} catch {
-				// try the last line next
-			}
-		}
-		if (!isRecord(parsed)) {
-			throw new WorkerError("omp-failed", `omp ${args.slice(0, 2).join(" ")} exited ${exitCode} without a JSON object`);
-		}
-		if (parsed.ok !== true) {
-			throw new WorkerError(
-				typeof parsed.code === "string" ? parsed.code : "omp-failed",
-				typeof parsed.message === "string" ? parsed.message : "omp command failed",
-			);
-		}
-		return parsed;
-	} finally {
-		clearTimeout(timer);
-	}
-}
-
-/** True while another omp process owns the session (a lease is held or its state is unknown). */
-async function leaseHeld(rt: Runtime, sessionId: string): Promise<boolean> {
-	const report = await runOmpLease(rt, sessionId);
-	return report.held.includes(sessionId) || report.unknown.includes(sessionId);
-}
-
-/** `omp session lease` prints `{ held, unknown }` without an `ok` field. */
-async function runOmpLease(rt: Runtime, sessionId: string): Promise<{ held: string[]; unknown: string[] }> {
-	const bin = resolveOmpBin(rt);
-	const proc = Bun.spawn([bin, "session", "lease", "--json", "--", sessionId], {
-		env: stringEnv(rt.env),
-		stdin: "ignore",
-		stdout: "pipe",
-		stderr: "ignore",
-	});
-	const text = (await new Response(proc.stdout).text()).trim();
-	await proc.exited;
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(text.split("\n").at(-1) ?? "");
-	} catch {
-		throw new WorkerError("omp-failed", "omp session lease returned no JSON");
-	}
-	if (!isRecord(parsed)) throw new WorkerError("omp-failed", "omp session lease returned no JSON object");
-	const list = (value: unknown): string[] => (Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : []);
-	return { held: list(parsed.held), unknown: list(parsed.unknown) };
-}
-
-async function sessionIsLive(rt: Runtime, session: SessionFacts): Promise<boolean> {
-	if (session.pid !== undefined && pidAlive(session.pid)) return true;
-	return leaseHeld(rt, session.sessionId);
-}
-
-/** Departure markers are `session-transfer` custom messages appended at the end of the journal. */
-async function hasDepartureMarker(sessionFile: string, operationId: string): Promise<boolean> {
-	const handle = await fs.open(sessionFile, "r");
-	try {
-		const { size } = await handle.stat();
-		const length = Math.min(size, 512 * 1024);
-		const buffer = Buffer.alloc(length);
-		await handle.read(buffer, 0, length, size - length);
-		for (const line of buffer.toString("utf8").split("\n")) {
-			if (!line.includes("departed") || !line.includes(operationId)) continue;
-			try {
-				const entry: unknown = JSON.parse(line);
-				const details = isRecord(entry) ? entry.details : undefined;
-				if (isRecord(details) && details.kind === "departed" && details.operationId === operationId) return true;
-			} catch {
-				// a partial first line of the window
-			}
-		}
-		return false;
-	} finally {
-		await handle.close();
-	}
+/** True while the process that owns the session is running. */
+function sessionIsLive(session: SessionFacts): boolean {
+	return session.pid !== undefined && pidAlive(session.pid);
 }
 
 // ---------------------------------------------------------------------------
@@ -594,7 +492,7 @@ interface HelperInspect {
 	manifest?: TreeManifest;
 	gitDirty: boolean | null;
 	knownUsers: string[];
-	session: { existsLocally: boolean; sessionFile: string | null; reservation: unknown; replayable: boolean };
+	session: { existsLocally: boolean; sessionFile: string | null };
 	/** Helper journal directory and destination project share a filesystem; null when the helper does not say. */
 	stagingSameFilesystem: boolean | null;
 }
@@ -704,7 +602,7 @@ class Target {
 				isRecord(user) ? `${String(user.command ?? "process")} (pid ${String(user.pid ?? "?")})` : String(user).slice(0, 200),
 			),
 			stagingSameFilesystem,
-			session: { existsLocally: session.existsLocally, sessionFile: session.sessionFile, reservation: session.reservation ?? null, replayable: session.replayable === true },
+			session: { existsLocally: session.existsLocally, sessionFile: session.sessionFile },
 		};
 	}
 
@@ -832,64 +730,16 @@ interface ArchiveFacts {
 	estimated: boolean;
 }
 
-/** Sizes and child journals from the files, for a session whose owner is still running. */
-async function estimateArchive(sessionFile: string): Promise<ArchiveFacts> {
-	const facts: ArchiveFacts = { children: 0, bytes: (await fs.stat(sessionFile)).size, missingBlobs: [], skippedSymlinks: [], externalReferences: [], estimated: true };
-	const artifacts = sessionFile.replace(/\.jsonl$/, "");
-	const walk = async (dir: string): Promise<void> => {
-		let entries: Dirent[];
-		try {
-			entries = await fs.readdir(dir, { withFileTypes: true });
-		} catch {
-			return;
-		}
-		for (const entry of entries) {
-			const full = path.join(dir, entry.name);
-			if (entry.isSymbolicLink()) facts.skippedSymlinks.push(full);
-			else if (entry.isDirectory()) await walk(full);
-			else if (entry.isFile()) {
-				facts.bytes += (await fs.stat(full)).size;
-				if (entry.name.endsWith(".jsonl")) facts.children++;
-			}
-		}
-	};
-	if (artifacts !== sessionFile) await walk(artifacts);
-	facts.skippedSymlinks.sort();
-	return facts;
-}
-
-/** A real pack into a temporary directory, only to read its report; the session must not be running. */
-async function packForReport(rt: Runtime, session: SessionFacts): Promise<ArchiveFacts> {
-	await fs.mkdir(plansDir(rt), { recursive: true, mode: 0o700 });
-	const dir = await fs.mkdtemp(path.join(plansDir(rt), "pack-"));
-	try {
-		const result = await runOmp(rt, ["session", "pack", session.sessionFile, "-o", path.join(dir, "preview.tar"), "--json"]);
-		return parsePackResult(result, session.sessionId, false);
-	} finally {
-		await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
-	}
-}
-
-function stringArray(value: unknown, label: string): string[] {
-	if (!Array.isArray(value) || value.some((entry) => typeof entry !== "string")) throw new WorkerError("omp-bad-output", `pack result has an invalid ${label}`);
-	return [...(value as string[])].sort();
-}
-
-function parsePackResult(result: Record<string, unknown>, sessionId: string, requireArchive: boolean): ArchiveFacts & { archivePath: string } {
-	if (result.id !== sessionId) throw new WorkerError("omp-bad-output", "pack result names a different session");
-	if (requireArchive && typeof result.archivePath !== "string") throw new WorkerError("omp-bad-output", "pack result lacks archivePath");
-	const count = (value: unknown, label: string): number => {
-		if (typeof value !== "number" || !Number.isFinite(value) || value < 0) throw new WorkerError("omp-bad-output", `pack result has an invalid ${label}`);
-		return value;
-	};
+/** What the archive holds, read from the session's files; `estimated` while the owner still runs and can change them. */
+async function archiveFacts(rt: Runtime, sessionFile: string, estimated: boolean): Promise<ArchiveFacts> {
+	const facts = await inspectSession(sessionFile, sessionLayout(rt));
 	return {
-		archivePath: typeof result.archivePath === "string" ? result.archivePath : "",
-		children: count(result.children, "children"),
-		bytes: count(result.bytes, "bytes"),
-		missingBlobs: stringArray(result.missingBlobs, "missingBlobs"),
-		skippedSymlinks: stringArray(result.skippedSymlinks, "skippedSymlinks"),
-		externalReferences: stringArray(result.externalReferences, "externalReferences"),
-		estimated: false,
+		children: facts.children,
+		bytes: facts.bytes,
+		missingBlobs: facts.missingBlobs,
+		skippedSymlinks: facts.skippedSymlinks,
+		externalReferences: facts.externalReferences,
+		estimated,
 	};
 }
 
@@ -962,17 +812,9 @@ export async function plan(request: PlanRequest, ctx: WorkerContext = {}): Promi
 	for (const warning of projectPlan.warnings) warnings.push(warningText(warning));
 	if (mode === "update" && inspected.knownUsers.length > 0) blockers.push(`other processes use the destination project: ${inspected.knownUsers.join(", ")}`);
 	if (mode === "update" && inspected.gitDirty) warnings.push("the destination working tree has uncommitted changes");
-	if (inspected.session.reservation !== null) blockers.push("the destination session is reserved by another transfer");
 	if (inspected.session.existsLocally) {
 		const where = inspected.session.sessionFile ? ` (${inspected.session.sessionFile})` : "";
-		if (mode === "create" && !inspected.session.replayable) {
-			// A new project is published before the import, so a strict refusal would arrive after a project write.
-			blockers.push(`the destination already holds a copy of this session${where}; remove or reconcile it before sending a new project`);
-		} else {
-			// The import runs before any project write here; a diverged copy is refused by the strict import, and a prior copy
-			// of a returning session is replaced only when it is a prefix the import accepts.
-			warnings.push(`the destination already holds a copy of this session${where}; the strict import refuses it if it diverged`);
-		}
+		blockers.push(`the destination already holds a copy of this session${where}; remove it first, a transfer never overwrites a session`);
 	}
 	if (inspected.stagingSameFilesystem === false && mode !== "session-only") {
 		blockers.push(
@@ -980,30 +822,25 @@ export async function plan(request: PlanRequest, ctx: WorkerContext = {}): Promi
 		);
 	}
 
-	const live = await sessionIsLive(rt, session);
+	const live = sessionIsLive(session);
 	let archive: ArchiveFacts;
 	let head: string | null = null;
-	if (live) {
-		archive = await estimateArchive(session.sessionFile);
-		warnings.push("the session is running; missing blobs and external references are checked after it stops");
-	} else {
-		head = await sourceHead(session.sessionFile);
-		try {
-			archive = await packForReport(rt, session);
-		} catch (error) {
-			if (!(error instanceof WorkerError)) throw error;
-			blockers.push(`the session cannot be packed: ${error.message}`);
-			archive = await estimateArchive(session.sessionFile);
-		}
+	if (!live) head = await sourceHead(session.sessionFile);
+	try {
+		archive = await archiveFacts(rt, session.sessionFile, live);
+	} catch (error) {
+		if (!(error instanceof SessionArchiveError)) throw error;
+		blockers.push(`the session cannot be archived: ${error.message}`);
+		archive = { children: 0, bytes: sessionStat.size, missingBlobs: [], skippedSymlinks: [], externalReferences: [], estimated: live };
 	}
+	if (live) warnings.push("the session is running; the archive is checked again after it stops");
+	warnings.push("the source copy of the session stays in place and stays resumable; resuming it later diverges from the destination copy");
 	if (archive.missingBlobs.length > 0) warnings.push(`${archive.missingBlobs.length} referenced image blob(s) are missing and will not travel`);
 	if (archive.externalReferences.length > 0) warnings.push(`${archive.externalReferences.length} path(s) in the session point outside the packed tree`);
 	if (archive.skippedSymlinks.length > 0) warnings.push(`${archive.skippedSymlinks.length} artifact symlink(s) will not be packed`);
 
 	const needed = Math.ceil((archive.bytes + (mode === "session-only" ? 0 : projectPlan.totalBytes)) * 1.1) + 64 * 1024 * 1024;
 	if (hello.freeBytes !== null && hello.freeBytes < needed) blockers.push(`the destination has ${hello.freeBytes} bytes free; about ${needed} are needed`);
-	const sessionReservation = await runOmp(rt, ["session", "reservation", "--json", "--", session.sessionId]).catch(() => undefined);
-	if (sessionReservation && sessionReservation.reservation) blockers.push("the source session is reserved by another transfer");
 
 	const bound: BoundFacts = {
 		version: 1,
@@ -1066,8 +903,8 @@ export async function plan(request: PlanRequest, ctx: WorkerContext = {}): Promi
 // Operation state on the source
 
 interface Progress {
-	sourceReserved?: boolean;
-	destinationReserved?: boolean;
+	/** The destination was asked to record the operation, so a rollback request is owed. */
+	destinationPrepared?: boolean;
 	/** The session process was running when the operation started. */
 	live?: boolean;
 	/** The owner acknowledged the stop (or is gone); the source can no longer simply continue. */
@@ -1079,8 +916,6 @@ interface Progress {
 	restored?: boolean;
 	imported?: { sessionFile: string; mode: string };
 	nonce?: string;
-	/** The source reservation could not be released; the operation must not end terminal until it is. */
-	sourceReleasePending?: boolean;
 }
 
 interface Operation {
@@ -1130,7 +965,7 @@ async function loadOperation(rt: Runtime, operationId: string): Promise<Operatio
 	return { rt, request, opDir, stored, planError, target: new Target(rt, createRelay(hub), request.destination), hub };
 }
 
-const BEFORE_DEPARTURE: readonly TransferState[] = ["prepared", "source-stopping", "source-stopped", "staged", "publishing"];
+const RESUMABLE: readonly TransferState[] = ["prepared", "source-stopping", "source-stopped", "staged", "publishing"];
 const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 
 function clip(text: string, max: number): string {
@@ -1304,17 +1139,6 @@ class TransferRun {
 		}
 	}
 
-	// ----- source side omp
-
-	async #reserveSource(): Promise<void> {
-		await runOmp(this.#rt, ["session", "reserve", "--operation", this.#id, "--role", "source", "--json", "--", this.#request.session.sessionId]);
-		if (!this.#progress.sourceReserved) await this.#saveProgress({ sourceReserved: true });
-	}
-
-	async #releaseSource(): Promise<void> {
-		await runOmp(this.#rt, ["session", "release", "--operation", this.#id, "--json", "--", this.#request.session.sessionId]);
-	}
-
 	// ----- the run
 
 	async execute(): Promise<RunOutcome> {
@@ -1354,8 +1178,8 @@ class TransferRun {
 		for (;;) {
 			const record = await this.#load();
 			if (isTerminalState(record.state)) return;
-			if (this.#progress.restored && (BEFORE_DEPARTURE.includes(record.state) || record.state === "source-departed")) {
-				throw new WorkerError("project-restored", "the project change was restored; roll back the source session");
+			if (this.#progress.restored && (RESUMABLE.includes(record.state) || record.state === "published")) {
+				throw new WorkerError("project-restored", "the project change was restored; roll back the transfer");
 			}
 			if (this.#progress.cancelRequested && record.state !== "destination-starting" && record.state !== "aborting") {
 				throw new CancelledError("resume");
@@ -1377,14 +1201,14 @@ class TransferRun {
 				case "publishing":
 					await this.#publish();
 					break;
-				case "source-departed":
+				case "published":
 					await this.#launch();
 					break;
 				case "destination-starting":
 					await this.#awaitArrival();
 					break;
 				case "aborting":
-					await this.#rollbackSource();
+					await this.#rollback();
 					return;
 				default:
 					throw new WorkerError("bad-state", `unexpected state ${record.state}`);
@@ -1392,7 +1216,7 @@ class TransferRun {
 		}
 	}
 
-	// ----- prepared: recheck the plan, reserve both sides
+	// ----- prepared: recheck the plan, record the operation on the destination
 
 	async #prepare(): Promise<void> {
 		await this.#boundary("before commit");
@@ -1413,11 +1237,10 @@ class TransferRun {
 		const title = request.session.title;
 		// biome-ignore lint/suspicious/noControlCharactersInRegex: rejecting control characters is the point
 		const safeTitle = title !== undefined && !/[\x00-\x1f\x7f]/.test(title) ? title : undefined;
-		await this.#reserveSource();
 		// Recorded before the call: a lost reply must still lead to a rollback request.
-		await this.#saveProgress({ destinationReserved: true });
+		await this.#saveProgress({ destinationPrepared: true });
 		await this.#target.call(
-			"reserve",
+			"prepare",
 			{
 				operationId: this.#id,
 				sessionId: request.session.sessionId,
@@ -1429,7 +1252,7 @@ class TransferRun {
 			},
 			{ retry: true },
 		);
-		const live = await sessionIsLive(this.#rt, request.session);
+		const live = sessionIsLive(request.session);
 		await this.#saveProgress({ live });
 		await this.#transition("source-stopping", live ? "stopping the running session" : "session not running");
 	}
@@ -1441,8 +1264,6 @@ class TransferRun {
 			throw new WorkerError("destination-changed", "the destination host identity changed since the plan");
 		}
 		const inspected = await this.#target.inspect(bound.destinationProject, bound.sessionId);
-		const held = inspected.session.reservation;
-		const ours = isRecord(held) && held.operationId === this.#id;
 		if (
 			inspected.resolvedProject !== bound.destinationProject ||
 			inspected.exists !== bound.destinationExists ||
@@ -1452,13 +1273,12 @@ class TransferRun {
 		) {
 			throw new WorkerError("destination-changed", "the destination project or session changed since the plan");
 		}
-		if (held !== null && !ours) throw new WorkerError("destination-reserved", "the destination session is reserved by another transfer");
 		if (bound.projectMode === "update" && inspected.knownUsers.length > 0) {
 			throw new WorkerError("destination-busy", `other processes use the destination project: ${inspected.knownUsers.join(", ")}`);
 		}
 		await this.#verifyProject(bound, inspected);
 		if (bound.sourceHead !== null) {
-			if (await sessionIsLive(this.#rt, this.#request.session)) throw new WorkerError("source-changed", "the session started running after the plan was made");
+			if (sessionIsLive(this.#request.session)) throw new WorkerError("source-changed", "the session started running after the plan was made");
 			if ((await sourceHead(bound.sessionFile)) !== bound.sourceHead) throw new WorkerError("source-changed", "the session changed after the plan was made");
 		}
 	}
@@ -1528,11 +1348,7 @@ class TransferRun {
 			}
 		}
 		const deadline = Date.now() + this.#rt.timing.pidExitTimeoutMs;
-		for (;;) {
-			if (!pidAlive(pid)) {
-				const held = await leaseHeld(this.#rt, session.sessionId).catch(() => true);
-				if (!held) break;
-			}
+		while (pidAlive(pid)) {
 			if (Date.now() > deadline) throw new WorkerError("stop-timeout", "the session process did not exit after the stop was acknowledged");
 			await sleep(this.#rt.timing.pollMs);
 		}
@@ -1582,7 +1398,6 @@ class TransferRun {
 		const bound = this.#bound();
 		const { session } = this.#request;
 		await this.#boundary("before staging");
-		await this.#reserveSource();
 		if (this.#progress.live && bound.projectMode !== "session-only") {
 			await this.#verifyProject(bound, await this.#target.inspect(bound.destinationProject, bound.sessionId));
 		}
@@ -1592,24 +1407,14 @@ class TransferRun {
 		const localArchive = path.join(outDir, path.basename(ARCHIVE_STAGE_PATH));
 		if (!this.#progress.archive || !existsSync(localArchive)) {
 			await this.#phase("packing");
-			let packed: Record<string, unknown> | undefined;
-			for (let attempt = 1; !packed; attempt++) {
-				try {
-					packed = await runOmp(this.#rt, ["session", "pack", session.sessionFile, "-o", localArchive, "--operation", this.#id, "--json"]);
-				} catch (error) {
-					// The owner may still be releasing its lease right after exit.
-					if (!(error instanceof WorkerError) || error.code !== "live-owner" || attempt >= 5) throw error;
-					await sleep(this.#rt.timing.pollMs * 2);
-				}
-			}
-			const facts = parsePackResult(packed, session.sessionId, true);
+			const packed = await packSession(session.sessionFile, localArchive, sessionLayout(this.#rt));
 			await this.#saveProgress({
 				archive: {
-					missingBlobs: facts.missingBlobs,
-					externalReferences: facts.externalReferences,
-					skippedSymlinks: facts.skippedSymlinks,
-					children: facts.children,
-					bytes: facts.bytes,
+					missingBlobs: packed.missingBlobs,
+					externalReferences: packed.externalReferences,
+					skippedSymlinks: packed.skippedSymlinks,
+					children: packed.children,
+					bytes: packed.archiveBytes,
 				},
 			});
 		}
@@ -1653,32 +1458,14 @@ class TransferRun {
 		await this.#transition("staged", "archive and project data staged");
 	}
 
-	// ----- publishing: project, import, departure marker
+	// ----- publishing: session import, then project
 
 	async #publish(): Promise<void> {
-		const bound = this.#bound();
-		const { session } = this.#request;
-		// `omp session unpack` needs the destination directory, so a new project is published first. Otherwise
-		// the import runs first: a divergent or prefix refusal then arrives before any project write.
-		const importFirst = bound.projectMode !== "create";
-		if (importFirst) {
-			await this.#boundary("before session import");
-			await this.#importSession();
-		}
+		await this.#boundary("before session import");
+		await this.#importSession();
 		await this.#boundary("before project publication");
 		await this.#publishProject();
-		if (!importFirst) {
-			await this.#boundary("before session import");
-			await this.#importSession();
-		}
-		await this.#boundary("before departure marker");
-		if (!(await hasDepartureMarker(session.sessionFile, this.#id))) {
-			await runOmp(this.#rt, ["session", "moved", session.sessionFile, "--label", this.#target.hostId, "--operation", this.#id, "--json"]);
-		}
-		if (!(await hasDepartureMarker(session.sessionFile, this.#id))) {
-			throw new WorkerError("departure-unverified", "the departure marker was not found after recording it; the destination stays blocked");
-		}
-		await this.#transition("source-departed", "departure marker recorded");
+		await this.#transition("published", "session and project placed on the destination");
 	}
 
 	async #publishProject(): Promise<void> {
@@ -1708,12 +1495,11 @@ class TransferRun {
 		const sessionFile = replyAbsolutePath(reply, "sessionFile");
 		const mode = replyString(reply, "mode");
 		if (!sessionFile.endsWith(".jsonl")) throw new HelperFailure("bad-reply", "the imported session file is not a journal");
-		// A strict import without allowPrefixReplace only reports 'replaced' for the departed-marker exception of a return transfer.
-		if (mode !== "created" && mode !== "replayed" && mode !== "replaced") throw new WorkerError("import-mode", `the import ended as '${mode}', not a plain create`);
+		if (mode !== "created" && mode !== "identical") throw new WorkerError("import-mode", `the import ended as '${mode}', not a new copy`);
 		await this.#saveProgress({ imported: { sessionFile, mode } });
 	}
 
-	// ----- source-departed: launch; destination-starting: verify arrival
+	// ----- published: launch; destination-starting: verify arrival
 
 	/** The ompc session suffix for the destination; the helper requires a plain, non-empty name. */
 	#launchName(): string {
@@ -1801,10 +1587,7 @@ class TransferRun {
 		const hostId = typeof arrival.hostId === "string" ? clip(arrival.hostId, 200) : null;
 		// The session may already have exited; it still arrived under this operation's nonce.
 		const exited = arrival.exited === true;
-		await this.#target.call("release", { operationId: this.#id }, { retry: true });
-		if (!(await this.#releaseSourceOrPend())) {
-			throw new WorkerError("source-release-pending", "the destination arrived but the source reservation could not be released; retry-launch repeats the release");
-		}
+		await this.#target.call("complete", { operationId: this.#id }, { retry: true });
 		await this.#transition(
 			"completed",
 			`arrived on ${hostId ?? "the destination"}${label ? ` as ${label}` : ""}${exited ? " (the session had already exited)" : ""}`,
@@ -1849,16 +1632,15 @@ class TransferRun {
 		}
 		await this.#recordError({
 			code: "cancelled",
-			message: `stopped at a safe boundary (${error.boundary}); recover with resume, retry-launch or rollback-source`,
+			message: `stopped at a safe boundary (${error.boundary}); recover with resume, retry-launch or rollback`,
 		});
 	}
 
-	/** The source never stopped: unfence it, undo the destination reservation, end `rolled-back`. */
+	/** The source never stopped, so it simply continues: undo the destination record and end `rolled-back`. */
 	async #abortBeforeStop(info: { code: string; message: string }): Promise<void> {
 		this.#rt.log(`aborting before the source stopped: ${info.code}`);
-		const released = await this.#releaseSourceOrPend();
 		let destinationClean = true;
-		if (this.#progress.destinationReserved) {
+		if (this.#progress.destinationPrepared) {
 			try {
 				await this.#target.call("rollback", { operationId: this.#id, sessionId: this.#request.session.sessionId }, { retry: true });
 			} catch (error) {
@@ -1870,13 +1652,12 @@ class TransferRun {
 		}
 		const record = await this.#load();
 		if (record.state !== "aborting") await this.#transition("aborting", info.message);
-		if (destinationClean && released) {
+		if (destinationClean) {
 			await this.#transition("rolled-back", info.code, info);
 		} else {
-			const pending = [released ? "" : "the source reservation", destinationClean ? "" : "the destination reservation"].filter(Boolean).join(" and ");
 			await this.#recordError({
-				code: released ? "destination-rollback-pending" : "source-release-pending",
-				message: `${info.message}; ${pending} could not be released yet. Repeat rollback-source`,
+				code: "destination-rollback-pending",
+				message: `${info.message}; the destination could not be rolled back yet. Repeat rollback`,
 			});
 		}
 	}
@@ -1910,8 +1691,8 @@ class TransferRun {
 				case "retry-launch":
 					await this.#retryLaunch();
 					break;
-				case "rollback-source":
-					await this.#rollbackSource();
+				case "rollback":
+					await this.#rollback();
 					break;
 				case "restore-project":
 					await this.#restoreProject();
@@ -1935,44 +1716,39 @@ class TransferRun {
 	/** Re-enters the launch and arrival steps. A consumed launch intent is never spawned again. */
 	async #retryLaunch(): Promise<void> {
 		const record = await this.#load();
-		if (record.state !== "source-departed" && record.state !== "destination-starting") {
-			throw new Refused("bad-state", `retry-launch needs source-departed or destination-starting, not ${record.state}`);
+		if (record.state !== "published" && record.state !== "destination-starting") {
+			throw new Refused("bad-state", `retry-launch needs published or destination-starting, not ${record.state}`);
 		}
 		if (this.#progress.restored) {
-			throw new Refused("project-restored", "the project change was restored; launching would run on a reverted project. Roll back the source session");
+			throw new Refused("project-restored", "the project change was restored; launching would run on a reverted project. Roll back the transfer");
 		}
 		await this.#saveProgress({ cancelRequested: false });
 		await this.#drive();
 	}
 
-	/** Re-enters the pipeline from any state before departure, for example after a transient copy or helper failure. */
+	/** Re-enters the pipeline from any state before `published`, for example after a transient copy or helper failure. */
 	async #resume(): Promise<void> {
 		const record = await this.#load();
-		if (!BEFORE_DEPARTURE.includes(record.state)) {
-			throw new Refused("bad-state", `resume needs a state before departure, not ${record.state}; use retry-launch after departure`);
+		if (!RESUMABLE.includes(record.state)) {
+			throw new Refused("bad-state", `resume needs a state before published, not ${record.state}; use retry-launch once published`);
 		}
 		if (this.#progress.restored) {
-			throw new Refused("project-restored", "the project change was restored; roll back the source session instead of resuming");
+			throw new Refused("project-restored", "the project change was restored; roll back the transfer instead of resuming");
 		}
 		await this.#saveProgress({ cancelRequested: false });
 		await this.#drive();
 	}
 
 	/**
-	 * Cancels the destination launch intent through the helper first; only then is the source
-	 * released. An unreachable or already-started destination leaves the source blocked. The
-	 * source reservation is released before the record becomes terminal; on a terminal record
-	 * the holder-only release is simply repeated.
+	 * Cancels the destination launch intent through the helper, which removes only the session files this
+	 * operation placed, then ends the operation `rolled-back`. An unreachable or already-started destination
+	 * refuses. The source session files are never changed by a transfer, so nothing is undone there.
 	 */
-	async #rollbackSource(): Promise<void> {
+	async #rollback(): Promise<void> {
 		const record = await this.#load();
-		if (record.state === "rolled-back" || (record.state === "completed" && this.#progress.sourceReleasePending)) {
-			await this.#releaseSource();
-			await this.#clearReleasePending();
-			return;
-		}
+		if (record.state === "rolled-back") return;
 		if (record.state === "completed") throw new Refused("bad-state", "the transfer completed; return the session with a reverse transfer");
-		if (this.#progress.destinationReserved) {
+		if (this.#progress.destinationPrepared) {
 			try {
 				await this.#target.call("rollback", { operationId: this.#id, sessionId: this.#request.session.sessionId }, { retry: true });
 			} catch (error) {
@@ -1980,21 +1756,14 @@ class TransferRun {
 					throw new WorkerError("launch-already-consumed", "the destination already started this session; return it with a reverse transfer");
 				}
 				if (error instanceof TargetUnreachable) {
-					throw new WorkerError("target-unreachable", `${error.message}; source recovery stays blocked until the destination answers`);
+					throw new WorkerError("target-unreachable", `${error.message}; rollback stays blocked until the destination answers`);
 				}
 				if (!(error instanceof HelperFailure && error.code === "operation-not-found")) throw error;
 			}
 		}
 		await this.#rt.journal.cancelLaunchIntent(this.#id);
-		if (record.state !== "aborting") await this.#transition("aborting", "rollback-source");
-		if (!(await this.#releaseSourceOrPend())) {
-			throw new WorkerError("source-release-pending", "the source reservation could not be released; repeat rollback-source");
-		}
-		const departed = await hasDepartureMarker(this.#request.session.sessionFile, this.#id).catch(() => false);
-		await this.#transition(
-			"rolled-back",
-			departed ? "rolled back after the departure marker was written; resuming the source copy forks it" : "rolled back",
-		);
+		if (record.state !== "aborting") await this.#transition("aborting", "rollback");
+		await this.#transition("rolled-back", "rolled back; the source copy was not changed");
 		await this.#target.call("cleanup", { operationId: this.#id }).catch(() => undefined);
 		await fs.rm(path.join(this.#op.opDir, "out"), { recursive: true, force: true }).catch(() => undefined);
 	}
@@ -2015,33 +1784,11 @@ class TransferRun {
 
 	async #cleanup(): Promise<void> {
 		const record = await this.#load();
-		if (isTerminalState(record.state)) {
-			// A terminal record never keeps the source reservation; this repairs one that predates that rule.
-			await this.#releaseSource();
-			await this.#clearReleasePending();
-		}
 		const needed = (record.state === "staged" || record.state === "publishing") && !this.#progress.cancelRequested && !this.#progress.restored;
 		if (needed) throw new Refused("bad-state", "staging is still needed to continue this transfer");
 		const reply = await this.#target.call("cleanup", { operationId: this.#id }, { retry: true });
 		await fs.rm(path.join(this.#op.opDir, "out"), { recursive: true, force: true }).catch(() => undefined);
 		await this.#hub.event({ state: record.state, progress: { cleanup: { stagingRemoved: reply.stagingRemoved === true } } });
-	}
-
-	async #clearReleasePending(): Promise<void> {
-		if (this.#progress.sourceReleasePending) await this.#saveProgress({ sourceReleasePending: false });
-	}
-
-	/** Releases the source reservation; on failure the flag keeps the operation from ending in a terminal state. */
-	async #releaseSourceOrPend(): Promise<boolean> {
-		try {
-			await this.#releaseSource();
-			await this.#clearReleasePending();
-			return true;
-		} catch (error) {
-			this.#rt.log(`source reservation release failed: ${errorInfo(error).message}`);
-			await this.#saveProgress({ sourceReleasePending: true });
-			return false;
-		}
 	}
 
 	// ----- queued recovery requests
@@ -2129,7 +1876,6 @@ export interface StatusResult {
 	record: OperationRecord;
 	progress: Progress;
 	workerActive: boolean;
-	sourceReservation: unknown;
 	destination?: unknown;
 }
 
@@ -2140,11 +1886,7 @@ export async function status(operationId: string, ctx: WorkerContext = {}, optio
 	const record = await rt.journal.load(operationId);
 	if (!record) throw new WorkerError("not-found", `operation ${operationId} not found`);
 	const workerActive = await workerLockActive(rt.journalDir, operationId);
-	const sourceReservation = await runOmp(rt, ["session", "reservation", "--json", "--", record.sessionId]).then(
-		(reply) => reply.reservation ?? null,
-		() => null,
-	);
-	const result: StatusResult = { operationId, record, progress: await readProgress(path.join(rt.journalDir, operationId)), workerActive, sourceReservation };
+	const result: StatusResult = { operationId, record, progress: await readProgress(path.join(rt.journalDir, operationId)), workerActive };
 	if (options.remote) {
 		try {
 			const operation = await loadOperation(rt, operationId);
@@ -2192,7 +1934,7 @@ function parseArgs(args: string[], valueFlags: readonly string[], boolFlags: rea
 const USAGE = [
 	"usage: ompc-send plan --request <file> --json",
 	"       ompc-send run --operation <id>",
-	"       ompc-send recover --operation <id> --action <resume|retry-launch|rollback-source|restore-project|cleanup>",
+	"       ompc-send recover --operation <id> --action <resume|retry-launch|rollback|restore-project|cleanup>",
 	"       ompc-send status --operation <id> [--remote]",
 	"       ompc-send send-to-host   (moved to the dashboard)",
 ].join("\n");

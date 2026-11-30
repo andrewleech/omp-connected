@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { appendFile, chmod, copyFile, cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import {
 	advanceTo,
 	HELPER_PROTOCOL,
@@ -12,8 +13,17 @@ import {
 	type HelperReply,
 	type SpawnResult,
 } from "../../../src/transfer/helper.js";
-import { OperationJournal, type OperationRecord } from "../../../src/transfer/journal.js";
+import { OperationJournal } from "../../../src/transfer/journal.js";
 import { buildManifest, diffManifests } from "../../../src/transfer/project-sync.js";
+import {
+	blobsDir,
+	type Layout,
+	packSession,
+	sessionDirFor,
+	sessionFileName,
+	sessionsRoot,
+	unpackSession,
+} from "../../../src/transfer/session-archive.js";
 
 const SID = "11111111-2222-3333-4444-555555555555";
 const BIN = resolve(import.meta.dir, "../../../bin/ompc-transfer-helper");
@@ -21,72 +31,82 @@ const BIN = resolve(import.meta.dir, "../../../bin/ompc-transfer-helper");
 let root: string;
 let home: string;
 let journalDir: string;
-let events: string[];
-let reservations: Map<string, { sessionId: string; operationId: string; role: string; createdAt: string }>;
-let ompCalls: string[][];
+let layout: Layout;
+let fixture: Fixture;
 let spawns: { command: string; args: string[]; cwd: string; env: NodeJS.ProcessEnv }[];
 let spawnResult: SpawnResult;
-let unpackError: { code: string; message: string } | undefined;
-let unpackMode: string;
 let alive: boolean;
 let counter = 0;
 
-function flag(args: string[], name: string): string | undefined {
-	const index = args.indexOf(name);
-	return index >= 0 ? args[index + 1] : undefined;
+interface Fixture {
+	/** Archive of the source session made by `packSession`. */
+	archive: string;
+	header: Record<string, unknown>;
+	/** Journal text: title line, header line, two entries. */
+	text: string;
+	fileName: string;
+	/** `fileName` without `.jsonl`; the artifacts directory name. */
+	stem: string;
+	/** Content of `<stem>/sub/child.jsonl`. */
+	child: string;
+	/** Content of `<stem>/notes.txt`. */
+	notes: string;
+	blob: Buffer;
+	hash: string;
 }
 
-/** Stands in for `omp session ...`: holds reservations in memory and writes the unpacked journal file. */
-async function fakeOmp(args: string[]): Promise<Record<string, unknown>> {
-	ompCalls.push(args);
-	const [group, action, target = ""] = args;
-	if (group !== "session") return { ok: false, code: "other", message: "unexpected command" };
-	const held = reservations.get(target);
-	switch (action) {
-		case "reserve": {
-			const operationId = flag(args, "--operation") as string;
-			if (held && held.operationId !== operationId) return { ok: false, code: "reserved", message: `reserved by ${held.operationId}` };
-			const reservation = held ?? { sessionId: target, operationId, role: flag(args, "--role") as string, createdAt: "2026-01-01T00:00:00Z" };
-			reservations.set(target, reservation);
-			return { ok: true, reservation };
-		}
-		case "release": {
-			events.push("omp release");
-			const released = held?.operationId === flag(args, "--operation");
-			if (released) reservations.delete(target);
-			return { ok: true, released, reservation: reservations.get(target) ?? null };
-		}
-		case "reservation":
-			return { ok: true, reservation: held ?? null };
-		case "locate":
-			return { ok: true, sessionFile: null, sessionDir: join(home, "sessions") };
-		case "unpack": {
-			if (unpackError) return { ok: false, ...unpackError };
-			const sessionFile = join(home, "sessions", `2026-01-01_${SID}.jsonl`);
-			await mkdir(join(home, "sessions", `2026-01-01_${SID}`), { recursive: true });
-			await writeFile(join(home, "sessions", `2026-01-01_${SID}`, "child.jsonl"), "{}\n");
-			await writeFile(sessionFile, "{}\n");
-			return { ok: true, sessionFile, id: SID, mode: unpackMode };
-		}
-		default:
-			return { ok: false, code: "other", message: "unexpected action" };
-	}
+/** The environment OMP would see for `homeDir`, without the real user's profile or data-directory overrides. */
+function cleanEnv(homeDir: string): NodeJS.ProcessEnv {
+	const env: NodeJS.ProcessEnv = { ...process.env, HOME: homeDir, TMPDIR: join(root, "tmp-root") };
+	for (const key of ["PI_CODING_AGENT_DIR", "PI_CONFIG_DIR", "OMP_PROFILE", "PI_PROFILE", "XDG_DATA_HOME", "TMP", "TEMP"]) delete env[key];
+	return env;
+}
+
+/** A source session under its own home: title line, header, entries, a nested child journal and a referenced blob. */
+async function buildFixture(): Promise<Fixture> {
+	const srcHome = join(root, "src-home");
+	const srcLayout: Layout = { env: cleanEnv(srcHome), home: srcHome };
+	const srcCwd = join(srcHome, "work");
+	const srcDir = sessionDirFor(srcCwd, srcLayout);
+	const timestamp = "2026-01-01T10:20:30.123Z";
+	const blob = Buffer.from("pretend image bytes");
+	const hash = createHash("sha256").update(blob).digest("hex");
+	const header = { type: "session", version: 3, id: SID, timestamp, cwd: srcCwd, title: "Moved session" };
+	const lines = [
+		JSON.stringify({ type: "title", title: "Moved session" }),
+		JSON.stringify(header),
+		JSON.stringify({ type: "message", id: "m1", message: { role: "user", content: "héllo wörld" } }),
+		JSON.stringify({ type: "message", id: "m2", message: { role: "assistant", content: [{ type: "image", data: `blob:sha256:${hash}` }] } }),
+	];
+	const text = `${lines.join("\n")}\n`;
+	const fileName = sessionFileName(timestamp, SID);
+	const stem = fileName.slice(0, -".jsonl".length);
+	const child = `${JSON.stringify({ type: "session", version: 3, id: "child-session-1", timestamp, cwd: srcCwd })}\n${JSON.stringify({ type: "message", id: "c1", message: { role: "user", content: "sub task" } })}\n`;
+	const notes = "artifact notes\n";
+	await mkdir(join(srcDir, stem, "sub"), { recursive: true });
+	await mkdir(blobsDir(srcLayout), { recursive: true });
+	await writeFile(join(srcDir, fileName), text);
+	await writeFile(join(srcDir, stem, "sub", "child.jsonl"), child);
+	await writeFile(join(srcDir, stem, "notes.txt"), notes);
+	await writeFile(join(blobsDir(srcLayout), hash), blob);
+	const archive = join(root, "fixture", "session.tar");
+	const packed = await packSession(join(srcDir, fileName), archive, srcLayout);
+	expect(packed).toMatchObject({ id: SID, children: 1, missingBlobs: [], skippedSymlinks: [] });
+	return { archive, header, text, fileName, stem, child, notes, blob, hash };
 }
 
 function makeDeps(overrides: Partial<HelperDeps> = {}): Partial<HelperDeps> {
 	return {
 		journalDir,
 		home,
-		env: { PATH: "" },
+		env: layout.env,
 		hostname: () => "worker-host",
 		user: () => "user",
 		resolveOmpBin: () => "/fake/omp",
 		resolveOmpc: () => "/fake/ompc",
 		hasRsync: () => true,
 		ompVersion: async () => "omp 1.2.3",
-		runOmp: fakeOmp,
 		spawnDetached: async (command, args, options) => {
-			events.push("spawn");
 			spawns.push({ command, args, cwd: options.cwd, env: options.env });
 			return spawnResult;
 		},
@@ -121,33 +141,109 @@ function newOp(): string {
 
 const journal = () => new OperationJournal(journalDir);
 
-async function reserve(op: string, extra: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
-	return ok({ op: "reserve", operationId: op, sessionId: SID, planDigest: "digest-1", ...extra });
+const exists = (target: string) => stat(target).then(() => true, () => false);
+
+/** The directory holding the destination's sessions and blobs. */
+const dataRoot = () => dirname(sessionsRoot(layout));
+
+/** Every entry under `dir`, relative and sorted; directories end in `/`. A missing `dir` has none. */
+async function listTree(dir: string): Promise<string[]> {
+	const found: string[] = [];
+	const walk = async (current: string, prefix: string): Promise<void> => {
+		const entries = await readdir(current, { withFileTypes: true }).catch(() => []);
+		for (const entry of entries) {
+			const rel = `${prefix}${entry.name}`;
+			found.push(entry.isDirectory() ? `${rel}/` : rel);
+			if (entry.isDirectory()) await walk(join(current, entry.name), `${rel}/`);
+		}
+	};
+	await walk(dir, "");
+	return found.sort();
 }
 
-/** reserve + stage-dir + staged archive + import-session. */
-async function importedOperation(op: string, extra: Record<string, unknown> = {}): Promise<{ sessionFile: string; cwd: string }> {
-	await reserve(op, extra);
+const filesOf = (entries: string[]) => entries.filter((entry) => !entry.endsWith("/"));
+
+/** Where an import for `cwd` places the fixture session. */
+function placed(cwd: string): { dir: string; journal: string; artifacts: string; blob: string } {
+	const dir = sessionDirFor(cwd, layout);
+	return { dir, journal: join(dir, fixture.fileName), artifacts: join(dir, fixture.stem), blob: join(blobsDir(layout), fixture.hash) };
+}
+
+async function prepare(op: string, extra: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+	return ok({ op: "prepare", operationId: op, sessionId: SID, planDigest: "digest-1", ...extra });
+}
+
+/** stage-dir, then the fixture archive (or `archive` bytes) at the staged archive path. */
+async function stageArchive(op: string, archive?: Buffer): Promise<string> {
 	const staged = await ok({ op: "stage-dir", operationId: op });
-	await writeFile(staged.archivePath as string, "tar");
+	const target = staged.archivePath as string;
+	if (archive === undefined) await copyFile(fixture.archive, target);
+	else await writeFile(target, archive);
+	return target;
+}
+
+/** prepare + stage-dir + staged archive, ready for an import-session into `<home>/proj`. */
+async function stagedImport(options: { prepare?: Record<string, unknown>; archive?: Buffer } = {}) {
+	const op = newOp();
+	await prepare(op, options.prepare);
+	await stageArchive(op, options.archive);
+	const cwd = join(home, "proj");
+	return { op, cwd, request: { op: "import-session", operationId: op, sessionId: SID, cwd } };
+}
+
+/** prepare + stage-dir + staged archive + import-session. */
+async function importedOperation(op: string, extra: Record<string, unknown> = {}): Promise<{ sessionFile: string; cwd: string }> {
+	await prepare(op, extra);
+	await stageArchive(op);
 	const cwd = join(home, "proj");
 	await mkdir(cwd, { recursive: true });
 	const imported = await ok({ op: "import-session", operationId: op, sessionId: SID, cwd });
 	return { sessionFile: imported.sessionFile as string, cwd };
 }
 
+interface RawMember {
+	name: string;
+	data?: string | Buffer;
+	/** Tar type flag; `0` (a regular file) by default. */
+	typeflag?: string;
+	linkname?: string;
+}
+
+/** A ustar archive written member by member without any validation, so tests can make unsafe ones. */
+function tarBytes(members: RawMember[]): Buffer {
+	const parts: Buffer[] = [];
+	for (const member of members) {
+		const data = Buffer.from(member.data ?? "");
+		const block = Buffer.alloc(512);
+		block.write(member.name, 0, 100, "utf8");
+		block.write("0000600\0", 100, "latin1");
+		block.write("0000000\0", 108, "latin1");
+		block.write("0000000\0", 116, "latin1");
+		block.write(`${data.length.toString(8).padStart(11, "0")}\0`, 124, "latin1");
+		block.write("00000000000\0", 136, "latin1");
+		block.fill(0x20, 148, 156);
+		block.write(member.typeflag ?? "0", 156, "latin1");
+		if (member.linkname !== undefined) block.write(member.linkname, 157, 100, "utf8");
+		block.write("ustar\0", 257, "latin1");
+		block.write("00", 263, "latin1");
+		let sum = 0;
+		for (const byte of block) sum += byte;
+		block.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148, "latin1");
+		parts.push(block, data, Buffer.alloc((512 - (data.length % 512)) % 512));
+	}
+	parts.push(Buffer.alloc(1024));
+	return Buffer.concat(parts);
+}
+
 beforeEach(async () => {
 	root = await realpath(await mkdtemp(join(tmpdir(), "transfer-helper-")));
 	home = join(root, "home");
 	journalDir = join(root, "state", "transfers");
+	layout = { env: cleanEnv(home), home };
 	await mkdir(home, { recursive: true });
-	events = [];
-	reservations = new Map();
-	ompCalls = [];
+	fixture = await buildFixture();
 	spawns = [];
 	spawnResult = { pid: 4242, exitCode: null };
-	unpackError = undefined;
-	unpackMode = "created";
 	alive = true;
 });
 
@@ -192,92 +288,66 @@ describe("protocol and validation", () => {
 		expect(fail(await runHelper({ protocol: 1 }, makeDeps())).code).toBe("unknown-op");
 	});
 
-	test("hostile ids are rejected before any filesystem or omp access", async () => {
+	test("hostile ids are rejected before any filesystem access", async () => {
 		const bad = ["../escape", "a/b", "", "-rf", ".hidden", "x".repeat(129), "a b", "a\nb", "a;b", 5, null];
 		for (const operationId of bad) {
-			const reply = await call({ op: "reserve", operationId, sessionId: SID, planDigest: "d" });
+			const reply = await call({ op: "prepare", operationId, sessionId: SID, planDigest: "d" });
 			expect(fail(reply).code).toBe("invalid-request");
 		}
 		for (const sessionId of bad) {
-			const reply = await call({ op: "reserve", operationId: newOp(), sessionId, planDigest: "d" });
+			const reply = await call({ op: "prepare", operationId: newOp(), sessionId, planDigest: "d" });
 			expect(fail(reply).code).toBe("invalid-request");
 		}
-		for (const op of ["stage-dir", "status", "rollback", "release", "cleanup", "cancel-launch", "restore-project"]) {
+		for (const op of ["stage-dir", "status", "rollback", "complete", "cleanup", "cancel-launch", "restore-project"]) {
 			expect(fail(await call({ op, operationId: "../x" })).code).toBe("invalid-request");
 		}
-		expect(ompCalls).toHaveLength(0);
+		await expect(stat(sessionsRoot(layout))).rejects.toThrow();
 		await expect(stat(journalDir)).rejects.toThrow();
 	});
 
 	test("hostile paths are rejected", async () => {
 		const op = newOp();
-		await reserve(op);
+		await prepare(op);
 		for (const projectPath of ["relative/path", `${home}/../etc`, `${home}/a/../b`, `${home}//x`, `${home}/x\ny`, `${home}/x\0y`, "", 5]) {
 			const reply = await call({ op: "inspect", sessionId: SID, projectPath });
 			expect(fail(reply).code).toBe("invalid-request");
 		}
-		const staged = await ok({ op: "stage-dir", operationId: op });
-		await writeFile(staged.archivePath as string, "tar");
+		await stageArchive(op);
 		for (const cwd of ["relative", `${home}/../x`, `${home}/p\nq`]) {
 			const reply = await call({ op: "import-session", operationId: op, sessionId: SID, cwd });
 			expect(fail(reply).code).toBe("invalid-request");
 		}
-		expect(ompCalls.some((c) => c[1] === "unpack")).toBe(false);
+		expect(await listTree(dataRoot())).toEqual([]);
 	});
 
-	test("an unresolved omp binary reports omp-missing and rolls back the record it created", async () => {
-		const op = newOp();
-		const reply = await runHelper(
-			{ protocol: 1, op: "reserve", operationId: op, sessionId: SID, planDigest: "d" },
-			{ journalDir, home, env: { PATH: "" }, log: () => {} },
-		);
-		expect(fail(reply).code).toBe("omp-missing");
-		expect((await journal().load(op))?.state).toBe("rolled-back");
-	});
-
-	test("a thrown omp-missing from runOmp maps to its code", async () => {
-		const reply = await call(
-			{ op: "reserve", operationId: newOp(), sessionId: SID, planDigest: "d" },
-			{ runOmp: async () => Promise.reject(new HelperError("omp-missing", "gone")) },
-		);
-		expect(fail(reply).code).toBe("omp-missing");
+	test("prepare does not need an omp binary", async () => {
+		const reply = await ok({ op: "prepare", operationId: newOp(), sessionId: SID, planDigest: "d" }, { resolveOmpBin: () => null });
+		expect(reply).toMatchObject({ state: "prepared", resumed: false });
 	});
 });
 
-describe("reserve and stage-dir", () => {
-	test("reserve creates the prepared destination record and the omp reservation", async () => {
+describe("prepare and stage-dir", () => {
+	test("prepare creates the prepared destination record", async () => {
 		const op = newOp();
-		const reply = await reserve(op);
-		expect(reply).toMatchObject({ state: "prepared", resumed: false });
-		expect(ompCalls[0]).toEqual(["session", "reserve", SID, "--operation", op, "--role", "destination", "--json"]);
+		const reply = await prepare(op);
+		expect(reply).toEqual({ ok: true, state: "prepared", resumed: false });
 		const record = await journal().load(op);
 		expect(record).toMatchObject({ role: "destination", sessionId: SID, planDigest: "digest-1", state: "prepared" });
-		expect(reservations.get(SID)?.operationId).toBe(op);
 	});
 
-	test("reserve is idempotent for identical parameters and refuses different ones", async () => {
+	test("prepare is idempotent for identical parameters and refuses different ones", async () => {
 		const op = newOp();
-		await reserve(op);
-		expect(await reserve(op)).toMatchObject({ resumed: true, state: "prepared" });
-		const other = await call({ op: "reserve", operationId: op, sessionId: SID, planDigest: "other" });
+		await prepare(op);
+		expect(await prepare(op)).toMatchObject({ resumed: true, state: "prepared" });
+		const other = await call({ op: "prepare", operationId: op, sessionId: SID, planDigest: "other" });
 		expect(fail(other).code).toBe("operation-exists");
-		const otherSession = await call({ op: "reserve", operationId: op, sessionId: "another-session", planDigest: "digest-1" });
+		const otherSession = await call({ op: "prepare", operationId: op, sessionId: "another-session", planDigest: "digest-1" });
 		expect(fail(otherSession).code).toBe("operation-exists");
-	});
-
-	test("a second operation cannot reserve a held session", async () => {
-		await reserve(newOp());
-		const second = newOp();
-		const reply = await call({ op: "reserve", operationId: second, sessionId: SID, planDigest: "digest-1" });
-		expect(fail(reply).code).toBe("reserved");
-		const record = await journal().load(second);
-		expect(record?.state).toBe("rolled-back");
-		expect(record?.error?.code).toBe("reserved");
 	});
 
 	test("stage-dir creates private directories and returns absolute paths", async () => {
 		const op = newOp();
-		await reserve(op);
+		await prepare(op);
 		const reply = await ok({ op: "stage-dir", operationId: op });
 		const opDir = join(journalDir, op);
 		expect(reply.stagingRoot).toBe(join(opDir, "stage"));
@@ -299,7 +369,7 @@ describe("reserve and stage-dir", () => {
 
 	test("stage-dir tightens loose permissions on an existing directory", async () => {
 		const op = newOp();
-		await reserve(op);
+		await prepare(op);
 		const first = await ok({ op: "stage-dir", operationId: op });
 		await chmod(first.projectStaging as string, 0o755);
 		await ok({ op: "stage-dir", operationId: op });
@@ -316,10 +386,10 @@ describe("inspect", () => {
 			isDirectory: false,
 			gitDirty: null,
 			knownUsers: [],
-			session: { existsLocally: false, sessionFile: null, reservation: null },
+			session: { existsLocally: false, sessionFile: null },
 		});
 		expect(reply.manifest).toBeUndefined();
-		expect(ompCalls[0]).toEqual(["session", "locate", SID, "--cwd", join(home, "new-proj"), "--json"]);
+		expect(reply.session).toEqual({ existsLocally: false, sessionFile: null });
 	});
 
 	test("an existing project returns its manifest, git state and users", async () => {
@@ -328,7 +398,6 @@ describe("inspect", () => {
 		await writeFile(join(project, "a.txt"), "hello");
 		await writeFile(join(project, "skip.log"), "x");
 		const users = [{ pid: 9, cwd: project, command: "vim" }];
-		reservations.set(SID, { sessionId: SID, operationId: "other", role: "source", createdAt: "t" });
 		const reply = await ok(
 			{ op: "inspect", sessionId: SID, projectPath: project, exclude: ["*.log"] },
 			{ gitDirty: async () => true, knownUsers: async () => users },
@@ -336,7 +405,7 @@ describe("inspect", () => {
 		expect(reply).toMatchObject({ exists: true, isDirectory: true, gitDirty: true, knownUsers: users });
 		const paths = (reply.manifest as { entries: { path: string }[] }).entries.map((e) => e.path);
 		expect(paths).toEqual(["a.txt", "sub"]);
-		expect((reply.session as { reservation: { operationId: string } }).reservation.operationId).toBe("other");
+		expect(reply.session).toEqual({ existsLocally: false, sessionFile: null });
 	});
 
 	test("protected, home and out-of-root paths fail the path policy", async () => {
@@ -403,105 +472,286 @@ describe("inspect", () => {
 });
 
 describe("import-session", () => {
-	test("walks the destination record to publishing and runs a strict unpack", async () => {
-		const op = newOp();
-		const { sessionFile, cwd } = await importedOperation(op);
-		expect(sessionFile).toBe(join(home, "sessions", `2026-01-01_${SID}.jsonl`));
-		const unpack = ompCalls.find((c) => c[1] === "unpack") as string[];
-		expect(unpack).toEqual([
-			"session",
-			"unpack",
-			join(journalDir, op, "stage", "archive", "session.tar"),
-			"--cwd",
-			cwd,
-			"--strict",
-			"--operation",
-			op,
-			"--json",
-		]);
+	test("places the journal, artifacts and blob and walks the record to publishing", async () => {
+		const { op, cwd, request } = await stagedImport();
+		const where = placed(cwd);
+		const reply = await ok(request);
+		expect(reply).toEqual({ ok: true, sessionFile: where.journal, id: SID, mode: "created", state: "publishing" });
+		expect(where.journal).toBe(join(sessionDirFor(cwd, layout), `2026-01-01T10-20-30-123Z_${SID}.jsonl`));
+		expect(await readFile(join(where.artifacts, "sub", "child.jsonl"), "utf8")).toBe(fixture.child);
+		expect(await readFile(join(where.artifacts, "notes.txt"), "utf8")).toBe(fixture.notes);
+		expect((await readFile(where.blob)).toString("hex")).toBe(fixture.blob.toString("hex"));
 		const record = await journal().load(op);
 		expect(record?.state).toBe("publishing");
 		expect(record?.history.map((h) => h.state)).toEqual(["prepared", "source-stopping", "source-stopped", "staged", "publishing"]);
+		const importRecord = JSON.parse(await readFile(join(journalDir, op, "import.json"), "utf8"));
+		expect(importRecord).toEqual({ sessionFile: where.journal, id: SID, mode: "created", lastMode: "created", cwd, artifactsDir: where.artifacts });
+		expect(await exists(join(journalDir, op, "import-attempt.json"))).toBe(true);
+		expect((await listTree(where.dir)).some((entry) => entry.includes(".ompc-import-"))).toBe(false);
 	});
 
-	test("allowPrefixReplace adds the flag", async () => {
+	test("rewrites only the header cwd and keeps the title line first", async () => {
+		const { cwd, request } = await stagedImport();
+		const reply = await ok(request);
+		const placedLines = (await readFile(reply.sessionFile as string, "utf8")).split("\n");
+		const sourceLines = fixture.text.split("\n");
+		expect(placedLines).toHaveLength(sourceLines.length);
+		expect(placedLines[0]).toBe(sourceLines[0]);
+		expect(placedLines[1]).toBe(JSON.stringify({ ...fixture.header, cwd }));
+		expect(JSON.parse(placedLines[1] as string).cwd).not.toBe(fixture.header.cwd);
+		expect(placedLines.slice(2)).toEqual(sourceLines.slice(2));
+	});
+
+	test("places the session when cwd does not exist yet", async () => {
 		const op = newOp();
-		await reserve(op);
-		const staged = await ok({ op: "stage-dir", operationId: op });
-		await writeFile(staged.archivePath as string, "tar");
-		await mkdir(join(home, "proj"), { recursive: true });
-		await ok({ op: "import-session", operationId: op, sessionId: SID, cwd: join(home, "proj"), allowPrefixReplace: true });
-		expect(ompCalls.find((c) => c[1] === "unpack")).toContain("--allow-prefix-replace");
-		const bad = await call({ op: "import-session", operationId: op, sessionId: SID, cwd: join(home, "proj"), allowPrefixReplace: "yes" });
-		expect(fail(bad).code).toBe("invalid-request");
+		await prepare(op);
+		await stageArchive(op);
+		const cwd = join(home, "not", "yet");
+		const reply = await ok({ op: "import-session", operationId: op, sessionId: SID, cwd });
+		expect(reply.sessionFile).toBe(placed(cwd).journal);
+		expect(await exists(placed(cwd).journal)).toBe(true);
+		expect(await exists(cwd)).toBe(false);
+		expect(JSON.parse(((await readFile(placed(cwd).journal, "utf8")).split("\n")[1]) as string).cwd).toBe(cwd);
 	});
 
-	test("a retry after the import is accepted again", async () => {
+	test("a second import by the same operation answers created again and rollback removes the files", async () => {
 		const op = newOp();
 		const first = await importedOperation(op);
+		const where = placed(first.cwd);
 		const again = await ok({ op: "import-session", operationId: op, sessionId: SID, cwd: first.cwd });
-		expect(again.sessionFile).toBe(first.sessionFile);
+		expect(again).toMatchObject({ sessionFile: first.sessionFile, mode: "created", state: "publishing" });
+		expect(JSON.parse(await readFile(join(journalDir, op, "import.json"), "utf8"))).toMatchObject({ mode: "created", lastMode: "identical" });
 		expect((await journal().load(op))?.state).toBe("publishing");
-	});
-
-	test("an omp refusal is passed through and recorded on the journal", async () => {
-		const op = newOp();
-		await reserve(op);
-		const staged = await ok({ op: "stage-dir", operationId: op });
-		await writeFile(staged.archivePath as string, "tar");
-		await mkdir(join(home, "proj"), { recursive: true });
-		unpackError = { code: "diverged", message: "local copy diverged" };
-		const reply = await call({ op: "import-session", operationId: op, sessionId: SID, cwd: join(home, "proj") });
-		expect(fail(reply)).toMatchObject({ code: "diverged", message: "local copy diverged" });
-		const record = await journal().load(op);
-		expect(record?.error?.code).toBe("diverged");
-		expect(record?.state).toBe("publishing");
+		const rolled = await ok({ op: "rollback", operationId: op });
+		expect(rolled).toMatchObject({ state: "rolled-back", importedRemoved: [where.journal, where.artifacts], importedCopyKept: false });
+		expect(await exists(where.journal)).toBe(false);
+		expect(await exists(where.artifacts)).toBe(false);
 	});
 
 	test("a missing archive, a foreign session id and a protected cwd are refused", async () => {
 		const op = newOp();
-		await reserve(op);
+		await prepare(op);
 		const cwd = join(home, "proj");
 		await mkdir(cwd, { recursive: true });
 		expect(fail(await call({ op: "import-session", operationId: op, sessionId: SID, cwd })).code).toBe("archive-missing");
 		expect(fail(await call({ op: "import-session", operationId: op, sessionId: "other", cwd })).code).toBe("session-mismatch");
-		const staged = await ok({ op: "stage-dir", operationId: op });
-		await writeFile(staged.archivePath as string, "tar");
+		await stageArchive(op);
 		for (const bad of [home, join(home, ".ssh"), join(home, ".omp", "agent")]) {
 			expect(fail(await call({ op: "import-session", operationId: op, sessionId: SID, cwd: bad })).code).toBe("path-policy");
 		}
-		expect(ompCalls.some((c) => c[1] === "unpack")).toBe(false);
+		expect(await listTree(dataRoot())).toEqual([]);
 		expect((await journal().load(op))?.state).toBe("prepared");
 	});
 
-	test("cwd must sit inside the destination project recorded at reserve", async () => {
-		const op = newOp();
+	test("cwd must sit inside the destination project recorded at prepare", async () => {
 		const project = join(home, "proj");
 		await mkdir(project, { recursive: true });
-		await reserve(op, { destinationProject: project });
-		const staged = await ok({ op: "stage-dir", operationId: op });
-		await writeFile(staged.archivePath as string, "tar");
+		const { op } = await stagedImport({ prepare: { destinationProject: project } });
 		await mkdir(join(home, "other"), { recursive: true });
 		const reply = await call({ op: "import-session", operationId: op, sessionId: SID, cwd: join(home, "other") });
 		expect(fail(reply).code).toBe("cwd-mismatch");
+		expect(await listTree(dataRoot())).toEqual([]);
 		await ok({ op: "import-session", operationId: op, sessionId: SID, cwd: project });
 	});
+
+	test("in create mode the session is imported before the project exists, then published and launched", async () => {
+		const src = join(root, "create-src");
+		await mkdir(src, { recursive: true });
+		await writeFile(join(src, "a.txt"), "a");
+		const plan = diffManifests(await buildManifest(src), undefined, "create");
+		const op = newOp();
+		await prepare(op, { planDigest: plan.digest, projectMode: "create" });
+		const staged = await ok({ op: "stage-dir", operationId: op });
+		await copyFile(fixture.archive, staged.archivePath as string);
+		await cp(src, staged.projectStaging as string, { recursive: true });
+		const dest = join(home, "created", "proj");
+		const imported = await ok({ op: "import-session", operationId: op, sessionId: SID, cwd: dest });
+		expect(await exists(dest)).toBe(false);
+		expect(imported.sessionFile).toBe(placed(dest).journal);
+		await ok({ op: "publish-project", operationId: op, mode: "create", destRoot: dest, plan });
+		expect(await readFile(join(dest, "a.txt"), "utf8")).toBe("a");
+		const launched = await ok({ op: "launch", operationId: op, sessionFile: placed(dest).journal, cwd: dest, name: "moved", nonce: "create-1" });
+		expect(launched).toMatchObject({ launched: true, state: "destination-starting" });
+		expect(spawns[0]?.cwd).toBe(dest);
+	});
+});
+
+describe("import-session with an existing copy of the session", () => {
+	const placeCopy = (cwd: string) => unpackSession(fixture.archive, { cwd, layout });
+
+	test("a different copy in the same project directory is refused and nothing changes", async () => {
+		const { op, cwd, request } = await stagedImport();
+		const where = placed(cwd);
+		await placeCopy(cwd);
+		await appendFile(where.journal, `${JSON.stringify({ type: "message", id: "local-only" })}\n`);
+		const local = await readFile(where.journal, "utf8");
+		const before = await listTree(dataRoot());
+		const reply = fail(await call(request));
+		expect(reply.code).toBe("session-exists");
+		expect(reply.message).toContain("different copy");
+		expect(await listTree(dataRoot())).toEqual(before);
+		expect(await readFile(where.journal, "utf8")).toBe(local);
+		const record = await journal().load(op);
+		expect(record?.error?.code).toBe("session-exists");
+		expect(record?.state).toBe("publishing");
+		expect(await exists(join(journalDir, op, "import.json"))).toBe(false);
+		expect(await ok({ op: "rollback", operationId: op })).toMatchObject({ state: "rolled-back", importedRemoved: [], importedCopyKept: false });
+		expect(await readFile(where.journal, "utf8")).toBe(local);
+	});
+
+	test("a copy under another file name in the same project directory is refused", async () => {
+		const { cwd, request } = await stagedImport();
+		const where = placed(cwd);
+		await mkdir(where.dir, { recursive: true });
+		const older = join(where.dir, `2025-12-31T00-00-00-000Z_${SID}.jsonl`);
+		await writeFile(older, `${JSON.stringify({ type: "session", id: SID, timestamp: "2025-12-31T00:00:00.000Z", cwd })}\n`);
+		const before = await listTree(dataRoot());
+		const reply = fail(await call(request));
+		expect(reply.code).toBe("session-exists");
+		expect(reply.message).toContain("already holds a copy");
+		expect(await listTree(dataRoot())).toEqual(before);
+	});
+
+	test("a copy filed under another project is refused and the destination gets no files", async () => {
+		const { cwd, request } = await stagedImport();
+		const copy = await placeCopy(join(home, "other-proj"));
+		const before = filesOf(await listTree(dataRoot()));
+		const reply = fail(await call(request));
+		expect(reply.code).toBe("session-exists");
+		expect(reply.message).toContain(copy.sessionFile);
+		const after = await listTree(dataRoot());
+		expect(filesOf(after)).toEqual(before);
+		expect(after.some((entry) => entry.includes(".ompc-import-"))).toBe(false);
+		expect(await exists(placed(cwd).journal)).toBe(false);
+	});
+
+	test("a copy whose artifacts differ is refused", async () => {
+		const { cwd, request } = await stagedImport();
+		const where = placed(cwd);
+		await placeCopy(cwd);
+		await writeFile(join(where.artifacts, "local-note.txt"), "mine");
+		const before = await listTree(dataRoot());
+		expect(fail(await call(request)).code).toBe("session-exists");
+		expect(await listTree(dataRoot())).toEqual(before);
+	});
+
+	test("an identical copy that was already there is reported as identical and kept by rollback", async () => {
+		const { op, cwd, request } = await stagedImport();
+		const where = placed(cwd);
+		await placeCopy(cwd);
+		const before = await listTree(dataRoot());
+		const reply = await ok(request);
+		expect(reply).toMatchObject({ sessionFile: where.journal, id: SID, mode: "identical", state: "publishing" });
+		expect(await listTree(dataRoot())).toEqual(before);
+		expect(JSON.parse(await readFile(join(journalDir, op, "import.json"), "utf8"))).toMatchObject({ mode: "identical", lastMode: "identical" });
+		const rolled = await ok({ op: "rollback", operationId: op });
+		expect(rolled).toMatchObject({ state: "rolled-back", importedRemoved: [], importedCopyKept: true, importedKeptReason: "pre-existing-copy" });
+		expect(await exists(where.journal)).toBe(true);
+		expect(await exists(where.artifacts)).toBe(true);
+		expect(await exists(where.blob)).toBe(true);
+	});
+
+	test("files placed by an interrupted earlier attempt of this operation still count as its own", async () => {
+		const { op, cwd, request } = await stagedImport();
+		const where = placed(cwd);
+		await placeCopy(cwd);
+		await writeFile(join(journalDir, op, "import-attempt.json"), JSON.stringify({ cwd, at: "2026-01-01T00:00:00.000Z" }));
+		expect(await ok(request)).toMatchObject({ sessionFile: where.journal, mode: "created" });
+		const rolled = await ok({ op: "rollback", operationId: op });
+		expect(rolled).toMatchObject({ importedRemoved: [where.journal, where.artifacts], importedCopyKept: false });
+		expect(await exists(where.journal)).toBe(false);
+		expect(await exists(where.artifacts)).toBe(false);
+	});
+});
+
+describe("import-session rejects a damaged archive", () => {
+	const manifest = (extra: Record<string, unknown> = {}) => JSON.stringify({ version: 1, id: SID, cwd: "/src", omp: "ompc-send", ...extra });
+	const base = (): RawMember[] => [
+		{ name: "manifest.json", data: manifest() },
+		{ name: "session.jsonl", data: fixture.text },
+	];
+	const unsafeNames = ["../x", "/abs/x", "artifacts/../x", "artifacts/a/../../x", "artifacts//x", "artifacts/./x", "artifacts/a\\b"];
+	const cases: [string, () => Promise<Buffer> | Buffer][] = [
+		["a file that is not a tar", () => Buffer.from("tar")],
+		[
+			"a bad header checksum",
+			async () => {
+				const bytes = await readFile(fixture.archive);
+				bytes[0] = (bytes[0] as number) ^ 1;
+				return bytes;
+			},
+		],
+		["an archive cut inside an entry", async () => (await readFile(fixture.archive)).subarray(0, 700)],
+		[
+			"an archive without the end marker",
+			async () => {
+				const bytes = await readFile(fixture.archive);
+				return bytes.subarray(0, bytes.length - 1024);
+			},
+		],
+		...unsafeNames.map((name): [string, () => Buffer] => [`the member name ${JSON.stringify(name)}`, () => tarBytes([...base(), { name, data: "x" }])]),
+		["a symlink entry", () => tarBytes([...base(), { name: "artifacts/link", typeflag: "2", linkname: "/etc/passwd" }])],
+		["a hard link entry", () => tarBytes([...base(), { name: "artifacts/link", typeflag: "1", linkname: "session.jsonl" }])],
+		["a directory entry", () => tarBytes([...base(), { name: "artifacts/dir/", typeflag: "5" }])],
+		["a repeated artifact", () => tarBytes([...base(), { name: "artifacts/a.txt", data: "1" }, { name: "artifacts/a.txt", data: "2" }])],
+		["a repeated session.jsonl", () => tarBytes([...base(), { name: "session.jsonl", data: fixture.text }])],
+		["a repeated manifest", () => tarBytes([...base(), { name: "manifest.json", data: manifest() }])],
+		["artifact paths that conflict", () => tarBytes([...base(), { name: "artifacts/a", data: "1" }, { name: "artifacts/a/b", data: "2" }])],
+		["an unexpected member", () => tarBytes([...base(), { name: "extra.txt", data: "x" }])],
+		["a blob that is not named by its hash", () => tarBytes([...base(), { name: "blobs/not-a-hash", data: "x" }])],
+		["a blob that fails its sha256 check", () => tarBytes([...base(), { name: `blobs/${fixture.hash}`, data: "not the blob" }])],
+		["a missing manifest", () => tarBytes([base()[1] as RawMember])],
+		["a missing journal", () => tarBytes([base()[0] as RawMember])],
+		["a manifest for another session", () => tarBytes([{ name: "manifest.json", data: manifest({ id: "another-session" }) }, base()[1] as RawMember])],
+		["an unsupported manifest version", () => tarBytes([{ name: "manifest.json", data: manifest({ version: 2 }) }, base()[1] as RawMember])],
+		["a journal without a header", () => tarBytes([base()[0] as RawMember, { name: "session.jsonl", data: `${JSON.stringify({ type: "message" })}\n` }])],
+	];
+
+	test("the local tar builder makes an archive the helper accepts", async () => {
+		const bytes = tarBytes([...base(), { name: "artifacts/notes.txt", data: "n" }, { name: `blobs/${fixture.hash}`, data: fixture.blob }]);
+		const { cwd, request } = await stagedImport({ archive: bytes });
+		expect(await ok(request)).toMatchObject({ mode: "created", sessionFile: placed(cwd).journal });
+		expect(await readFile(join(placed(cwd).artifacts, "notes.txt"), "utf8")).toBe("n");
+		expect((await readFile(placed(cwd).blob)).toString("hex")).toBe(fixture.blob.toString("hex"));
+	});
+
+	for (const [name, build] of cases) {
+		test(`${name} is refused with invalid-archive and leaves no files`, async () => {
+			const { op, request } = await stagedImport({ archive: await build() });
+			expect(fail(await call(request)).code).toBe("invalid-archive");
+			const entries = await listTree(dataRoot());
+			expect(filesOf(entries)).toEqual([]);
+			expect(entries.some((entry) => entry.includes(".ompc-import-"))).toBe(false);
+			expect((await journal().load(op))?.error?.code).toBe("invalid-archive");
+			expect(await exists(join(journalDir, op, "import.json"))).toBe(false);
+		});
+	}
 });
 
 describe("advanceTo", () => {
 	test("performs each intermediate transition in order and is a no-op at or beyond the target", async () => {
 		const op = newOp();
-		await reserve(op);
+		await prepare(op);
 		const j = journal();
 		const record = await advanceTo(j, op, "staged");
 		expect(record.history.map((h) => h.state)).toEqual(["prepared", "source-stopping", "source-stopped", "staged"]);
 		expect((await advanceTo(j, op, "source-stopped")).state).toBe("staged");
 		expect((await advanceTo(j, op, "publishing")).state).toBe("publishing");
+		const launched = await advanceTo(j, op, "destination-starting");
+		expect(launched.history.map((h) => h.state)).toEqual([
+			"prepared",
+			"source-stopping",
+			"source-stopped",
+			"staged",
+			"publishing",
+			"published",
+			"destination-starting",
+		]);
 	});
 
 	test("refuses aborting and rolled-back records", async () => {
 		const op = newOp();
-		await reserve(op);
+		await prepare(op);
 		const j = journal();
 		await j.transition(op, "aborting");
 		await expect(advanceTo(j, op, "staged")).rejects.toMatchObject({ code: "bad-state" });
@@ -519,7 +769,7 @@ describe("publish-project", () => {
 
 	test("session-only is a no-op that needs an existing directory", async () => {
 		const op = newOp();
-		await reserve(op);
+		await prepare(op);
 		const dest = join(home, "proj");
 		const missing = await call({ op: "publish-project", operationId: op, mode: "session-only", destRoot: dest });
 		expect(fail(missing).code).toBe("destination-missing");
@@ -533,7 +783,7 @@ describe("publish-project", () => {
 		const src = await sourceTree();
 		const plan = diffManifests(await buildManifest(src), undefined, "create");
 		const op = newOp();
-		await reserve(op, { planDigest: plan.digest, projectMode: "create" });
+		await prepare(op, { planDigest: plan.digest, projectMode: "create" });
 		const staged = await ok({ op: "stage-dir", operationId: op });
 		await cp(src, staged.projectStaging as string, { recursive: true });
 		const dest = join(home, "created", "proj");
@@ -554,7 +804,7 @@ describe("publish-project", () => {
 		const src = await sourceTree();
 		const plan = diffManifests(await buildManifest(src), undefined, "create");
 		const op = newOp();
-		await reserve(op, { planDigest: plan.digest });
+		await prepare(op, { planDigest: plan.digest });
 		const staged = await ok({ op: "stage-dir", operationId: op });
 		await cp(src, staged.projectStaging as string, { recursive: true });
 		await writeFile(join(staged.projectStaging as string, "extra.txt"), "unplanned");
@@ -570,11 +820,11 @@ describe("publish-project", () => {
 		expect(fail(exists).code).toBe("destination-exists");
 	});
 
-	test("a plan not bound to the reserved digest or with a bad digest is refused", async () => {
+	test("a plan not bound to the prepared digest or with a bad digest is refused", async () => {
 		const src = await sourceTree();
 		const plan = diffManifests(await buildManifest(src), undefined, "create");
 		const op = newOp();
-		await reserve(op, { planDigest: "something-else" });
+		await prepare(op, { planDigest: "something-else" });
 		const staged = await ok({ op: "stage-dir", operationId: op });
 		await cp(src, staged.projectStaging as string, { recursive: true });
 		const dest = join(home, "created");
@@ -582,9 +832,8 @@ describe("publish-project", () => {
 		const bound = await call({ op: "publish-project", operationId: op, mode: "create", destRoot: dest, plan, planDigest: "something-else" });
 		expect(bound.ok).toBe(true);
 
-		reservations.clear();
 		const op2 = newOp();
-		await reserve(op2, { planDigest: plan.digest });
+		await prepare(op2, { planDigest: plan.digest });
 		const tampered = { ...plan, totalBytes: plan.totalBytes + 1 };
 		const reply = await call({ op: "publish-project", operationId: op2, mode: "create", destRoot: join(home, "c2"), plan: tampered });
 		expect(fail(reply).code).toBe("invalid-plan");
@@ -603,7 +852,7 @@ describe("publish-project", () => {
 		const plan = diffManifests(await buildManifest(src), await buildManifest(dest), "update");
 		expect(plan.entries.map((e) => `${e.action}:${e.path}`)).toEqual(["replace:a.txt", "add:sub", "add:sub/b.txt"]);
 		const op = newOp();
-		await reserve(op, { planDigest: plan.digest, projectMode: "update" });
+		await prepare(op, { planDigest: plan.digest, projectMode: "update" });
 		const staged = await ok({ op: "stage-dir", operationId: op });
 		await cp(src, staged.projectStaging as string, { recursive: true });
 		const reply = await ok({ op: "publish-project", operationId: op, mode: "update", destRoot: dest, plan });
@@ -628,7 +877,7 @@ describe("publish-project", () => {
 		const plan = diffManifests(await buildManifest(src), await buildManifest(dest), "update");
 		await writeFile(join(dest, "a.txt"), "edited since");
 		const op = newOp();
-		await reserve(op, { planDigest: plan.digest });
+		await prepare(op, { planDigest: plan.digest });
 		const staged = await ok({ op: "stage-dir", operationId: op });
 		await cp(src, staged.projectStaging as string, { recursive: true });
 		const reply = await call({ op: "publish-project", operationId: op, mode: "update", destRoot: dest, plan });
@@ -639,7 +888,7 @@ describe("publish-project", () => {
 
 	test("destRoot runs through the path policy and the recorded project", async () => {
 		const op = newOp();
-		await reserve(op);
+		await prepare(op);
 		for (const destRoot of [home, join(home, ".ssh", "p"), join(home, ".omp"), "/tmp-outside-home/p", join(home, ".local", "state", "omp-connected")]) {
 			const reply = await call({ op: "publish-project", operationId: op, mode: "session-only", destRoot });
 			expect(fail(reply).code).toBe("path-policy");
@@ -647,14 +896,14 @@ describe("publish-project", () => {
 		const op2 = newOp();
 		await mkdir(join(home, "proj"), { recursive: true });
 		await mkdir(join(home, "elsewhere"), { recursive: true });
-		await call({ op: "reserve", operationId: op2, sessionId: "other-session", planDigest: "d", destinationProject: join(home, "proj") });
+		await call({ op: "prepare", operationId: op2, sessionId: "other-session", planDigest: "d", destinationProject: join(home, "proj") });
 		const mismatch = await call({ op: "publish-project", operationId: op2, mode: "session-only", destRoot: join(home, "elsewhere") });
 		expect(fail(mismatch).code).toBe("destination-mismatch");
 	});
 
 	test("restore-project without an undo manifest reports undo-missing", async () => {
 		const op = newOp();
-		await reserve(op);
+		await prepare(op);
 		await ok({ op: "stage-dir", operationId: op });
 		expect(fail(await call({ op: "restore-project", operationId: op })).code).toBe("undo-missing");
 	});
@@ -667,7 +916,7 @@ describe("launch", () => {
 		return { op: "launch", operationId: op, sessionFile, cwd, name: "moved", nonce, ...extra };
 	}
 
-	test("records and consumes the intent, releases the reservation, then spawns ompc", async () => {
+	test("records and consumes the intent, then spawns ompc", async () => {
 		const op = newOp();
 		const { sessionFile, cwd } = await importedOperation(op);
 		const reply = await ok(launchRequest(op, sessionFile, cwd));
@@ -679,12 +928,17 @@ describe("launch", () => {
 			cwd,
 		});
 		expect(spawns[0]?.env).toMatchObject({ OMPC_TRANSFER_OPERATION: op, OMPC_TRANSFER_NONCE: nonce, OMP_BIN: "/fake/omp" });
-		expect(events.indexOf("omp release")).toBeGreaterThanOrEqual(0);
-		expect(events.indexOf("omp release")).toBeLessThan(events.indexOf("spawn"));
-		expect(ompCalls.find((c) => c[1] === "release")).toEqual(["session", "release", SID, "--operation", op, "--json"]);
-		expect(reservations.has(SID)).toBe(false);
 		const record = await journal().load(op);
 		expect(record?.state).toBe("destination-starting");
+		expect(record?.history.map((h) => h.state)).toEqual([
+			"prepared",
+			"source-stopping",
+			"source-stopped",
+			"staged",
+			"publishing",
+			"published",
+			"destination-starting",
+		]);
 		expect(record?.launch).toMatchObject({ nonce, status: "consumed" });
 	});
 
@@ -712,16 +966,15 @@ describe("launch", () => {
 
 	test("preconditions: state, imported file, cwd, ompc and name are checked before the intent is consumed", async () => {
 		const op = newOp();
-		await reserve(op);
+		await prepare(op);
 		const cwd = join(home, "proj");
 		await mkdir(cwd, { recursive: true });
-		const file = join(home, "sessions", `2026-01-01_${SID}.jsonl`);
+		const file = placed(cwd).journal;
 		expect(fail(await call(launchRequest(op, file, cwd))).code).toBe("bad-state");
-		const staged = await ok({ op: "stage-dir", operationId: op });
-		await writeFile(staged.archivePath as string, "tar");
+		await stageArchive(op);
 		await ok({ op: "import-session", operationId: op, sessionId: SID, cwd });
 
-		expect(fail(await call(launchRequest(op, join(home, "sessions", "other.jsonl"), cwd))).code).toBe("session-mismatch");
+		expect(fail(await call(launchRequest(op, join(placed(cwd).dir, "other.jsonl"), cwd))).code).toBe("session-mismatch");
 		expect(fail(await call(launchRequest(op, file, join(home, "missing")))).code).toBe("cwd-missing");
 		expect(fail(await call(launchRequest(op, file, home))).code).toBe("path-policy");
 		expect(fail(await call(launchRequest(op, file, cwd, { name: "bad name" }))).code).toBe("invalid-request");
@@ -731,7 +984,6 @@ describe("launch", () => {
 		expect(fail(await call(launchRequest(op, file, cwd), { resolveOmpc: () => null })).code).toBe("ompc-missing");
 		expect((await journal().load(op))?.launch).toBeUndefined();
 		expect(spawns).toHaveLength(0);
-		expect(reservations.has(SID)).toBe(true);
 	});
 
 	test("an unpublished project blocks launch for create and update modes", async () => {
@@ -790,7 +1042,6 @@ describe("launch", () => {
 		await call(launchRequest(op, sessionFile, cwd));
 		expect(await ok({ op: "rollback", operationId: op })).toMatchObject({ state: "rolled-back", cancelled: "launch-failed" });
 		expect((await journal().load(op))?.state).toBe("rolled-back");
-		expect(reservations.has(SID)).toBe(false);
 		spawnResult = { pid: 4242, exitCode: null };
 		expect(fail(await call(launchRequest(op, sessionFile, cwd))).code).toBe("bad-state");
 		expect(spawns).toHaveLength(1);
@@ -825,7 +1076,6 @@ describe("launch intent races", () => {
 		const late = await call({ op: "launch", operationId: op, sessionFile, cwd, name: "moved", nonce });
 		expect(fail(late).code).toBe("launch-cancelled");
 		expect(spawns).toHaveLength(0);
-		expect(reservations.has(SID)).toBe(true);
 		expect((await journal().load(op))?.state).toBe("publishing");
 		expect(await ok({ op: "cancel-launch", operationId: op })).toMatchObject({ result: "cancelled" });
 	});
@@ -843,7 +1093,6 @@ describe("launch intent races", () => {
 
 	test("concurrent launch and cancel never both win", async () => {
 		for (let i = 0; i < 6; i++) {
-			reservations.clear();
 			const op = newOp();
 			const { sessionFile, cwd } = await importedOperation(op);
 			spawns.length = 0;
@@ -864,13 +1113,12 @@ describe("launch intent races", () => {
 	});
 });
 
-describe("rollback and release", () => {
-	test("rollback before launch cancels the intent, releases the reservation and rolls back", async () => {
+describe("rollback and complete", () => {
+	test("rollback before launch cancels the intent and rolls back", async () => {
 		const op = newOp();
-		await reserve(op);
+		await prepare(op);
 		const reply = await ok({ op: "rollback", operationId: op });
-		expect(reply).toMatchObject({ state: "rolled-back", cancelled: "cancelled" });
-		expect(reservations.has(SID)).toBe(false);
+		expect(reply).toMatchObject({ state: "rolled-back", cancelled: "cancelled", importedRemoved: [], importedCopyKept: false });
 		const record = await journal().load(op);
 		expect(record?.state).toBe("rolled-back");
 		expect(record?.history.map((h) => h.state)).toEqual(["prepared", "aborting", "rolled-back"]);
@@ -889,7 +1137,7 @@ describe("rollback and release", () => {
 
 	test("rollback with a recorded but unconsumed intent cancels it", async () => {
 		const op = newOp();
-		await reserve(op);
+		await prepare(op);
 		await journal().recordLaunchIntent(op, "pending-nonce");
 		const reply = await ok({ op: "rollback", operationId: op });
 		expect(reply.cancelled).toBe("cancelled");
@@ -900,43 +1148,49 @@ describe("rollback and release", () => {
 		const op = newOp();
 		const { sessionFile, cwd } = await importedOperation(op);
 		await ok({ op: "launch", operationId: op, sessionFile, cwd, name: "moved", nonce: "n-1" });
-		ompCalls.length = 0;
 		const reply = await call({ op: "rollback", operationId: op });
 		expect(fail(reply).code).toBe("launch-already-consumed");
-		expect(ompCalls).toHaveLength(0);
 		expect((await journal().load(op))?.state).toBe("destination-starting");
+		expect(await exists(sessionFile)).toBe(true);
 	});
 
-	test("rollback resumes from aborting after a crash and keeps the reservation until released", async () => {
+	test("rollback resumes from aborting after a crash", async () => {
 		const op = newOp();
-		await reserve(op);
+		await prepare(op);
 		await journal().transition(op, "aborting");
 		const reply = await ok({ op: "rollback", operationId: op });
 		expect(reply.state).toBe("rolled-back");
-		expect(reservations.has(SID)).toBe(false);
+		expect((await journal().load(op))?.state).toBe("rolled-back");
 	});
 
 	test("rollback of a completed operation is refused", async () => {
 		const op = newOp();
 		const { sessionFile, cwd } = await importedOperation(op);
 		await ok({ op: "launch", operationId: op, sessionFile, cwd, name: "moved", nonce: "n-2" });
-		await ok({ op: "release", operationId: op });
+		await ok({ op: "complete", operationId: op });
 		expect(fail(await call({ op: "rollback", operationId: op })).code).toBe("bad-state");
 	});
 
-	test("release completes the record after launch and is idempotent", async () => {
+	test("complete finishes the record after launch and is idempotent", async () => {
 		const op = newOp();
 		const { sessionFile, cwd } = await importedOperation(op);
-		expect(fail(await call({ op: "release", operationId: op })).code).toBe("bad-state");
+		expect(fail(await call({ op: "complete", operationId: op })).code).toBe("bad-state");
 		await ok({ op: "launch", operationId: op, sessionFile, cwd, name: "moved", nonce: "n-3" });
-		expect(await ok({ op: "release", operationId: op })).toMatchObject({ state: "completed" });
+		expect(await ok({ op: "complete", operationId: op })).toMatchObject({ state: "completed" });
 		expect((await journal().load(op))?.state).toBe("completed");
-		expect(await ok({ op: "release", operationId: op })).toMatchObject({ state: "completed", replayed: true });
+		expect(await ok({ op: "complete", operationId: op })).toMatchObject({ state: "completed", replayed: true });
 	});
 
-	test("rollback and release of an unknown operation report operation-not-found", async () => {
+	test("complete is refused for a rolled-back operation", async () => {
+		const op = newOp();
+		await prepare(op);
+		await ok({ op: "rollback", operationId: op });
+		expect(fail(await call({ op: "complete", operationId: op })).code).toBe("bad-state");
+	});
+
+	test("rollback and complete of an unknown operation report operation-not-found", async () => {
 		expect(fail(await call({ op: "rollback", operationId: "nope" })).code).toBe("operation-not-found");
-		expect(fail(await call({ op: "release", operationId: "nope" })).code).toBe("operation-not-found");
+		expect(fail(await call({ op: "complete", operationId: "nope" })).code).toBe("operation-not-found");
 	});
 });
 
@@ -1018,31 +1272,27 @@ describe("verify-arrival", () => {
 
 describe("status and cleanup", () => {
 	test("status of an unknown operation has a null record", async () => {
-		expect(await ok({ op: "status", operationId: "nope" })).toMatchObject({ record: null, reservation: null, launch: null });
+		expect(await ok({ op: "status", operationId: "nope" })).toMatchObject({ record: null, launch: null, launched: null });
 	});
 
-	test("status returns the record, reservation and launch, and survives a missing omp", async () => {
+	test("status returns the record, launch and spawn marker", async () => {
 		const op = newOp();
 		const { sessionFile, cwd } = await importedOperation(op);
 		await ok({ op: "launch", operationId: op, sessionFile, cwd, name: "moved", nonce: "st-1" });
-		reservations.set(SID, { sessionId: SID, operationId: "someone", role: "source", createdAt: "t" });
 		const reply = await ok({ op: "status", operationId: op });
 		expect(reply).toMatchObject({
 			record: { operationId: op, state: "destination-starting" },
-			reservation: { operationId: "someone" },
 			launch: { status: "consumed" },
 			launched: { pid: 4242 },
+			launchFailed: false,
+			launchPhase: "spawned",
 		});
-		const offline = await ok(
-			{ op: "status", operationId: op },
-			{ runOmp: async () => Promise.reject(new HelperError("omp-missing", "gone")) },
-		);
-		expect(offline).toMatchObject({ reservation: null, reservationError: "omp-missing", record: { state: "destination-starting" } });
+		expect(Object.keys(reply).sort()).toEqual(["launch", "launchFailed", "launchPhase", "launched", "ok", "record"]);
 	});
 
 	test("cleanup removes staging and keeps undo backups unless asked", async () => {
 		const op = newOp();
-		await reserve(op);
+		await prepare(op);
 		const staged = await ok({ op: "stage-dir", operationId: op });
 		await writeFile(join(staged.undoDir as string, "marker"), "backup");
 		expect(await ok({ op: "cleanup", operationId: op })).toEqual({ ok: true, stagingRemoved: true, backupsRemoved: false });
@@ -1059,7 +1309,7 @@ describe("status and cleanup", () => {
 
 	test("cleanup refuses a symlinked staging directory", async () => {
 		const op = newOp();
-		await reserve(op);
+		await prepare(op);
 		await mkdir(join(journalDir, op), { recursive: true });
 		await mkdir(join(root, "victim"), { recursive: true });
 		await writeFile(join(root, "victim", "keep"), "x");
@@ -1122,7 +1372,7 @@ describe("ompc-transfer-helper executable", () => {
 				'echo "stub diagnostics" >&2',
 				'case "$1" in',
 				'	--version) echo "omp 9.9.9" ;;',
-				'	*) echo \'{"ok":true,"reservation":null}\' ;;',
+				'	*) exit 1 ;;',
 				"esac",
 				"",
 			].join("\n"),
@@ -1155,12 +1405,11 @@ describe("ompc-transfer-helper executable", () => {
 		expect(reply).toMatchObject({ ok: true, home: binHome, ompBin: stub, ompVersion: "omp 9.9.9", transferProtocol: 1 });
 	});
 
-	test("reserve through the executable writes the record under the state directory", async () => {
-		const request = { protocol: 1, op: "reserve", operationId: "bin-op", sessionId: SID, planDigest: "d" };
+	test("prepare through the executable writes the record under the state directory", async () => {
+		const request = { protocol: 1, op: "prepare", operationId: "bin-op", sessionId: SID, planDigest: "d" };
 		const result = await runBin(JSON.stringify(request));
 		expect(result.code).toBe(0);
 		expect(singleReply(result.stdout)).toMatchObject({ ok: true, state: "prepared" });
-		expect(result.stderr).toContain("stub diagnostics");
 		const record = JSON.parse(await readFile(join(stateHome, "omp-connected", "transfers", "bin-op.json"), "utf8"));
 		expect(record).toMatchObject({ role: "destination", sessionId: SID, state: "prepared" });
 	});
@@ -1173,12 +1422,6 @@ describe("ompc-transfer-helper executable", () => {
 		}
 		const oversize = await runBin(`{"protocol":1,"op":"hello","pad":"${"x".repeat(1024 * 1024 + 10)}"}`);
 		expect(singleReply(oversize.stdout)).toMatchObject({ ok: false, code: "request-too-large" });
-	});
-
-	test("a missing omp binary reports omp-missing", async () => {
-		const request = { protocol: 1, op: "reserve", operationId: "bin-op-2", sessionId: SID, planDigest: "d" };
-		const result = await runBin(JSON.stringify(request), { OMP_BIN: join(root, "does-not-exist") });
-		expect(singleReply(result.stdout)).toMatchObject({ ok: false, code: "omp-missing" });
 	});
 });
 
@@ -1195,33 +1438,34 @@ describe("launch attempt markers", () => {
 	const markerPath = (op: string) => join(journalDir, op, "launch.json");
 	const readMarker = async (op: string) => JSON.parse(await readFile(markerPath(op), "utf8"));
 
-	test("attempt is written before the intent is consumed, spawning right before ompc, spawned after", async () => {
+	test("the spawning marker is written right before ompc and spawned after", async () => {
 		const op = newOp();
 		const { sessionFile, cwd } = await importedOperation(op);
 		const seen: Record<string, unknown> = {};
 		await ok(launchReq(op, sessionFile, cwd), {
-			runOmp: async (args) => {
-				if (args[1] === "release") seen.atRelease = await readMarker(op);
-				return fakeOmp(args);
-			},
 			spawnDetached: async (command, args, options) => {
+				const record = await journal().load(op);
 				seen.atSpawn = await readMarker(op);
+				seen.state = record?.state;
+				seen.intent = record?.launch?.status;
 				spawns.push({ command, args, cwd: options.cwd, env: options.env });
 				return spawnResult;
 			},
 		});
-		expect(seen.atRelease).toMatchObject({ nonce, phase: "attempt" });
 		expect(seen.atSpawn).toMatchObject({ nonce, phase: "spawning" });
+		expect(seen).toMatchObject({ state: "destination-starting", intent: "consumed" });
 		expect(await readMarker(op)).toMatchObject({ nonce, phase: "spawned", pid: 4242 });
 	});
 
 	test("a failure before the spawn call writes a failed marker and the same nonce can launch again", async () => {
 		const op = newOp();
 		const { sessionFile, cwd } = await importedOperation(op);
-		const failingRelease = async (args: string[]) =>
-			args[1] === "release" ? { ok: false, code: "other", message: "release boom" } : fakeOmp(args);
-		const first = await call(launchReq(op, sessionFile, cwd), { runOmp: failingRelease });
-		expect(fail(first).code).toBe("other");
+		const first = await call(launchReq(op, sessionFile, cwd), {
+			resolveOmpBin: () => {
+				throw new Error("cannot resolve omp");
+			},
+		});
+		expect(fail(first).code).toBe("internal");
 		expect(spawns).toHaveLength(0);
 		expect(await readMarker(op)).toMatchObject({ nonce, phase: "failed", failed: true });
 		expect((await journal().load(op))?.launch?.status).toBe("consumed");
@@ -1292,102 +1536,43 @@ describe("launch attempt markers", () => {
 	});
 });
 
-describe("reserve ordering and orphan rollback", () => {
-	test("the journal record exists before omp reserve runs", async () => {
-		const op = newOp();
-		let during: OperationRecord | undefined;
-		await ok(
-			{ op: "reserve", operationId: op, sessionId: SID, planDigest: "d1" },
-			{
-				runOmp: async (args) => {
-					if (args[1] === "reserve") during = await journal().load(op);
-					return fakeOmp(args);
-				},
-			},
-		);
-		expect(during?.state).toBe("prepared");
-	});
-
-	test("a failed reserve rolls back the record it created and the operation id cannot be reused", async () => {
-		const op = newOp();
-		reservations.set(SID, { sessionId: SID, operationId: "other-op", role: "destination", createdAt: "t" });
-		expect(fail(await call({ op: "reserve", operationId: op, sessionId: SID, planDigest: "d1" })).code).toBe("reserved");
-		const record = await journal().load(op);
-		expect(record?.state).toBe("rolled-back");
-		expect(record?.history.map((h) => h.state)).toEqual(["prepared", "aborting", "rolled-back"]);
-		expect(record?.error?.code).toBe("reserved");
-		reservations.clear();
-		expect(fail(await call({ op: "reserve", operationId: op, sessionId: SID, planDigest: "d1" })).code).toBe("bad-state");
-	});
-
-	test("a failed reserve of an existing record keeps it and records the error", async () => {
-		const op = newOp();
-		await reserve(op);
-		const failing = async (args: string[]) => (args[1] === "reserve" ? { ok: false, code: "other", message: "later" } : fakeOmp(args));
-		expect(fail(await call({ op: "reserve", operationId: op, sessionId: SID, planDigest: "digest-1" }, { runOmp: failing })).code).toBe("other");
-		const record = await journal().load(op);
-		expect(record?.state).toBe("prepared");
-		expect(record?.error?.code).toBe("other");
-		expect(await reserve(op)).toMatchObject({ resumed: true });
-	});
-
-	test("rollback without a record releases a destination reservation held by that operation id", async () => {
-		reservations.set(SID, { sessionId: SID, operationId: "orphan-op", role: "destination", createdAt: "t" });
+describe("rollback of unknown and foreign operations", () => {
+	test("rollback without a record reports operation-not-found, with or without a session id", async () => {
 		expect(fail(await call({ op: "rollback", operationId: "orphan-op" })).code).toBe("operation-not-found");
-		expect(reservations.has(SID)).toBe(true);
-		expect(await ok({ op: "rollback", operationId: "orphan-op", sessionId: SID })).toMatchObject({ state: "no-record", released: true });
-		expect(reservations.has(SID)).toBe(false);
-		expect(await ok({ op: "rollback", operationId: "orphan-op", sessionId: SID })).toMatchObject({ state: "no-record", released: false });
-	});
-
-	test("rollback without a record leaves another operation's or a source reservation alone", async () => {
-		reservations.set(SID, { sessionId: SID, operationId: "someone-else", role: "destination", createdAt: "t" });
-		expect(await ok({ op: "rollback", operationId: "orphan-op", sessionId: SID })).toMatchObject({ released: false });
-		expect(reservations.get(SID)?.operationId).toBe("someone-else");
-		reservations.set(SID, { sessionId: SID, operationId: "orphan-op", role: "source", createdAt: "t" });
-		expect(await ok({ op: "rollback", operationId: "orphan-op", sessionId: SID })).toMatchObject({ released: false });
-		expect(reservations.has(SID)).toBe(true);
+		expect(fail(await call({ op: "rollback", operationId: "orphan-op", sessionId: SID })).code).toBe("operation-not-found");
 		expect(fail(await call({ op: "rollback", operationId: "orphan-op", sessionId: "-x" })).code).toBe("invalid-request");
 	});
 
 	test("rollback of an existing record rejects a different sessionId", async () => {
 		const op = newOp();
-		await reserve(op);
+		await prepare(op);
 		expect(fail(await call({ op: "rollback", operationId: op, sessionId: "another-session" })).code).toBe("session-mismatch");
-		expect((await journal().load(op))?.state).toBe("prepared");
-	});
-
-	test("import-session refuses an operation that no longer holds the reservation", async () => {
-		const op = newOp();
-		await reserve(op);
-		const staged = await ok({ op: "stage-dir", operationId: op });
-		await writeFile(staged.archivePath as string, "tar");
-		reservations.clear();
-		const cwd = join(home, "proj");
-		await mkdir(cwd, { recursive: true });
-		expect(fail(await call({ op: "import-session", operationId: op, sessionId: SID, cwd })).code).toBe("reservation-missing");
-		expect(ompCalls.some((c) => c[1] === "unpack")).toBe(false);
 		expect((await journal().load(op))?.state).toBe("prepared");
 	});
 });
 
 describe("rollback removes the imported session", () => {
-	const sessionsDir = () => join(home, "sessions");
-	const jsonl = () => join(sessionsDir(), `2026-01-01_${SID}.jsonl`);
-	const artifacts = () => join(sessionsDir(), `2026-01-01_${SID}`);
-	const exists = (p: string) => stat(p).then(() => true, () => false);
+	async function tamper(op: string, change: Record<string, unknown>): Promise<void> {
+		const file = join(journalDir, op, "import.json");
+		const current = JSON.parse(await readFile(file, "utf8")) as Record<string, unknown>;
+		await writeFile(file, JSON.stringify({ ...current, ...change }));
+	}
 
-	test("a session this operation created is removed with its artifacts", async () => {
+	test("a session this operation created is removed with its artifacts; the blob and other journals stay", async () => {
 		const op = newOp();
-		await importedOperation(op);
-		expect(await exists(jsonl())).toBe(true);
-		expect(await exists(join(artifacts(), "child.jsonl"))).toBe(true);
+		const { cwd } = await importedOperation(op);
+		const where = placed(cwd);
+		const unrelated = join(where.dir, "2026-01-02T00-00-00-000Z_other-session.jsonl");
+		await writeFile(unrelated, "{}\n");
+		expect(await exists(join(where.artifacts, "sub", "child.jsonl"))).toBe(true);
 		const reply = await ok({ op: "rollback", operationId: op });
-		expect(reply).toMatchObject({ state: "rolled-back", importedRemoved: [jsonl(), artifacts()], importedCopyKept: false });
-		expect(await exists(jsonl())).toBe(false);
-		expect(await exists(artifacts())).toBe(false);
+		expect(reply).toMatchObject({ state: "rolled-back", importedRemoved: [where.journal, where.artifacts], importedCopyKept: false });
+		expect(reply.importedKeptReason).toBeUndefined();
+		expect(await exists(where.journal)).toBe(false);
+		expect(await exists(where.artifacts)).toBe(false);
+		expect(await exists(unrelated)).toBe(true);
+		expect(await exists(where.blob)).toBe(true);
 		expect(JSON.parse(await readFile(join(journalDir, op, "import.json"), "utf8"))).toMatchObject({ removed: true });
-		expect(reservations.has(SID)).toBe(false);
 	});
 
 	test("a failed launch is rolled back and its imported session removed", async () => {
@@ -1397,56 +1582,62 @@ describe("rollback removes the imported session", () => {
 		await call({ op: "launch", operationId: op, sessionFile, cwd, name: "moved", nonce: "rb-nonce" });
 		const reply = await ok({ op: "rollback", operationId: op });
 		expect(reply).toMatchObject({ cancelled: "launch-failed", importedCopyKept: false });
-		expect(await exists(jsonl())).toBe(false);
+		expect(await exists(placed(cwd).journal)).toBe(false);
 	});
 
-	test("a session that replaced an existing copy is kept", async () => {
-		unpackMode = "replaced";
-		const op = newOp();
-		await importedOperation(op);
-		const reply = await ok({ op: "rollback", operationId: op });
-		expect(reply).toMatchObject({ state: "rolled-back", importedRemoved: [], importedCopyKept: true, importedKeptReason: "replaced-existing-copy" });
-		expect(await exists(jsonl())).toBe(true);
-		expect(await exists(artifacts())).toBe(true);
-	});
-
-	test("a replayed import keeps the mode of the first import", async () => {
+	test("a recorded journal outside the session directory is never deleted", async () => {
 		const op = newOp();
 		const { cwd } = await importedOperation(op);
-		unpackMode = "replayed";
-		await ok({ op: "import-session", operationId: op, sessionId: SID, cwd });
-		expect(JSON.parse(await readFile(join(journalDir, op, "import.json"), "utf8"))).toMatchObject({ mode: "created", lastMode: "replayed" });
-		expect(await ok({ op: "rollback", operationId: op })).toMatchObject({ importedCopyKept: false });
-		expect(await exists(jsonl())).toBe(false);
-	});
-
-	test("a replayed import with no earlier record cannot show whether a copy pre-existed, so it is kept", async () => {
-		unpackMode = "replayed";
-		const op = newOp();
-		await importedOperation(op);
-		const reply = await ok({ op: "rollback", operationId: op });
-		expect(reply).toMatchObject({ importedCopyKept: true, importedKeptReason: "pre-existing-copy-unknown" });
-		expect(await exists(jsonl())).toBe(true);
-	});
-
-	test("a recorded path outside the sessions directory is never deleted", async () => {
-		const op = newOp();
-		await reserve(op);
-		const staged = await ok({ op: "stage-dir", operationId: op });
-		await writeFile(staged.archivePath as string, "tar");
-		const cwd = join(home, "proj");
-		await mkdir(cwd, { recursive: true });
-		await mkdir(sessionsDir(), { recursive: true });
-		const stray = join(home, "elsewhere", `2026-01-01_${SID}.jsonl`);
+		const where = placed(cwd);
+		const stray = join(home, "elsewhere", fixture.fileName);
 		await mkdir(join(home, "elsewhere"), { recursive: true });
 		await writeFile(stray, "{}\n");
-		const strayUnpack = async (args: string[]) =>
-			args[1] === "unpack" ? { ok: true, sessionFile: stray, id: SID, mode: "created" } : fakeOmp(args);
-		await ok({ op: "import-session", operationId: op, sessionId: SID, cwd }, { runOmp: strayUnpack });
+		await tamper(op, { sessionFile: stray, artifactsDir: null });
 		const reply = await ok({ op: "rollback", operationId: op });
 		expect(reply).toMatchObject({ importedCopyKept: true, importedKeptReason: "outside-sessions-dir", importedRemoved: [] });
 		expect(await exists(stray)).toBe(true);
+		expect(await exists(where.journal)).toBe(true);
 		expect((await journal().load(op))?.state).toBe("rolled-back");
+	});
+
+	test("an artifacts path that is not the journal's own is never deleted", async () => {
+		const op = newOp();
+		const { cwd } = await importedOperation(op);
+		const where = placed(cwd);
+		const victim = join(home, "victim");
+		await mkdir(victim, { recursive: true });
+		await writeFile(join(victim, "keep"), "x");
+		await tamper(op, { artifactsDir: victim });
+		const reply = await ok({ op: "rollback", operationId: op });
+		expect(reply).toMatchObject({ importedCopyKept: true, importedKeptReason: "unexpected-import-paths", importedRemoved: [] });
+		expect(await readFile(join(victim, "keep"), "utf8")).toBe("x");
+		expect(await exists(where.journal)).toBe(true);
+		expect(await exists(where.artifacts)).toBe(true);
+	});
+
+	test("a recorded cwd whose session directory does not hold the files removes nothing", async () => {
+		const op = newOp();
+		const { cwd } = await importedOperation(op);
+		const where = placed(cwd);
+		await tamper(op, { cwd: join(home, "elsewhere") });
+		const reply = await ok({ op: "rollback", operationId: op });
+		expect(reply).toMatchObject({ state: "rolled-back", importedRemoved: [] });
+		expect(await exists(where.journal)).toBe(true);
+		expect(await exists(where.artifacts)).toBe(true);
+	});
+
+	test("a journal replaced by a symlink is not followed or removed", async () => {
+		const op = newOp();
+		const { cwd } = await importedOperation(op);
+		const where = placed(cwd);
+		const target = join(root, "target.jsonl");
+		await writeFile(target, "{}\n");
+		await rm(where.journal);
+		await symlink(target, where.journal);
+		const reply = await ok({ op: "rollback", operationId: op });
+		expect(reply).toMatchObject({ importedCopyKept: true, importedKeptReason: "outside-sessions-dir", importedRemoved: [] });
+		expect(await exists(target)).toBe(true);
+		expect(await exists(where.artifacts)).toBe(true);
 	});
 
 	test("after the launch consumed the intent nothing is removed", async () => {
@@ -1454,85 +1645,54 @@ describe("rollback removes the imported session", () => {
 		const { sessionFile, cwd } = await importedOperation(op);
 		await ok({ op: "launch", operationId: op, sessionFile, cwd, name: "moved", nonce: "rb-2" });
 		expect(fail(await call({ op: "rollback", operationId: op })).code).toBe("launch-already-consumed");
-		expect(await exists(jsonl())).toBe(true);
-		expect(await exists(artifacts())).toBe(true);
+		expect(await exists(placed(cwd).journal)).toBe(true);
+		expect(await exists(placed(cwd).artifacts)).toBe(true);
 	});
 
 	test("a repeated rollback after a crash mid-way finishes without deleting twice", async () => {
 		const op = newOp();
-		await importedOperation(op);
+		const { cwd } = await importedOperation(op);
+		const where = placed(cwd);
 		await journal().transition(op, "aborting");
-		await rm(jsonl());
+		await rm(where.journal);
 		const reply = await ok({ op: "rollback", operationId: op });
-		expect(reply).toMatchObject({ state: "rolled-back", importedCopyKept: false, importedRemoved: [artifacts()] });
+		expect(reply).toMatchObject({ state: "rolled-back", importedCopyKept: false, importedRemoved: [where.artifacts] });
 	});
 });
 
 describe("per-operation busy lock", () => {
 	test("a second call for an operation with a call in progress gets op-busy, then works after", async () => {
-		const op = newOp();
-		await reserve(op);
-		const staged = await ok({ op: "stage-dir", operationId: op });
-		await writeFile(staged.archivePath as string, "tar");
-		const cwd = join(home, "proj");
-		await mkdir(cwd, { recursive: true });
-		const importReq = { op: "import-session", operationId: op, sessionId: SID, cwd };
-
-		const gate = Promise.withResolvers<void>();
-		const started = Promise.withResolvers<void>();
-		const slow = async (args: string[]) => {
-			if (args[1] === "unpack") {
-				started.resolve();
-				await gate.promise;
+		const { op, cwd, request } = await stagedImport();
+		const lock = await journal().acquireWorkerLock(op);
+		try {
+			expect(fail(await call(request))).toMatchObject({ code: "op-busy", retryable: true });
+			for (const other of [
+				{ op: "rollback", operationId: op },
+				{ op: "restore-project", operationId: op },
+				{ op: "cleanup", operationId: op },
+				{ op: "publish-project", operationId: op, mode: "session-only", destRoot: cwd },
+				{ op: "launch", operationId: op, sessionFile: join(home, "x.jsonl"), cwd, name: "moved", nonce: "busy-nonce" },
+			]) {
+				expect(fail(await call(other)).code).toBe("op-busy");
 			}
-			return fakeOmp(args);
-		};
-		const first = call(importReq, { runOmp: slow });
-		await started.promise;
-
-		const busy = fail(await call(importReq));
-		expect(busy).toMatchObject({ code: "op-busy", retryable: true });
-		for (const request of [
-			{ op: "rollback", operationId: op },
-			{ op: "restore-project", operationId: op },
-			{ op: "cleanup", operationId: op },
-			{ op: "publish-project", operationId: op, mode: "session-only", destRoot: cwd },
-			{ op: "launch", operationId: op, sessionFile: join(home, "x.jsonl"), cwd, name: "moved", nonce: "busy-nonce" },
-		]) {
-			expect(fail(await call(request)).code).toBe("op-busy");
+		} finally {
+			await lock.release();
 		}
 		expect(spawns).toHaveLength(0);
-
-		gate.resolve();
-		expect((await first).ok).toBe(true);
-		expect((await call(importReq)).ok).toBe(true);
+		expect(await listTree(dataRoot())).toEqual([]);
+		expect((await call(request)).ok).toBe(true);
 	});
 
 	test("different operations do not block each other", async () => {
-		const first = newOp();
+		const first = await stagedImport();
 		const second = newOp();
-		await reserve(first);
-		reservations.clear();
-		await ok({ op: "reserve", operationId: second, sessionId: "other-session", planDigest: "d" });
-		const gate = Promise.withResolvers<void>();
-		const started = Promise.withResolvers<void>();
-		const slow = async (args: string[]) => {
-			if (args[1] === "unpack") {
-				started.resolve();
-				await gate.promise;
-			}
-			return fakeOmp(args);
-		};
-		const staged = await ok({ op: "stage-dir", operationId: first });
-		await writeFile(staged.archivePath as string, "tar");
-		const cwd = join(home, "proj");
-		await mkdir(cwd, { recursive: true });
-		reservations.set(SID, { sessionId: SID, operationId: first, role: "destination", createdAt: "t" });
-		const running = call({ op: "import-session", operationId: first, sessionId: SID, cwd }, { runOmp: slow });
-		await started.promise;
-		expect((await call({ op: "rollback", operationId: second, sessionId: "other-session" })).ok).toBe(true);
-		gate.resolve();
-		expect((await running).ok).toBe(true);
+		await ok({ op: "prepare", operationId: second, sessionId: "other-session", planDigest: "d" });
+		const lock = await journal().acquireWorkerLock(first.op);
+		try {
+			expect((await call({ op: "rollback", operationId: second, sessionId: "other-session" })).ok).toBe(true);
+		} finally {
+			await lock.release();
+		}
 	});
 });
 
@@ -1551,7 +1711,7 @@ describe("publish-project recovery and restore", () => {
 		const src = await tree();
 		const plan = diffManifests(await buildManifest(src), undefined, "create");
 		const op = newOp();
-		await reserve(op, { planDigest: plan.digest, projectMode: "create" });
+		await prepare(op, { planDigest: plan.digest, projectMode: "create" });
 		const staged = await ok({ op: "stage-dir", operationId: op });
 		await cp(src, staged.projectStaging as string, { recursive: true });
 		const dest = join(home, "recovered", "proj");
@@ -1569,7 +1729,7 @@ describe("publish-project recovery and restore", () => {
 		const src = await tree();
 		const plan = diffManifests(await buildManifest(src), undefined, "create");
 		const op = newOp();
-		await reserve(op, { planDigest: plan.digest, projectMode: "create" });
+		await prepare(op, { planDigest: plan.digest, projectMode: "create" });
 		const staged = await ok({ op: "stage-dir", operationId: op });
 		await cp(src, staged.projectStaging as string, { recursive: true });
 		const dest = join(home, "recovered", "proj");
@@ -1593,7 +1753,7 @@ describe("publish-project recovery and restore", () => {
 		await writeFile(join(dest, "a.txt"), "old a");
 		const plan = diffManifests(await buildManifest(src), await buildManifest(dest), "update");
 		const op = newOp();
-		await reserve(op, { planDigest: plan.digest, projectMode: "update" });
+		await prepare(op, { planDigest: plan.digest, projectMode: "update" });
 		const staged = await ok({ op: "stage-dir", operationId: op });
 		await cp(src, staged.projectStaging as string, { recursive: true });
 		await ok({ op: "publish-project", operationId: op, mode: "update", destRoot: dest, plan });
@@ -1613,7 +1773,7 @@ describe("publish-project recovery and restore", () => {
 		const plan = diffManifests(await buildManifest(src), await buildManifest(dest), "update");
 		await writeFile(join(dest, "a.txt"), "edited since");
 		const op = newOp();
-		await reserve(op, { planDigest: plan.digest });
+		await prepare(op, { planDigest: plan.digest });
 		const staged = await ok({ op: "stage-dir", operationId: op });
 		await cp(src, staged.projectStaging as string, { recursive: true });
 		expect(fail(await call({ op: "publish-project", operationId: op, mode: "update", destRoot: dest, plan })).code).toBe("destination-changed");
@@ -1647,7 +1807,7 @@ describe("publish-project recovery and restore", () => {
 
 	test("restore-project before any final marker flags nothing", async () => {
 		const op = newOp();
-		await reserve(op);
+		await prepare(op);
 		await ok({ op: "stage-dir", operationId: op });
 		await mkdir(join(journalDir, op, "undo"), { recursive: true });
 		await writeFile(join(journalDir, op, "undo", "undo.json"), JSON.stringify({ version: 1, planDigest: "x", destRoot: home, createdAt: "t", status: "applied", entries: [] }));
@@ -1677,29 +1837,46 @@ describe("inspect stagingSameFilesystem", () => {
 	});
 });
 
-describe("inspect session.replayable", () => {
-	test("false without an operation id or a local copy, true once that operation imported the same file", async () => {
-		const op = newOp();
-		const projectPath = join(home, "proj");
-		const inspectReq = (extra: Record<string, unknown> = {}) => ({ op: "inspect", sessionId: SID, projectPath, ...extra });
-		const located = join(home, "sessions", `2026-01-01_${SID}.jsonl`);
-		const withFile = { runOmp: async (args: string[]) => (args[1] === "locate" ? { ok: true, sessionFile: located, sessionDir: join(home, "sessions") } : fakeOmp(args)) };
+describe("inspect session", () => {
+	const inspectRequest = () => ({ op: "inspect", sessionId: SID, projectPath: join(home, "proj") });
 
-		expect((await ok(inspectReq())).session).toMatchObject({ existsLocally: false, replayable: false });
-		expect((await ok(inspectReq({ operationId: op }), withFile)).session).toMatchObject({ existsLocally: true, replayable: false });
-		expect((await ok(inspectReq(), withFile)).session).toMatchObject({ existsLocally: true, replayable: false });
+	test("reports no copy, then the imported journal", async () => {
+		expect((await ok(inspectRequest())).session).toEqual({ existsLocally: false, sessionFile: null });
+		const { sessionFile } = await importedOperation(newOp());
+		expect((await ok(inspectRequest())).session).toEqual({ existsLocally: true, sessionFile });
+	});
 
-		await importedOperation(op);
-		expect((await ok(inspectReq({ operationId: op }), withFile)).session).toMatchObject({ existsLocally: true, replayable: true });
-		expect((await ok(inspectReq({ operationId: newOp() }), withFile)).session).toMatchObject({ replayable: false });
-		expect(fail(await call(inspectReq({ operationId: "../x" }), withFile)).code).toBe("invalid-request");
+	test("finds a copy filed under another project", async () => {
+		const other = await unpackSession(fixture.archive, { cwd: join(home, "other-proj"), layout });
+		expect((await ok(inspectRequest())).session).toEqual({ existsLocally: true, sessionFile: other.sessionFile });
+	});
+
+	test("prefers the copy filed under the inspected project", async () => {
+		const other = await unpackSession(fixture.archive, { cwd: join(home, "other-proj"), layout });
+		const own = placed(join(home, "proj"));
+		await mkdir(own.dir, { recursive: true });
+		await copyFile(other.sessionFile, own.journal);
+		expect((await ok(inspectRequest())).session).toEqual({ existsLocally: true, sessionFile: own.journal });
+	});
+
+	test("ignores journals of other sessions and files that are not journals of this one", async () => {
+		const dir = placed(join(home, "proj")).dir;
+		await mkdir(dir, { recursive: true });
+		await writeFile(join(dir, "2026-01-01T00-00-00-000Z_other-session.jsonl"), "{}\n");
+		await writeFile(join(dir, `2026-01-01T00-00-00-000Z_${SID}.jsonl.bak`), "{}\n");
+		await writeFile(join(dir, `${SID}.txt`), "x");
+		expect((await ok(inspectRequest())).session).toEqual({ existsLocally: false, sessionFile: null });
+	});
+
+	test("a malformed session id is refused", async () => {
+		expect(fail(await call({ ...inspectRequest(), sessionId: "../x" })).code).toBe("invalid-request");
 	});
 });
 
 describe("stage-dir totalBytes and stage-status", () => {
 	test("stage-dir persists a declared total, echoes it and keeps it when omitted later", async () => {
 		const op = newOp();
-		await reserve(op);
+		await prepare(op);
 		expect((await ok({ op: "stage-dir", operationId: op })).totalBytes).toBeNull();
 		const declared = await ok({ op: "stage-dir", operationId: op, totalBytes: 1234 });
 		expect(declared.totalBytes).toBe(1234);
@@ -1712,7 +1889,7 @@ describe("stage-dir totalBytes and stage-status", () => {
 
 	test("stage-dir rejects a malformed totalBytes before creating anything", async () => {
 		const op = newOp();
-		await reserve(op);
+		await prepare(op);
 		for (const totalBytes of [-1, 1.5, "5", null, 2 ** 60, true, [1]]) {
 			expect(fail(await call({ op: "stage-dir", operationId: op, totalBytes })).code).toBe("invalid-request");
 		}
@@ -1721,11 +1898,11 @@ describe("stage-dir totalBytes and stage-status", () => {
 
 	test("stage-status lists regular files by relative POSIX path and sums their sizes", async () => {
 		const op = newOp();
-		await reserve(op);
+		await prepare(op);
 		expect(await ok({ op: "stage-status", operationId: op })).toMatchObject({ files: [], totalBytes: 0 });
 		const staged = await ok({ op: "stage-dir", operationId: op });
 		expect(await ok({ op: "stage-status", operationId: op })).toMatchObject({ files: [], totalBytes: 0 });
-		await writeFile(staged.archivePath as string, "tar");
+		await writeFile(staged.archivePath as string, "abc");
 		const project = staged.projectStaging as string;
 		await mkdir(join(project, "sub"), { recursive: true });
 		await writeFile(join(project, "a.txt"), "hello");
@@ -1741,7 +1918,7 @@ describe("stage-dir totalBytes and stage-status", () => {
 
 	test("stage-status does not follow or list symlinks", async () => {
 		const op = newOp();
-		await reserve(op);
+		await prepare(op);
 		const staged = await ok({ op: "stage-dir", operationId: op });
 		const project = staged.projectStaging as string;
 		await mkdir(join(root, "victim-dir"), { recursive: true });
@@ -1759,7 +1936,7 @@ describe("stage-dir totalBytes and stage-status", () => {
 		expect(fail(await call({ op: "stage-status", operationId: "no-such-op" })).code).toBe("operation-not-found");
 		expect(fail(await call({ op: "stage-status", operationId: "../x" })).code).toBe("invalid-request");
 		const op = newOp();
-		await reserve(op);
+		await prepare(op);
 		await ok({ op: "stage-status", operationId: op });
 		expect((await journal().load(op))?.state).toBe("prepared");
 	});
@@ -1767,11 +1944,7 @@ describe("stage-dir totalBytes and stage-status", () => {
 
 describe("request policy bounds the session cwd", () => {
 	async function stagedOperation(): Promise<string> {
-		const op = newOp();
-		await reserve(op);
-		const staged = await ok({ op: "stage-dir", operationId: op });
-		await writeFile(staged.archivePath as string, "tar");
-		return op;
+		return (await stagedImport()).op;
 	}
 
 	test("import-session refuses a cwd outside the policy's allowed roots and unpacks nothing", async () => {
@@ -1780,7 +1953,7 @@ describe("request policy bounds the session cwd", () => {
 		await mkdir(cwd, { recursive: true });
 		const policy = { allowedRoots: [join(home, "work")], protectedPaths: [] };
 		expect(fail(await call({ op: "import-session", operationId: op, sessionId: SID, cwd, policy })).code).toBe("path-policy");
-		expect(ompCalls.some((c) => c[1] === "unpack")).toBe(false);
+		expect(await listTree(dataRoot())).toEqual([]);
 		expect((await journal().load(op))?.state).toBe("prepared");
 	});
 
@@ -1790,7 +1963,8 @@ describe("request policy bounds the session cwd", () => {
 		const policy = { allowedRoots: [join(root, "outside-home")], protectedPaths: [] };
 		const reply = await ok({ op: "import-session", operationId: op, sessionId: SID, cwd, policy });
 		expect(reply.state).toBe("publishing");
-		expect(ompCalls.find((c) => c[1] === "unpack")).toContain(cwd);
+		expect(reply.sessionFile).toBe(placed(cwd).journal);
+		expect(JSON.parse(((await readFile(reply.sessionFile as string, "utf8")).split("\n")[1]) as string).cwd).toBe(cwd);
 	});
 
 	test("the same cwd is refused without that root, using the default roots", async () => {
@@ -1829,7 +2003,7 @@ describe("request policy bounds the session cwd", () => {
 describe("upload chunk directory and published modes", () => {
 	test("stage-status skips the stage-level .parts directory but lists a project's own .parts", async () => {
 		const op = newOp();
-		await reserve(op);
+		await prepare(op);
 		const staged = await ok({ op: "stage-dir", operationId: op });
 		await mkdir(join(staged.stagingRoot as string, ".parts"), { recursive: true });
 		await writeFile(join(staged.stagingRoot as string, ".parts", "abc.part"), "partial");
@@ -1853,7 +2027,7 @@ describe("upload chunk directory and published modes", () => {
 		await writeFile(join(src, "sub", "deep", "b.txt"), "b");
 		const plan = diffManifests(await buildManifest(src), undefined, "create");
 		const op = newOp();
-		await reserve(op, { planDigest: plan.digest, projectMode: "create" });
+		await prepare(op, { planDigest: plan.digest, projectMode: "create" });
 		const staged = await ok({ op: "stage-dir", operationId: op });
 		await cp(src, staged.projectStaging as string, { recursive: true });
 		await chmod(join(staged.projectStaging as string, "a.txt"), 0o640);

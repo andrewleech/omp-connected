@@ -1,8 +1,9 @@
-// Destination helper for send-to-host. Reached over SSH as one fixed command:
-// one JSON request on stdin, one JSON reply on stdout, diagnostics on stderr.
+// Destination helper for send-to-host. Reached through the hub relay: `dest-service.ts` runs it
+// with one JSON request on stdin and reads one JSON reply on stdout; diagnostics go to stderr.
 // `runHelper` never throws; every failure becomes `{ ok: false, code, message }`.
 // User data only ever travels inside the JSON request, never as shell syntax:
-// the OMP binary and `ompc` are spawned with argv arrays.
+// `ompc` is spawned with an argv array. Session files are placed by `session-archive.ts`;
+// the OMP binary is only run for `--version`.
 
 import { type ChildProcess, execFile, spawn } from "node:child_process";
 import { randomBytes, timingSafeEqual } from "node:crypto";
@@ -31,13 +32,19 @@ import {
 	type ProjectPlan,
 	type TreeManifest,
 } from "./project-sync.js";
+import {
+	type Layout,
+	locateSession,
+	removePlacedSession,
+	SessionArchiveError,
+	sessionDirFor,
+	unpackSession,
+} from "./session-archive.js";
 
 export const HELPER_PROTOCOL = 1;
 export const MAX_REQUEST_BYTES = 1024 * 1024;
 
 const STDIN_TIMEOUT_MS = 60_000;
-const OMP_TIMEOUT_MS = 10 * 60_000;
-const MAX_OMP_OUTPUT_BYTES = 4 * 1024 * 1024;
 const SPAWN_SETTLE_MS = 15_000;
 const MAX_PATH_LENGTH = 4096;
 const MAX_LIST_ENTRIES = 256;
@@ -59,7 +66,7 @@ const FORWARD: readonly TransferState[] = [
 	"source-stopped",
 	"staged",
 	"publishing",
-	"source-departed",
+	"published",
 	"destination-starting",
 	"completed",
 ];
@@ -104,8 +111,6 @@ export interface HelperDeps {
 	resolveOmpc(): string | null;
 	hasRsync(): boolean;
 	ompVersion(bin: string): Promise<string | null>;
-	/** Runs `omp <args>` and returns the single JSON object it prints, including `{ ok: false }` objects. */
-	runOmp(args: string[]): Promise<Record<string, unknown>>;
 	spawnDetached(
 		command: string,
 		args: string[],
@@ -143,90 +148,6 @@ function resolveBinary(name: string, env: NodeJS.ProcessEnv, home: string, envVa
 		if (isExecutableFile(candidate)) return candidate;
 	}
 	return null;
-}
-
-function runOmpProcess(
-	bin: string | null,
-	args: string[],
-	env: NodeJS.ProcessEnv,
-	log: (line: string) => void,
-): Promise<Record<string, unknown>> {
-	if (!bin) return Promise.reject(new HelperError("omp-missing", "OMP binary not found"));
-	return new Promise((resolve, reject) => {
-		let child: ChildProcess;
-		try {
-			child = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"], env });
-		} catch (error) {
-			reject(spawnFailure(error));
-			return;
-		}
-		const chunks: Buffer[] = [];
-		let outBytes = 0;
-		let errText = "";
-		let timedOut = false;
-		child.stdout?.on("data", (chunk: Buffer) => {
-			outBytes += chunk.length;
-			if (outBytes <= MAX_OMP_OUTPUT_BYTES) chunks.push(chunk);
-		});
-		child.stderr?.on("data", (chunk: Buffer) => {
-			if (errText.length < 8192) errText += chunk.toString("utf8");
-		});
-		const timer = setTimeout(() => {
-			timedOut = true;
-			child.kill("SIGKILL");
-		}, OMP_TIMEOUT_MS);
-		child.once("error", (error) => {
-			clearTimeout(timer);
-			reject(spawnFailure(error));
-		});
-		child.once("close", (code) => {
-			clearTimeout(timer);
-			if (errText.trim() !== "") log(`omp ${args[0] ?? ""} ${args[1] ?? ""}: ${errText.trim().slice(0, 2000)}`);
-			if (timedOut) {
-				reject(new HelperError("omp-failed", `omp ${args.slice(0, 2).join(" ")} timed out`));
-				return;
-			}
-			if (outBytes > MAX_OMP_OUTPUT_BYTES) {
-				reject(new HelperError("omp-bad-output", "omp output too large"));
-				return;
-			}
-			const text = Buffer.concat(chunks).toString("utf8").trim();
-			const parsed = parseSingleJsonObject(text);
-			if (!parsed) {
-				reject(
-					new HelperError(
-						text === "" ? "omp-failed" : "omp-bad-output",
-						`omp ${args.slice(0, 2).join(" ")} exited ${code ?? "by signal"} without a JSON object`,
-					),
-				);
-				return;
-			}
-			resolve(parsed);
-		});
-	});
-}
-
-function spawnFailure(error: unknown): HelperError {
-	const code = (error as NodeJS.ErrnoException).code;
-	if (code === "ENOENT" || code === "EACCES" || code === "ENOEXEC") {
-		return new HelperError("omp-missing", "OMP binary cannot be executed");
-	}
-	return new HelperError("omp-failed", `cannot start omp: ${(error as Error).message}`);
-}
-
-function parseSingleJsonObject(text: string): Record<string, unknown> | undefined {
-	const candidates = [text];
-	const lastLine = text.split("\n").at(-1);
-	if (lastLine !== undefined && lastLine !== text) candidates.push(lastLine);
-	for (const candidate of candidates) {
-		try {
-			const value: unknown = JSON.parse(candidate);
-			if (isObject(value)) return value;
-		} catch {
-			// try the next candidate
-		}
-	}
-	return undefined;
 }
 
 function defaultSpawnDetached(
@@ -367,7 +288,6 @@ export function createDeps(overrides: Partial<HelperDeps> = {}): HelperDeps {
 			resolveOmpc: () => resolveBinary("ompc", env, home),
 			hasRsync: () => resolveBinary("rsync", env, home) !== null,
 			ompVersion: defaultOmpVersion,
-			runOmp: (args: string[]) => runOmpProcess(deps.resolveOmpBin(), args, deps.env, deps.log),
 			spawnDetached: defaultSpawnDetached,
 			gitDirty: defaultGitDirty,
 			knownUsers: defaultKnownUsers,
@@ -559,28 +479,21 @@ export async function advanceTo(
 	});
 }
 
+function layoutOf(deps: HelperDeps): Layout {
+	return { env: deps.env, home: deps.home };
+}
+
 async function recordFailure(ctx: Ctx, id: string, error: unknown): Promise<void> {
-	const known = error instanceof HelperError || error instanceof ProjectSyncError || error instanceof JournalError;
+	const known =
+		error instanceof HelperError || error instanceof ProjectSyncError || error instanceof JournalError || error instanceof SessionArchiveError;
 	const code = known ? (error as { code: string }).code : "internal";
 	const message = error instanceof Error ? error.message : String(error);
 	await ctx.journal.fail(id, { code, message: message.slice(0, 500) }).catch(() => {});
 }
 
-async function ompOk(ctx: Ctx, args: string[]): Promise<Record<string, unknown>> {
-	const result = await ctx.deps.runOmp(args);
-	if (!isObject(result)) throw new HelperError("omp-bad-output", "omp returned no JSON object");
-	if (result.ok !== true) {
-		throw new HelperError(
-			typeof result.code === "string" ? result.code : "omp-failed",
-			typeof result.message === "string" ? result.message : "omp command failed",
-		);
-	}
-	return result;
-}
-
 /**
  * Canonical path for a session working directory. The request policy (allowed roots plus the
- * built-in protected paths) applies as for project paths; a destination project recorded at reserve
+ * built-in protected paths) applies as for project paths; a destination project recorded at prepare
  * time bounds it too.
  */
 async function checkCwd(ctx: Ctx, record: OperationRecord, raw: unknown, mustExist: boolean): Promise<string> {
@@ -635,20 +548,6 @@ async function deviceOf(target: string): Promise<number> {
 	}
 }
 
-/**
- * True when the request's operation already imported this exact journal file, so a strict unpack
- * by the same operation replays instead of conflicting. Other local copies are not compared and
- * report false, as does a request without `operationId`.
- */
-async function isReplayableImport(ctx: Ctx, sessionId: string, sessionFile: string | null): Promise<boolean> {
-	const raw = ctx.req.operationId;
-	if (raw === undefined) return false;
-	if (typeof raw !== "string" || !OPERATION_ID_PATTERN.test(raw)) throw invalid("operationId is malformed");
-	if (sessionFile === null) return false;
-	const imported = await readJsonFile(path.join(opDir(ctx, raw), "import.json"), MAX_ARRIVAL_BYTES).catch(() => undefined);
-	return isObject(imported) && imported.removed !== true && imported.id === sessionId && imported.sessionFile === sessionFile;
-}
-
 async function opInspect(ctx: Ctx): Promise<Record<string, unknown>> {
 	const { deps, req } = ctx;
 	const sessionId = reqSessionId(req);
@@ -665,9 +564,7 @@ async function opInspect(ctx: Ctx): Promise<Record<string, unknown>> {
 	let manifest: TreeManifest | undefined;
 	if (isDirectory) manifest = await buildManifest(resolvedProject, { exclude });
 
-	const located = await ompOk(ctx, ["session", "locate", sessionId, "--cwd", resolvedProject, "--json"]);
-	const reservation = await ompOk(ctx, ["session", "reservation", sessionId, "--json"]);
-	const sessionFile = typeof located.sessionFile === "string" ? located.sessionFile : null;
+	const sessionFile = await locateSession(sessionId, resolvedProject, layoutOf(deps));
 	// A created project is renamed out of staging, which only works within one filesystem.
 	const stagingSameFilesystem = (await deviceOf(deps.journalDir)) === (await deviceOf(resolvedProject));
 
@@ -679,38 +576,11 @@ async function opInspect(ctx: Ctx): Promise<Record<string, unknown>> {
 		...(manifest && { manifest }),
 		gitDirty: isDirectory ? await deps.gitDirty(resolvedProject) : null,
 		knownUsers: isDirectory ? await deps.knownUsers(resolvedProject) : [],
-		session: {
-			existsLocally: sessionFile !== null,
-			replayable: await isReplayableImport(ctx, sessionId, sessionFile),
-			sessionFile,
-			reservation: reservation.reservation ?? null,
-		},
+		session: { existsLocally: sessionFile !== null, sessionFile },
 	};
 }
 
-/** The destination reservation must be held by this operation before anything mutates. */
-async function requireReservation(ctx: Ctx, record: OperationRecord): Promise<void> {
-	const result = await ompOk(ctx, ["session", "reservation", record.sessionId, "--json"]);
-	const held = result.reservation;
-	if (!isObject(held) || held.operationId !== record.operationId || held.role !== "destination") {
-		throw new HelperError("reservation-missing", "this operation does not hold the destination reservation");
-	}
-}
-
-/** A reserve that failed: a record created by this call is rolled back so no record exists without a reservation. */
-async function abandonReserve(ctx: Ctx, operationId: string, created: boolean, error: unknown): Promise<void> {
-	if (created) {
-		try {
-			await ctx.journal.transition(operationId, "aborting", "reserve-failed");
-			await ctx.journal.transition(operationId, "rolled-back", "reserve-failed");
-		} catch {
-			// the error below still reaches the caller
-		}
-	}
-	await recordFailure(ctx, operationId, error);
-}
-
-async function opReserve(ctx: Ctx): Promise<Record<string, unknown>> {
+async function opPrepare(ctx: Ctx): Promise<Record<string, unknown>> {
 	const { req, deps, journal } = ctx;
 	const operationId = reqOperationId(req);
 	const sessionId = reqSessionId(req);
@@ -741,7 +611,6 @@ async function opReserve(ctx: Ctx): Promise<Record<string, unknown>> {
 	if (existing) matches(existing);
 
 	let record = existing;
-	let created = false;
 	if (!record) {
 		try {
 			record = await journal.create({
@@ -754,7 +623,6 @@ async function opReserve(ctx: Ctx): Promise<Record<string, unknown>> {
 				...(destinationProject !== undefined && { destinationProject }),
 				...(sessionName !== undefined && { sessionName }),
 			});
-			created = true;
 		} catch (error) {
 			if (!(error instanceof JournalError && error.code === "exists")) throw error;
 			record = await journal.load(operationId);
@@ -762,23 +630,7 @@ async function opReserve(ctx: Ctx): Promise<Record<string, unknown>> {
 			matches(record);
 		}
 	}
-	let reserved: Record<string, unknown>;
-	try {
-		reserved = await ompOk(ctx, [
-			"session",
-			"reserve",
-			sessionId,
-			"--operation",
-			operationId,
-			"--role",
-			"destination",
-			"--json",
-		]);
-	} catch (error) {
-		await abandonReserve(ctx, operationId, created, error);
-		throw error;
-	}
-	return { state: record.state, resumed: existing !== undefined, reservation: reserved.reservation ?? null };
+	return { state: record.state, resumed: existing !== undefined };
 }
 
 /** Declared byte total for the operation's incoming files, kept beside the stage directory for the transfer.put cap. */
@@ -843,7 +695,6 @@ async function opImportSession(ctx: Ctx): Promise<Record<string, unknown>> {
 	const { req } = ctx;
 	const operationId = reqOperationId(req);
 	const sessionId = reqSessionId(req);
-	const allowPrefixReplace = optionalBool(req, "allowPrefixReplace");
 	const record = await loadRecord(ctx, operationId);
 	if (record.sessionId !== sessionId) throw new HelperError("session-mismatch", "sessionId does not match the operation");
 	assertStateAtMost(record, "publishing");
@@ -852,43 +703,28 @@ async function opImportSession(ctx: Ctx): Promise<Record<string, unknown>> {
 	const archiveStat = await fs.lstat(archive).catch(() => undefined);
 	if (!archiveStat?.isFile()) throw new HelperError("archive-missing", "no staged archive for this operation");
 
-	await requireReservation(ctx, record);
 	await advanceTo(ctx.journal, operationId, "publishing", "import-session");
 	try {
-		const result = await ompOk(ctx, [
-			"session",
-			"unpack",
-			archive,
-			"--cwd",
-			cwd,
-			"--strict",
-			...(allowPrefixReplace ? ["--allow-prefix-replace"] : []),
-			"--operation",
-			operationId,
-			"--json",
-		]);
-		if (typeof result.sessionFile !== "string" || typeof result.mode !== "string") {
-			throw new HelperError("omp-bad-output", "unpack reply lacks sessionFile or mode");
-		}
-		if (result.id !== sessionId) throw new HelperError("session-mismatch", "unpacked session id differs from the operation");
 		const importFile = path.join(opDir(ctx, operationId), "import.json");
+		const attemptFile = path.join(opDir(ctx, operationId), "import-attempt.json");
 		const prior = await readJsonFile(importFile, MAX_ARRIVAL_BYTES).catch(() => undefined);
-		// A replay reports "replayed"; the first import's mode says whether a local copy pre-existed.
-		const origin =
-			result.mode === "replayed" && isObject(prior) && prior.sessionFile === result.sessionFile && typeof prior.mode === "string"
-				? prior.mode
-				: result.mode;
-		const stem = result.sessionFile.endsWith(".jsonl") ? result.sessionFile.slice(0, -".jsonl".length) : undefined;
-		const artifactsDir = stem !== undefined && (await fs.lstat(stem).then((s) => s.isDirectory(), () => false)) ? stem : null;
+		const attempted = (await readJsonFile(attemptFile, MAX_ARRIVAL_BYTES).catch(() => undefined)) !== undefined;
+		// Written before the files are placed: an attempt that placed them and died before import.json still counts as this operation's.
+		await writeJsonPrivate(attemptFile, { cwd, at: new Date().toISOString() });
+		const result = await unpackSession(archive, { cwd, layout: layoutOf(ctx.deps) });
+		if (result.id !== sessionId) throw new HelperError("session-mismatch", "unpacked session id differs from the operation");
+		// A repeat of this operation's own import finds an identical copy; those files are still this operation's.
+		const repeated = isObject(prior) ? prior.mode === "created" && prior.sessionFile === result.sessionFile : attempted;
+		const mode = result.mode === "identical" && repeated ? "created" : result.mode;
 		await writeJsonPrivate(importFile, {
 			sessionFile: result.sessionFile,
 			id: sessionId,
-			mode: origin,
+			mode,
 			lastMode: result.mode,
 			cwd,
-			artifactsDir,
+			artifactsDir: result.artifactsDir,
 		});
-		return { sessionFile: result.sessionFile, id: sessionId, mode: result.mode, state: "publishing" };
+		return { sessionFile: result.sessionFile, id: sessionId, mode, state: "publishing" };
 	} catch (error) {
 		await recordFailure(ctx, operationId, error);
 		throw error;
@@ -924,7 +760,7 @@ function checkPlan(plan: unknown, mode: "create" | "update", record: OperationRe
 		throw new ProjectSyncError("conflicts", "plan has unresolved conflicts", typed.conflicts.map((c) => c.path));
 	}
 	const bound = req.planDigest === undefined ? typed.digest : reqPattern(req, "planDigest", DIGEST_PATTERN);
-	if (bound !== record.planDigest) throw new HelperError("plan-mismatch", "plan is not the plan this operation reserved");
+	if (bound !== record.planDigest) throw new HelperError("plan-mismatch", "plan is not the plan this operation prepared");
 	return typed;
 }
 
@@ -1028,7 +864,6 @@ async function opPublishProject(ctx: Ctx): Promise<Record<string, unknown>> {
 	const staging = projectStagingOf(ctx, operationId);
 	const stagingStat = await fs.lstat(staging).catch(() => undefined);
 	if (!stagingStat?.isDirectory()) throw new HelperError("staging-missing", "no project staging directory; run stage-dir first");
-	await requireReservation(ctx, record);
 
 	const writeApplying = () =>
 		writeJsonPrivate(applyingFile, { mode, destRoot, planDigest: plan.digest, at: new Date().toISOString() });
@@ -1192,7 +1027,6 @@ async function opLaunch(ctx: Ctx): Promise<Record<string, unknown>> {
 		let spawnStarted = false;
 		try {
 			await advanceTo(journal, operationId, "destination-starting", "launch");
-			await ompOk(ctx, ["session", "release", record.sessionId, "--operation", operationId, "--json"]);
 			const ompBin = deps.resolveOmpBin();
 			await writeMarker("spawning");
 			spawnStarted = true;
@@ -1294,19 +1128,10 @@ async function opVerifyArrival(ctx: Ctx): Promise<Record<string, unknown>> {
 async function opStatus(ctx: Ctx): Promise<Record<string, unknown>> {
 	const operationId = reqOperationId(ctx.req);
 	const record = await ctx.journal.load(operationId);
-	if (!record) return { record: null, reservation: null, launch: null, launched: null };
-	let reservation: unknown = null;
-	let reservationError: string | undefined;
-	try {
-		reservation = (await ompOk(ctx, ["session", "reservation", record.sessionId, "--json"])).reservation ?? null;
-	} catch (error) {
-		reservationError = error instanceof HelperError ? error.code : "internal";
-	}
+	if (!record) return { record: null, launch: null, launched: null };
 	const marker = await readLaunchMarker(ctx, operationId).catch(() => undefined);
 	return {
 		record,
-		reservation,
-		...(reservationError !== undefined && { reservationError }),
 		launch: record.launch ?? null,
 		launched: marker?.phase === "spawned" ? { pid: marker.pid } : null,
 		launchFailed: marker?.phase === "failed",
@@ -1326,17 +1151,6 @@ async function opRestoreProject(ctx: Ctx): Promise<Record<string, unknown>> {
 	return { restored, conflicts, publishedMarkerFlagged: flagged };
 }
 
-/** A reservation held by `operationId` for a session whose operation record does not exist. */
-async function releaseOrphan(ctx: Ctx, operationId: string, sessionId: string): Promise<Record<string, unknown>> {
-	const held = (await ompOk(ctx, ["session", "reservation", sessionId, "--json"])).reservation;
-	let released = false;
-	if (isObject(held) && held.operationId === operationId && held.role === "destination") {
-		await ompOk(ctx, ["session", "release", sessionId, "--operation", operationId, "--json"]);
-		released = true;
-	}
-	return { state: "no-record", released };
-}
-
 interface ImportedRemoval {
 	removed: string[];
 	kept: boolean;
@@ -1346,7 +1160,8 @@ interface ImportedRemoval {
 /**
  * Removes the session journal and artifact directory this operation imported, never touching anything
  * else: only paths recorded in import.json, only when the import created them, and only when they
- * resolve directly inside the destination's session directory. A pre-existing or unknown copy is kept.
+ * resolve directly inside the session directory of the import's cwd. A pre-existing or unknown copy is kept.
+ * Image blobs are content-addressed and may be shared, so they stay; `omp gc` collects unreferenced ones.
  */
 async function removeImported(ctx: Ctx, record: OperationRecord): Promise<ImportedRemoval> {
 	const importFile = path.join(opDir(ctx, record.operationId), "import.json");
@@ -1361,9 +1176,7 @@ async function removeImported(ctx: Ctx, record: OperationRecord): Promise<Import
 		return { removed: [], kept: true, reason: "import-record-unreadable" };
 	}
 	if (imported.removed === true) return { removed: [], kept: false };
-	if (imported.mode !== "created") {
-		return { removed: [], kept: true, reason: imported.mode === "replaced" ? "replaced-existing-copy" : "pre-existing-copy-unknown" };
-	}
+	if (imported.mode !== "created") return { removed: [], kept: true, reason: "pre-existing-copy" };
 	const sessionFile = imported.sessionFile;
 	const stem = sessionFile.endsWith(".jsonl") ? sessionFile.slice(0, -".jsonl".length) : undefined;
 	if (
@@ -1374,27 +1187,15 @@ async function removeImported(ctx: Ctx, record: OperationRecord): Promise<Import
 	) {
 		return { removed: [], kept: true, reason: "unexpected-import-paths" };
 	}
-	const located = await ompOk(ctx, ["session", "locate", record.sessionId, "--cwd", imported.cwd, "--json"]);
-	if (typeof located.sessionDir !== "string") return { removed: [], kept: true, reason: "sessions-dir-unknown" };
-	const sessionDir = await fs.realpath(located.sessionDir).catch(() => undefined);
-	if (sessionDir === undefined) return { removed: [], kept: true, reason: "sessions-dir-unknown" };
-
-	const targets: { target: string; kind: "file" | "dir" }[] = [{ target: sessionFile, kind: "file" }];
-	if (imported.artifactsDir !== null) targets.push({ target: stem, kind: "dir" });
-	const present: string[] = [];
-	for (const { target, kind } of targets) {
-		const stat = await fs.lstat(target).catch(() => undefined);
-		if (!stat) continue;
-		const expected = kind === "file" ? stat.isFile() : stat.isDirectory();
-		const real = expected ? await fs.realpath(target).catch(() => undefined) : undefined;
-		if (!expected || real === undefined || path.dirname(real) !== sessionDir || path.basename(real) !== path.basename(target)) {
-			return { removed: [], kept: true, reason: "outside-sessions-dir" };
-		}
-		present.push(target);
+	let removed: string[];
+	try {
+		removed = await removePlacedSession(sessionFile, imported.artifactsDir === null ? null : stem, sessionDirFor(imported.cwd, layoutOf(ctx.deps)));
+	} catch (error) {
+		if (!(error instanceof SessionArchiveError)) throw error;
+		return { removed: [], kept: true, reason: "outside-sessions-dir" };
 	}
-	for (const target of present) await fs.rm(target, { recursive: true, force: true });
 	await writeJsonPrivate(importFile, { ...imported, removed: true, removedAt: new Date().toISOString() });
-	return { removed: present, kept: false };
+	return { removed, kept: false };
 }
 
 async function opRollback(ctx: Ctx): Promise<Record<string, unknown>> {
@@ -1403,10 +1204,7 @@ async function opRollback(ctx: Ctx): Promise<Record<string, unknown>> {
 	const sessionId = ctx.req.sessionId === undefined ? undefined : reqSessionId(ctx.req);
 	return journal.withOperationLock(operationId, async () => {
 		const record = await journal.load(operationId);
-		if (!record) {
-			if (sessionId === undefined) throw new HelperError("operation-not-found", `Operation ${operationId} not found`);
-			return releaseOrphan(ctx, operationId, sessionId);
-		}
+		if (!record) throw new HelperError("operation-not-found", `Operation ${operationId} not found`);
 		if (record.role !== "destination") throw new HelperError("bad-record", `Operation ${operationId} is not a destination record`);
 		if (sessionId !== undefined && record.sessionId !== sessionId) {
 			throw new HelperError("session-mismatch", "sessionId does not match the operation");
@@ -1426,7 +1224,6 @@ async function opRollback(ctx: Ctx): Promise<Record<string, unknown>> {
 			}
 		}
 		const imported = await removeImported(ctx, record);
-		await ompOk(ctx, ["session", "release", record.sessionId, "--operation", operationId, "--json"]);
 		if (record.state !== "aborting") await journal.transition(operationId, "aborting", "rollback");
 		await journal.transition(operationId, "rolled-back", "rollback");
 		return {
@@ -1439,7 +1236,7 @@ async function opRollback(ctx: Ctx): Promise<Record<string, unknown>> {
 	});
 }
 
-async function opRelease(ctx: Ctx): Promise<Record<string, unknown>> {
+async function opComplete(ctx: Ctx): Promise<Record<string, unknown>> {
 	const { journal } = ctx;
 	const operationId = reqOperationId(ctx.req);
 	return journal.withOperationLock(operationId, async () => {
@@ -1448,8 +1245,7 @@ async function opRelease(ctx: Ctx): Promise<Record<string, unknown>> {
 		if (record.state !== "destination-starting") {
 			throw new HelperError("bad-state", `Operation ${operationId} is ${record.state}; destination-starting is required`);
 		}
-		await ompOk(ctx, ["session", "release", record.sessionId, "--operation", operationId, "--json"]);
-		await journal.transition(operationId, "completed", "release");
+		await journal.transition(operationId, "completed", "complete");
 		return { state: "completed" };
 	});
 }
@@ -1502,7 +1298,7 @@ function locked(handler: Handler): Handler {
 const HANDLERS = new Map<string, Handler>([
 	["hello", opHello],
 	["inspect", opInspect],
-	["reserve", opReserve],
+	["prepare", opPrepare],
 	["stage-dir", opStageDir],
 	["stage-status", opStageStatus],
 	["import-session", locked(opImportSession)],
@@ -1513,7 +1309,7 @@ const HANDLERS = new Map<string, Handler>([
 	["status", opStatus],
 	["restore-project", locked(opRestoreProject)],
 	["rollback", locked(opRollback)],
-	["release", opRelease],
+	["complete", opComplete],
 	["cleanup", locked(opCleanup)],
 ]);
 
@@ -1527,6 +1323,7 @@ function failureReply(error: unknown, log: (line: string) => void): HelperReply 
 	if (error instanceof JournalError) {
 		return { ok: false, code: error.code === "not-found" ? "operation-not-found" : error.code, message: error.message };
 	}
+	if (error instanceof SessionArchiveError) return { ok: false, code: error.code, message: error.message };
 	const message = error instanceof Error ? error.message : String(error);
 	log(`internal error: ${error instanceof Error ? (error.stack ?? message) : message}`);
 	return { ok: false, code: "internal", message };

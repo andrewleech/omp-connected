@@ -40,7 +40,7 @@ const PART_LOCK_POLL_MS = 25;
 export const HELPER_OPS: readonly string[] = [
 	"hello",
 	"inspect",
-	"reserve",
+	"prepare",
 	"stage-dir",
 	"stage-status",
 	"import-session",
@@ -51,11 +51,11 @@ export const HELPER_OPS: readonly string[] = [
 	"verify-arrival",
 	"status",
 	"restore-project",
-	"release",
+	"complete",
 	"cleanup",
 ];
 /** Operations after which the staged data of an operation is gone or being redeclared. */
-const LEDGER_RESET_OPS: readonly string[] = ["stage-dir", "rollback", "release", "cleanup"];
+const LEDGER_RESET_OPS: readonly string[] = ["stage-dir", "rollback", "complete", "cleanup"];
 
 const MAX_STAGE_PATH_LENGTH = 4096;
 const MAX_STAGE_COMPONENT_LENGTH = 255;

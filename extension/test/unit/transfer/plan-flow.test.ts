@@ -15,6 +15,7 @@ import {
 	createTransferRpc,
 } from "../../../src/transfer/rpc.js";
 import { main, parsePlanRequest, parseRunRequest } from "../../../src/transfer/worker.js";
+import { sessionDirFor, sessionFileName } from "../../../src/transfer/session-archive.js";
 
 const SESSION_ID = "11111111-aaaa-bbbb-cccc-222222222222";
 const DEST = "user@worker-host";
@@ -38,6 +39,8 @@ let hubCalls: HubCall[];
 let rpc: TransferRpc;
 let requestFiles: unknown[];
 let detached: string[][];
+let srcEnv: NodeJS.ProcessEnv;
+let sessionFile: string;
 
 const config: TransferConfig = {
 	enabled: true,
@@ -55,8 +58,28 @@ beforeEach(async () => {
 	project = path.join(srcHome, "work", "proj");
 	await fs.mkdir(project, { recursive: true });
 	await fs.writeFile(path.join(project, "a.txt"), "alpha\n");
-	await fs.mkdir(path.join(srcHome, ".omp", "sessions"), { recursive: true });
-	await fs.writeFile(path.join(srcHome, ".omp", "sessions", "s.jsonl"), `${JSON.stringify({ type: "session", id: SESSION_ID })}\n`);
+	// A stock-layout session: title record, header, an entry and one nested history.
+	srcEnv = { ...process.env };
+	for (const key of ["PI_CONFIG_DIR", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "OMP_BIN"]) delete srcEnv[key];
+	srcEnv.HOME = srcHome;
+	srcEnv.XDG_STATE_HOME = path.join(root, "state");
+	const timestamp = "2026-03-04T05:06:07.890Z";
+	const sessionDir = sessionDirFor(project, { env: srcEnv, home: srcHome });
+	sessionFile = path.join(sessionDir, sessionFileName(timestamp, SESSION_ID));
+	const jsonl = (records: unknown[]): string => records.map((record) => `${JSON.stringify(record)}\n`).join("");
+	await fs.mkdir(path.join(sessionDir, sessionFileName(timestamp, SESSION_ID).slice(0, -".jsonl".length)), { recursive: true });
+	await fs.writeFile(
+		sessionFile,
+		jsonl([
+			{ type: "title", title: "My title" },
+			{ type: "session", version: 3, id: SESSION_ID, timestamp, cwd: project },
+			{ type: "message", id: "m1", text: "hello" },
+		]),
+	);
+	await fs.writeFile(
+		path.join(sessionFile.slice(0, -".jsonl".length), "child.jsonl"),
+		jsonl([{ type: "session", version: 3, id: "child-1", timestamp, cwd: project }]),
+	);
 	hubCalls = [];
 	requestFiles = [];
 	detached = [];
@@ -97,7 +120,7 @@ beforeEach(async () => {
 						gitDirty: null,
 						knownUsers: [],
 						stagingSameFilesystem: true,
-						session: { existsLocally: false, sessionFile: null, reservation: null },
+						session: { existsLocally: false, sessionFile: null },
 					},
 				});
 			}
@@ -111,7 +134,7 @@ beforeEach(async () => {
 		getAsyncJobSnapshot: () => null,
 		sessionManager: {
 			getSessionId: () => SESSION_ID,
-			getSessionFile: () => path.join(srcHome, ".omp", "sessions", "s.jsonl"),
+			getSessionFile: () => sessionFile,
 			getCwd: () => project,
 		},
 	} as unknown as TransferContext;
@@ -125,7 +148,7 @@ beforeEach(async () => {
 			const code = await main(
 				argv.slice(1),
 				{
-					env: { ...process.env, HOME: srcHome, XDG_STATE_HOME: path.join(root, "state"), OMP_BIN: path.join(root, "no-omp") },
+					env: srcEnv,
 					home: srcHome,
 					journalDir,
 					awaitRecovery: false,
@@ -181,6 +204,9 @@ test("a hub-shaped transfer.plan reaches the worker's plan path and returns the 
 	expect(result.preflight).toMatchObject({ destinationHostId: DEST, destinationProject: result.destinationPath, projectMode: "create" });
 	expect(result.planId).toMatch(/^[0-9a-f]{32}$/);
 	expect(typeof result.digest).toBe("string");
+	// The session is read from its stock-layout files; the owner (this process) is live, so the archive is only estimated.
+	expect(result.preflight).toMatchObject({ live: true, archiveEstimated: true, children: 1, blockers: [] });
+	expect((result.preflight.warnings as string[]).join(" ")).toContain("stays in place and stays resumable");
 
 	// The worker used the plan credential, at the extension's own hub URL, for hello and inspect only.
 	expect(hubCalls.map((call) => call.request.op)).toEqual(["hello", "inspect"]);
