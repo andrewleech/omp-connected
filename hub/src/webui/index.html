@@ -83,7 +83,13 @@ textarea { min-height: 7rem; resize: vertical; }
 .session-launcher.transfer-dialog { width: min(44rem, 94vw); }
 .transfer-dialog .transfer-body { flex: 1; min-height: 0; overflow-y: auto; padding: .8rem; }
 .transfer-dialog .transfer-actions { border-top: 1px solid #344453; flex-wrap: wrap; justify-content: flex-end; padding: .7rem .8rem; }
-.transfer-destinations { display: grid; gap: .4rem; }
+.transfer-form { border-bottom: 1px solid #344453; display: grid; gap: .6rem; padding: .8rem; }
+.transfer-form[hidden], .transfer-field[hidden], .transfer-home[hidden] { display: none; }
+.transfer-field { display: grid; gap: .3rem; min-width: 0; }
+.transfer-form select, .transfer-form input { font: inherit; min-width: 0; width: 100%; }
+.transfer-form input { background: #111920; border: 1px solid #3c4b59; border-radius: .4rem; color: inherit; padding: .5rem; }
+.transfer-form input:disabled { opacity: .55; }
+.transfer-home { color: #9fb0bf; overflow-wrap: anywhere; }
 .transfer-facts { display: grid; gap: .2rem .8rem; grid-template-columns: max-content minmax(0, 1fr); margin: 0 0 .8rem; }
 .transfer-facts dt { color: #9fb0bf; font-size: .8rem; }
 .transfer-facts dd { margin: 0; overflow-wrap: anywhere; }

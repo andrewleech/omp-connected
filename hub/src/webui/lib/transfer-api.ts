@@ -34,14 +34,15 @@ export const TRANSFER_RECOVER_ACTIONS = [
 ] as const;
 export type TransferRecoverAction = (typeof TRANSFER_RECOVER_ACTIONS)[number];
 
+/** A hub host that may receive the session. */
 export interface TransferDestination {
-  name: string;
   hostId: string;
-}
-
-export interface TransferDestinations {
-  enabled: boolean;
-  destinations: TransferDestination[];
+  label: string;
+  available: boolean;
+  /** Why an unavailable host cannot receive. */
+  reason?: string;
+  home?: string;
+  acceptIncoming: boolean;
 }
 
 export interface TransferCommand {
@@ -85,6 +86,8 @@ export interface CommitRequest {
   planDigest: string;
   projectMode: TransferProjectMode;
   acceptIncomplete: boolean;
+  /** Sent only when the user edited the path. */
+  destinationPath?: string;
 }
 
 export interface ProjectWarning {
@@ -130,6 +133,10 @@ export interface TransferPlanView {
   };
   sourceProject: string;
   destinationProject: string;
+  /** The destination project path the plan was made for. */
+  destinationPath: string;
+  /** Home directory on the destination host; empty when unknown. */
+  destinationHome: string;
   /** True when the destination project directory already exists. */
   destinationExists: boolean;
   sessionId: string;
@@ -313,6 +320,12 @@ export function parsePlanResult(raw: unknown): TransferPlanView {
     typeof pre.destinationExists === "boolean"
       ? pre.destinationExists
       : mode !== "create";
+  // The mapped or validated destination project path; the extension may
+  // report it beside the plan or in the preflight.
+  const destinationPath =
+    str(result.destinationPath) ||
+    str(pre.destinationPath) ||
+    str(pre.destinationProject);
   return {
     planId,
     digest,
@@ -342,7 +355,9 @@ export function parsePlanResult(raw: unknown): TransferPlanView {
         .map((warning) => warning.path),
     },
     sourceProject: str(pre.sourceProject),
-    destinationProject: str(pre.destinationProject),
+    destinationProject: str(pre.destinationProject) || destinationPath,
+    destinationPath,
+    destinationHome: str(result.destinationHome) || str(pre.destinationHome),
     destinationExists,
     sessionId: str(pre.sessionId),
     title: str(pre.title),
@@ -368,7 +383,7 @@ export type FetchLike = (
 ) => Promise<Response>;
 
 export interface TransferApi {
-  destinations(host: string, instance: string): Promise<TransferDestinations>;
+  destinations(host: string, instance: string): Promise<TransferDestination[]>;
   plan(
     host: string,
     instance: string,
@@ -443,18 +458,24 @@ export function createTransferApi(
   return {
     async destinations(host, instance) {
       const raw = await post(scoped(host, instance, "destinations"), {});
-      const body = isObject(raw) ? raw : {};
-      return {
-        enabled: body.enabled === true,
-        destinations: objects(body.destinations)
-          .filter(
-            (item) => typeof item.name === "string" && item.name.length > 0,
-          )
-          .map((item) => ({
-            name: str(item.name),
+      // The hub answers with the list itself; a wrapping object is accepted too.
+      const list = Array.isArray(raw)
+        ? raw
+        : isObject(raw)
+          ? raw.destinations
+          : [];
+      return objects(list)
+        .filter((item) => typeof item.hostId === "string" && item.hostId !== "")
+        .map(
+          (item): TransferDestination => ({
             hostId: str(item.hostId),
-          })),
-      };
+            label: str(item.label) || str(item.hostId),
+            available: item.available === true,
+            acceptIncoming: item.acceptIncoming === true,
+            ...(typeof item.reason === "string" ? { reason: item.reason } : {}),
+            ...(typeof item.home === "string" ? { home: item.home } : {}),
+          }),
+        );
     },
     async plan(host, instance, request) {
       return parsePlanResult(
@@ -476,6 +497,9 @@ export function createTransferApi(
         planDigest: request.planDigest,
         projectMode: request.projectMode,
         acceptIncomplete: request.acceptIncomplete,
+        ...(request.destinationPath === undefined
+          ? {}
+          : { destinationPath: request.destinationPath }),
       });
       const operationId = isObject(raw) ? str(raw.operationId) : "";
       if (!operationId)

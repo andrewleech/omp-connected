@@ -11,6 +11,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type AgentConn, AgentRegistry } from "@/server/agent-registry";
 import { allowsMutationOrigin } from "@/server/index";
+import { FILE_CHUNK_BYTES } from "@/server/session-rpc-routes";
+import { DEST_CACHE_MS } from "@/server/transfer-destinations";
+import { MAX_HELPER_REQUEST } from "@/server/transfer-relay";
 import {
   type TransferRoutesOptions,
   transferRoutes,
@@ -19,13 +22,19 @@ import { TransferStore, verifierOf } from "@/server/transfer-store";
 import {
   SESSION_TRANSFER_FEATURE,
   TRANSFER_ABANDON_AFTER_MS,
+  TRANSFER_DEST_FEATURE,
+  TRANSFER_PLAN_TOKEN_TTL_MS,
   TRANSFER_RETENTION_MS,
   TRANSFER_TOKEN_TTL_MS,
   type TransferCommitParams,
+  type TransferDestination,
+  type TransferPlanCredential,
   type TransferView,
 } from "@/server/types";
 
 const HOST = "user@hub-host";
+/** The destination host of the transfers; it has one agent, `dest-1`. */
+const DEST_HOST = "user@worker-host";
 const SESSIONS = `http://localhost/api/hosts/${HOST}/sessions`;
 const TRANSFERS = "http://localhost/api/transfers";
 const PUBLIC_ORIGIN = "https://hub-host.example";
@@ -64,6 +73,8 @@ interface Env {
   store: TransferStore;
   app: { handle(request: Request): Promise<Response> };
   calls: Call[];
+  /** What the destination host's agent received. */
+  destCalls: Call[];
   dir: string;
   clock: { now: number };
 }
@@ -87,17 +98,32 @@ const defaults: Handlers = {
       { instanceId: "inst-2", sessionId: "sess-2" },
     ],
   }),
-  "transfer.destinations": () => ({
-    enabled: true,
-    destinations: [{ name: "worker-a", hostId: "user@worker-host" }],
-  }),
-  "transfer.plan": () => ({
+  "transfer.plan": (params) => ({
     planId: "plan-1",
     digest: "digest-1",
     plan: { entries: [] },
     preflight: { ok: true },
+    destinationPath: params.destinationPath ?? "/home/user/project",
+    destinationHome: "/home/user",
   }),
   "transfer.commit": (params) => ({ operationId: operationIn(params).id }),
+};
+
+/** What a destination host's session answers unless a test says otherwise. */
+const destDefaults: Handlers = {
+  "transfer.dest.info": () => ({
+    home: "/home/user",
+    hostId: DEST_HOST,
+    acceptIncoming: true,
+    allowedRoots: ["~"],
+    hasHelper: true,
+  }),
+  "transfer.helper": (params) => ({ ok: true, echo: params.request }),
+  "transfer.put": (params) => ({
+    ok: true,
+    size:
+      Number(params.offset) + Buffer.from(String(params.data), "base64").length,
+  }),
 };
 
 /** The fake agents' connections by instance id, for tests that drop one. */
@@ -108,6 +134,7 @@ function registerAgent(
   handler: (method: string, params: Json) => unknown,
   features: string[],
   instanceId = "inst-1",
+  hostId = HOST,
 ): Call[] {
   const calls: Call[] = [];
   const conn: AgentConn = {
@@ -130,7 +157,7 @@ function registerAgent(
     close: () => {},
   };
   registry.register(
-    { hostId: HOST, instanceId, pid: 1, cwd: "/work", features },
+    { hostId, instanceId, pid: 1, cwd: "/work", features },
     conn,
   );
   connections.set(instanceId, conn);
@@ -140,6 +167,10 @@ function registerAgent(
 interface SetupOptions {
   features?: string[];
   routes?: TransferRoutesOptions;
+  /** Destination host handlers over `destDefaults`. */
+  dest?: Handlers;
+  /** Features of the destination agent; `null` registers none. */
+  destFeatures?: string[] | null;
 }
 
 function setup(over: Handlers = {}, options: SetupOptions = {}): Env {
@@ -156,9 +187,23 @@ function setup(over: Handlers = {}, options: SetupOptions = {}): Env {
     },
     options.features ?? ["session.v1", SESSION_TRANSFER_FEATURE],
   );
+  env.destCalls = [];
+  if (options.destFeatures !== null)
+    env.destCalls = registerAgent(
+      registry,
+      (method, params) => {
+        const handler = options.dest?.[method] ?? destDefaults[method];
+        if (!handler) throw new RpcFault(-32601, `unknown method '${method}'`);
+        return handler(params, env);
+      },
+      options.destFeatures ?? ["session.v1", TRANSFER_DEST_FEATURE],
+      "dest-1",
+      DEST_HOST,
+    );
   env.store = new TransferStore(dir, () => env.clock.now);
   env.app = transferRoutes(registry, env.store, {
     publicOrigin: PUBLIC_ORIGIN,
+    now: () => env.clock.now,
     ...options.routes,
   });
   return env;
@@ -185,7 +230,7 @@ function request(
 }
 
 const commitBody = {
-  destination: "worker-a",
+  destination: DEST_HOST,
   planId: "plan-1",
   planDigest: "digest-1",
   projectMode: "session-only",
@@ -237,7 +282,7 @@ describe("transfer-routes: forwarding and gates", () => {
     const env = setup({}, { features: ["session.v1"] });
     for (const [route, body] of [
       ["destinations", {}],
-      ["plan", { destination: "worker-a" }],
+      ["plan", { destination: DEST_HOST }],
       ["commit", commitBody],
     ] as const) {
       const response = await sessionPost(env, route, body);
@@ -251,11 +296,11 @@ describe("transfer-routes: forwarding and gates", () => {
   test("404 for a session that is not connected and 400 for a bad instance id", async () => {
     const env = setup();
     expect(
-      (await sessionPost(env, "plan", { destination: "worker-a" }, "other"))
+      (await sessionPost(env, "plan", { destination: DEST_HOST }, "other"))
         .status,
     ).toBe(404);
     expect(
-      (await sessionPost(env, "plan", { destination: "worker-a" }, "in.st"))
+      (await sessionPost(env, "plan", { destination: DEST_HOST }, "in.st"))
         .status,
     ).toBe(400);
   });
@@ -265,13 +310,11 @@ describe("transfer-routes: forwarding and gates", () => {
       throw new RpcFault(-32003, "control access required");
     };
     const env = setup({
-      "transfer.destinations": forbid,
       "transfer.plan": forbid,
       "transfer.commit": forbid,
     });
-    expect((await sessionPost(env, "destinations")).status).toBe(403);
     expect(
-      (await sessionPost(env, "plan", { destination: "worker-a" })).status,
+      (await sessionPost(env, "plan", { destination: DEST_HOST })).status,
     ).toBe(403);
     const commit = await sessionPost(env, "commit", commitBody);
     expect(commit.status).toBe(403);
@@ -279,28 +322,35 @@ describe("transfer-routes: forwarding and gates", () => {
     expect(env.store.list()).toEqual([]);
   });
 
-  test("destinations and plan forward their parameters and relay the result", async () => {
+  test("plan forwards the destination fields and a plan credential, and relays the result", async () => {
     const env = setup();
-    const destinations = await sessionPost(env, "destinations");
-    expect(await json(destinations)).toEqual({
-      enabled: true,
-      destinations: [{ name: "worker-a", hostId: "user@worker-host" }],
-    });
     const plan = await sessionPost(env, "plan", {
-      destination: "worker-a",
+      destination: DEST_HOST,
       projectMode: "update",
-      destinationPath: "/home/user/project",
+      destinationPath: "~/project",
     });
     expect(plan.status).toBe(200);
-    expect((await json(plan)).planId).toBe("plan-1");
+    expect(await json(plan)).toEqual({
+      planId: "plan-1",
+      digest: "digest-1",
+      plan: { entries: [] },
+      preflight: { ok: true },
+      destinationPath: "~/project",
+      destinationHome: "/home/user",
+    });
     expect(env.calls).toEqual([
-      { method: "transfer.destinations", params: {} },
       {
         method: "transfer.plan",
         params: {
-          destination: "worker-a",
+          destination: DEST_HOST,
           projectMode: "update",
-          destinationPath: "/home/user/project",
+          destinationPath: "~/project",
+          planCredential: {
+            id: expect.stringMatching(/^plan-/),
+            token: expect.any(String),
+            expiresAt: START + TRANSFER_PLAN_TOKEN_TTL_MS,
+            hubUrl: PUBLIC_ORIGIN,
+          },
         },
       },
     ]);
@@ -310,15 +360,19 @@ describe("transfer-routes: forwarding and gates", () => {
     const env = setup();
     for (const body of [
       {},
-      { destination: "../etc" },
-      { destination: "worker-a", projectMode: "overwrite" },
-      { destination: "worker-a", destinationPath: "bad\u0000path" },
+      { destination: "a b" },
+      { destination: DEST_HOST, projectMode: "overwrite" },
+      { destination: DEST_HOST, destinationPath: "bad\u0000path" },
+      { destination: DEST_HOST, destinationPath: "relative/path" },
+      { destination: DEST_HOST, destinationPath: "~other/path" },
+      { destination: DEST_HOST, destinationPath: 7 },
     ])
       expect((await sessionPost(env, "plan", body)).status).toBe(400);
     for (const body of [
       { ...commitBody, planId: "" },
       { ...commitBody, projectMode: "x" },
       { ...commitBody, destination: "a b" },
+      { ...commitBody, destinationPath: "relative/path" },
       { ...commitBody, acceptIncomplete: "yes" },
     ])
       expect((await sessionPost(env, "commit", body)).status).toBe(400);
@@ -332,7 +386,7 @@ describe("transfer-routes: forwarding and gates", () => {
       { routes: { planTimeoutMs: 20, commitTimeoutMs: 20 } },
     );
     expect(
-      (await sessionPost(env, "plan", { destination: "worker-a" })).status,
+      (await sessionPost(env, "plan", { destination: DEST_HOST })).status,
     ).toBe(504);
     expect((await sessionPost(env, "commit", commitBody)).status).toBe(504);
   });
@@ -360,6 +414,7 @@ describe("transfer-routes: commit", () => {
     const env = setup();
     const response = await sessionPost(env, "commit", {
       ...commitBody,
+      destinationPath: "~/project",
       acceptIncomplete: true,
     });
     expect(response.status).toBe(200);
@@ -371,6 +426,8 @@ describe("transfer-routes: commit", () => {
     expect(call?.params).toEqual({
       planId: "plan-1",
       planDigest: "digest-1",
+      destination: DEST_HOST,
+      destinationPath: "~/project",
       projectMode: "session-only",
       acceptIncomplete: true,
       operation: {
@@ -391,7 +448,7 @@ describe("transfer-routes: commit", () => {
       sessionId: "sess-1",
       host: HOST,
       instance: "inst-1",
-      destination: "worker-a",
+      destination: DEST_HOST,
       state: "prepared",
       lastConfirmedState: "prepared",
       planDigest: "digest-1",
@@ -977,23 +1034,26 @@ describe("transfer-routes: commands", () => {
     "rollback-source",
     "restore-project",
     "cleanup",
-  ])("recover accepts the %s action and queues it for the worker", async (action) => {
-    const env = setup();
-    const started = await start(env);
-    await event(env, started, { state: "source-stopping" });
-    const response = await post(env, started.id, "recover", { action });
-    expect(response.status).toBe(200);
-    expect(
-      await json(
-        await worker(env, started.id, "commands", {
-          method: "GET",
-          bearer: started.token,
-        }),
-      ),
-    ).toEqual({
-      commands: [{ seq: 1, type: "recover", payload: { action } }],
-    });
-  });
+  ])(
+    "recover accepts the %s action and queues it for the worker",
+    async (action) => {
+      const env = setup();
+      const started = await start(env);
+      await event(env, started, { state: "source-stopping" });
+      const response = await post(env, started.id, "recover", { action });
+      expect(response.status).toBe(200);
+      expect(
+        await json(
+          await worker(env, started.id, "commands", {
+            method: "GET",
+            bearer: started.token,
+          }),
+        ),
+      ).toEqual({
+        commands: [{ seq: 1, type: "recover", payload: { action } }],
+      });
+    },
+  );
 
   test("cancel on a terminal operation answers 409", async () => {
     const env = setup();
@@ -1421,5 +1481,1346 @@ describe("TransferStore retention", () => {
     const fresh = await start(env);
     expect(savedIds(env)).toEqual([stuck.id, rolledBack.id, fresh.id]);
     expect(env.store.list().map((t) => t.id)).toEqual(savedIds(env));
+  });
+});
+
+/** Registers another host's agent; `handlers` answer its requests. */
+function addHost(
+  env: Env,
+  hostId: string,
+  handlers: Handlers,
+  features: string[],
+  instanceId = "agent-1",
+): Call[] {
+  return registerAgent(
+    env.registry,
+    (method, params) => {
+      const handler = handlers[method];
+      if (!handler) throw new RpcFault(-32601, `unknown method '${method}'`);
+      return handler(params, env);
+    },
+    features,
+    instanceId,
+    hostId,
+  );
+}
+
+function infoOf(
+  hostId: string,
+  fields: Partial<Record<string, unknown>> = {},
+): MethodHandler {
+  return () => ({
+    home: `/home/${hostId}`,
+    hostId,
+    acceptIncoming: true,
+    allowedRoots: ["~"],
+    hasHelper: true,
+    ...fields,
+  });
+}
+
+async function destinationsOf(env: Env): Promise<TransferDestination[]> {
+  const response = await sessionPost(env, "destinations");
+  expect(response.status).toBe(200);
+  return (await response.json()) as TransferDestination[];
+}
+
+function destCallsOf(env: Env, method: string): Call[] {
+  return env.destCalls.filter((c) => c.method === method);
+}
+
+const hang = () => new Promise(() => {});
+const DEST_FEATURES = ["session.v1", TRANSFER_DEST_FEATURE];
+
+describe("transfer-routes: hub-computed destinations", () => {
+  test("lists the live hosts except the source and says why a host cannot receive", async () => {
+    const env = setup({}, { routes: { destinationInfoTimeoutMs: 20 } });
+    addHost(env, "user@host-b", {}, ["session.v1"]);
+    addHost(
+      env,
+      "user@host-c",
+      {
+        "transfer.dest.info": infoOf("user@host-c", { acceptIncoming: false }),
+      },
+      DEST_FEATURES,
+    );
+    addHost(
+      env,
+      "user@host-d",
+      { "transfer.dest.info": infoOf("user@host-d", { hasHelper: false }) },
+      DEST_FEATURES,
+    );
+    addHost(
+      env,
+      "user@host-e",
+      {
+        "transfer.dest.info": () => {
+          throw new RpcFault(-32004, "boom");
+        },
+      },
+      DEST_FEATURES,
+    );
+    addHost(env, "user@host-f", { "transfer.dest.info": hang }, DEST_FEATURES);
+    addHost(
+      env,
+      "user@host-g",
+      { "transfer.dest.info": () => ({}) },
+      DEST_FEATURES,
+    );
+
+    const list = await destinationsOf(env);
+    expect(list).toEqual([
+      {
+        hostId: "user@host-b",
+        label: "user@host-b",
+        available: false,
+        reason: expect.stringContaining(TRANSFER_DEST_FEATURE),
+        acceptIncoming: false,
+      },
+      {
+        hostId: "user@host-c",
+        label: "user@host-c",
+        available: false,
+        reason: "incoming transfers are disabled on this host",
+        acceptIncoming: false,
+      },
+      {
+        hostId: "user@host-d",
+        label: "user@host-d",
+        available: false,
+        reason: expect.stringContaining("ompc-transfer-helper"),
+        acceptIncoming: true,
+      },
+      {
+        hostId: "user@host-e",
+        label: "user@host-e",
+        available: false,
+        reason: "the destination query failed on this host",
+        acceptIncoming: false,
+      },
+      {
+        hostId: "user@host-f",
+        label: "user@host-f",
+        available: false,
+        reason: expect.stringContaining("did not answer"),
+        acceptIncoming: false,
+      },
+      {
+        hostId: "user@host-g",
+        label: "user@host-g",
+        available: false,
+        reason: expect.stringContaining("invalid"),
+        acceptIncoming: false,
+      },
+      {
+        hostId: DEST_HOST,
+        label: DEST_HOST,
+        available: true,
+        home: "/home/user",
+        acceptIncoming: true,
+      },
+    ]);
+    // The hub answered; the source session was not asked.
+    expect(env.calls).toEqual([]);
+  });
+
+  test("a host with no other live host gives an empty list", async () => {
+    const env = setup({}, { destFeatures: null });
+    expect(await destinationsOf(env)).toEqual([]);
+  });
+
+  test("asks only a session that advertises the feature, and caches for 30 seconds", async () => {
+    const env = setup();
+    // Registered after the destination agent; it must never be asked.
+    const plain = addHost(env, DEST_HOST, {}, ["session.v1"], "plain-1");
+    await destinationsOf(env);
+    await destinationsOf(env);
+    expect(destCallsOf(env, "transfer.dest.info")).toHaveLength(1);
+    expect(plain).toEqual([]);
+    env.clock.now += DEST_CACHE_MS - 1;
+    await destinationsOf(env);
+    expect(destCallsOf(env, "transfer.dest.info")).toHaveLength(1);
+    env.clock.now += 1;
+    await destinationsOf(env);
+    expect(destCallsOf(env, "transfer.dest.info")).toHaveLength(2);
+  });
+
+  test("a failed query is cached for the same period", async () => {
+    let healthy = false;
+    const env = setup(
+      {},
+      {
+        dest: {
+          "transfer.dest.info": () => {
+            if (!healthy) throw new RpcFault(-32004, "not ready");
+            return {
+              home: "/home/user",
+              hostId: DEST_HOST,
+              acceptIncoming: true,
+              allowedRoots: ["~"],
+              hasHelper: true,
+            };
+          },
+        },
+      },
+    );
+    expect((await destinationsOf(env))[0]?.available).toBe(false);
+    healthy = true;
+    expect((await destinationsOf(env))[0]?.available).toBe(false);
+    expect(destCallsOf(env, "transfer.dest.info")).toHaveLength(1);
+    env.clock.now += DEST_CACHE_MS;
+    expect((await destinationsOf(env))[0]?.available).toBe(true);
+  });
+
+  test("the route keeps the source session gate and the rate limit", async () => {
+    const gated = setup({}, { features: ["session.v1"] });
+    expect((await sessionPost(gated, "destinations")).status).toBe(501);
+    expect(
+      (await sessionPost(setup(), "destinations", {}, "other")).status,
+    ).toBe(404);
+    const env = setup();
+    for (let i = 0; i < 20; i++)
+      expect((await sessionPost(env, "destinations")).status).toBe(200);
+    expect((await sessionPost(env, "destinations")).status).toBe(429);
+  });
+});
+
+describe("transfer-routes: destination checks", () => {
+  test("plan and commit refuse the source host and offline destinations", async () => {
+    const env = setup();
+    addHost(env, "user@host-b", {}, ["session.v1"]);
+    for (const route of ["plan", "commit"] as const) {
+      const body =
+        route === "plan"
+          ? { destination: HOST }
+          : { ...commitBody, destination: HOST };
+      expect((await sessionPost(env, route, body)).status).toBe(400);
+      for (const destination of ["user@nowhere", "user@host-b"]) {
+        const response = await sessionPost(env, route, {
+          ...commitBody,
+          destination,
+        });
+        expect(response.status).toBe(503);
+        expect((await json(response)).code).toBe("destination-offline");
+      }
+    }
+    expect(env.calls).toEqual([]);
+    expect(env.store.list()).toEqual([]);
+  });
+
+  test("a plan failure never repeats the plan credential", async () => {
+    const env = setup({
+      "transfer.plan": (params) => {
+        const { token } = params.planCredential as TransferPlanCredential;
+        throw new RpcFault(-32004, `rejected credential ${token}`);
+      },
+    });
+    const response = await sessionPost(env, "plan", { destination: DEST_HOST });
+    const body = await json(response);
+    const credential = env.calls[0]?.params
+      .planCredential as TransferPlanCredential;
+    expect(response.status).toBe(400);
+    expect(body.error).toBe("rejected credential [redacted]");
+    expect(JSON.stringify(body)).not.toContain(credential.token);
+  });
+});
+
+function relayPost(
+  env: Env,
+  id: string,
+  route: "helper",
+  body: unknown,
+  bearer?: string,
+) {
+  return env.app.handle(
+    request(`${TRANSFERS}/${id}/worker/${route}`, "POST", body, bearer),
+  );
+}
+
+function putChunk(
+  env: Env,
+  id: string,
+  bearer: string | undefined,
+  query: Record<string, string>,
+  body: Uint8Array | string = "",
+) {
+  const qs = new URLSearchParams(query).toString();
+  return env.app.handle(
+    new Request(`${TRANSFERS}/${id}/worker/put?${qs}`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/octet-stream",
+        ...(bearer === undefined ? {} : { authorization: `Bearer ${bearer}` }),
+      },
+      body: body as BodyInit,
+    }),
+  );
+}
+
+/** Drops the destination's only agent, so the host has none connected. */
+function dropDestination(env: Env) {
+  env.registry.unregister(
+    `${DEST_HOST}:dest-1`,
+    connections.get("dest-1") as AgentConn,
+  );
+}
+
+describe("transfer-routes: helper relay", () => {
+  test("relays the request to the destination and returns its reply", async () => {
+    const env = setup();
+    const started = await start(env);
+    const request = {
+      protocol: 1,
+      op: "stage-dir",
+      totalBytes: 5,
+      operationId: started.id,
+    };
+    const response = await relayPost(
+      env,
+      started.id,
+      "helper",
+      { request },
+      started.token,
+    );
+    expect(response.status).toBe(200);
+    expect(await json(response)).toEqual({
+      reply: { ok: true, echo: request },
+    });
+    expect(destCallsOf(env, "transfer.helper")).toEqual([
+      { method: "transfer.helper", params: { request } },
+    ]);
+    expect(env.calls.map((c) => c.method)).not.toContain("transfer.helper");
+  });
+
+  test("needs the operation's Bearer token", async () => {
+    const env = setup();
+    const started = await start(env);
+    const body = { request: { op: "hello" } };
+    const missing = await relayPost(env, started.id, "helper", body);
+    expect(missing.status).toBe(401);
+    expect(missing.headers.get("www-authenticate")).toContain("Bearer");
+    const wrong = await relayPost(env, started.id, "helper", body, "nope");
+    expect((await json(wrong)).code).toBe("token-invalid");
+    expect(
+      (await relayPost(env, "missing", "helper", body, started.token)).status,
+    ).toBe(404);
+    env.clock.now += TRANSFER_TOKEN_TTL_MS;
+    const expired = await relayPost(
+      env,
+      started.id,
+      "helper",
+      body,
+      started.token,
+    );
+    expect(expired.status).toBe(401);
+    expect((await json(expired)).code).toBe("token-expired");
+    expect(destCallsOf(env, "transfer.helper")).toEqual([]);
+  });
+
+  test("rejects malformed requests and unknown operations", async () => {
+    const env = setup();
+    const started = await start(env);
+    for (const body of [
+      {},
+      { request: "hello" },
+      { request: ["hello"] },
+      { request: {} },
+      { request: { op: "rm-rf" } },
+      { request: { op: "hello" }, destination: 7 },
+    ])
+      expect(
+        (await relayPost(env, started.id, "helper", body, started.token))
+          .status,
+      ).toBe(400);
+    expect(destCallsOf(env, "transfer.helper")).toEqual([]);
+  });
+
+  test("only the operation's bound destination is reachable", async () => {
+    const env = setup();
+    const started = await start(env);
+    const other = await relayPost(
+      env,
+      started.id,
+      "helper",
+      { request: { op: "hello" }, destination: "user@elsewhere" },
+      started.token,
+    );
+    expect(other.status).toBe(403);
+    expect((await json(other)).code).toBe("destination-mismatch");
+    const same = await relayPost(
+      env,
+      started.id,
+      "helper",
+      { request: { op: "hello" }, destination: DEST_HOST },
+      started.token,
+    );
+    expect(same.status).toBe(200);
+    expect(destCallsOf(env, "transfer.helper")).toHaveLength(1);
+  });
+
+  test("answers 503 destination-offline without a live agent that accepts transfers", async () => {
+    const body = { request: { op: "hello" } };
+    const env = setup();
+    const started = await start(env);
+    dropDestination(env);
+    const offline = await relayPost(
+      env,
+      started.id,
+      "helper",
+      body,
+      started.token,
+    );
+    expect(offline.status).toBe(503);
+    expect((await json(offline)).code).toBe("destination-offline");
+
+    const plain = setup();
+    const plainStarted = await start(plain);
+    addHost(plain, DEST_HOST, {}, ["session.v1"], "plain-1");
+    dropDestination(plain);
+    const noFeature = await relayPost(
+      plain,
+      plainStarted.id,
+      "helper",
+      body,
+      plainStarted.token,
+    );
+    expect(noFeature.status).toBe(503);
+  });
+
+  test("answers 504 destination-timeout when the host does not reply", async () => {
+    const env = setup(
+      {},
+      { dest: { "transfer.helper": hang }, routes: { helperTimeoutMs: 20 } },
+    );
+    const started = await start(env);
+    const response = await relayPost(
+      env,
+      started.id,
+      "helper",
+      { request: { op: "hello" } },
+      started.token,
+    );
+    expect(response.status).toBe(504);
+    expect((await json(response)).code).toBe("destination-timeout");
+  });
+
+  test("maps an extension error and removes the worker token from its message", async () => {
+    const secret = { token: "" };
+    const env = setup(
+      {},
+      {
+        dest: {
+          "transfer.helper": () => {
+            throw new RpcFault(-32004, `bad request from ${secret.token}`);
+          },
+        },
+      },
+    );
+    const started = await start(env);
+    secret.token = started.token;
+    const response = await relayPost(
+      env,
+      started.id,
+      "helper",
+      { request: { op: "hello" } },
+      started.token,
+    );
+    expect(response.status).toBe(400);
+    expect(await json(response)).toEqual({
+      error: "bad request from [redacted]",
+      code: "destination-error",
+    });
+  });
+
+  test("serves recovery after a terminal state but not once the worker finished", async () => {
+    const env = setup();
+    const started = await start(env);
+    await event(env, started, { state: "rolled-back" });
+    const body = { request: { op: "cleanup", operationId: started.id } };
+    expect(
+      (await relayPost(env, started.id, "helper", body, started.token)).status,
+    ).toBe(200);
+    await worker(env, started.id, "finish", { bearer: started.token });
+    const finished = await relayPost(
+      env,
+      started.id,
+      "helper",
+      body,
+      started.token,
+    );
+    expect(finished.status).toBe(409);
+    expect((await json(finished)).code).toBe("finished");
+  });
+});
+
+describe("transfer-routes: plan credential", () => {
+  async function planned() {
+    const env = setup();
+    expect(
+      (await sessionPost(env, "plan", { destination: DEST_HOST })).status,
+    ).toBe(200);
+    const credential = env.calls[0]?.params
+      .planCredential as TransferPlanCredential;
+    return { env, credential };
+  }
+
+  test("relays hello and inspect to the plan's destination", async () => {
+    const { env, credential } = await planned();
+    for (const op of ["hello", "inspect"]) {
+      const response = await relayPost(
+        env,
+        credential.id,
+        "helper",
+        { request: { op } },
+        credential.token,
+      );
+      expect(response.status).toBe(200);
+    }
+    expect(
+      destCallsOf(env, "transfer.helper").map(
+        (c) => (c.params.request as Json).op,
+      ),
+    ).toEqual(["hello", "inspect"]);
+  });
+
+  test("refuses every other helper operation and all puts", async () => {
+    const { env, credential } = await planned();
+    const refused = await relayPost(
+      env,
+      credential.id,
+      "helper",
+      { request: { op: "stage-dir" } },
+      credential.token,
+    );
+    expect(refused.status).toBe(403);
+    expect((await json(refused)).code).toBe("op-not-allowed");
+    const put = await putChunk(
+      env,
+      credential.id,
+      credential.token,
+      { stagePath: "a", offset: "0" },
+      "x",
+    );
+    expect(put.status).toBe(403);
+    expect((await json(put)).code).toBe("plan-credential");
+    expect(
+      env.destCalls.filter((c) => c.method !== "transfer.dest.info"),
+    ).toEqual([]);
+  });
+
+  test("is bound to its destination and its token, and expires after five minutes", async () => {
+    const { env, credential } = await planned();
+    const body = { request: { op: "hello" } };
+    const foreign = await relayPost(
+      env,
+      credential.id,
+      "helper",
+      { ...body, destination: "user@elsewhere" },
+      credential.token,
+    );
+    expect(foreign.status).toBe(403);
+    const wrong = await relayPost(env, credential.id, "helper", body, "nope");
+    expect((await json(wrong)).code).toBe("token-invalid");
+    const unknown = await relayPost(
+      env,
+      "plan-unknown",
+      "helper",
+      body,
+      credential.token,
+    );
+    expect((await json(unknown)).code).toBe("token-invalid");
+
+    env.clock.now = credential.expiresAt - 1;
+    expect(
+      (await relayPost(env, credential.id, "helper", body, credential.token))
+        .status,
+    ).toBe(200);
+    env.clock.now = credential.expiresAt;
+    const expired = await relayPost(
+      env,
+      credential.id,
+      "helper",
+      body,
+      credential.token,
+    );
+    expect(expired.status).toBe(401);
+    expect((await json(expired)).code).toBe("token-expired");
+  });
+
+  test("does not open the operation routes", async () => {
+    const { env, credential } = await planned();
+    const response = await worker(env, credential.id, "events", {
+      body: { state: "staged" },
+      bearer: credential.token,
+    });
+    expect(response.status).toBe(404);
+  });
+});
+
+describe("transfer-routes: put relay", () => {
+  const base = { stagePath: "project/src/a.ts", offset: "0" };
+
+  test("forwards the chunk with its offset, final flag and digest", async () => {
+    const env = setup();
+    const started = await start(env);
+    const first = await putChunk(env, started.id, started.token, base, "hello");
+    expect(first.status).toBe(200);
+    expect(await json(first)).toEqual({ ok: true, size: 5 });
+    const sha256 = "a".repeat(64);
+    const last = await putChunk(
+      env,
+      started.id,
+      started.token,
+      { stagePath: base.stagePath, offset: "5", final: "1", sha256 },
+      "!",
+    );
+    expect(await json(last)).toEqual({ ok: true, size: 6 });
+    expect(destCallsOf(env, "transfer.put").map((c) => c.params)).toEqual([
+      {
+        operationId: started.id,
+        stagePath: base.stagePath,
+        offset: 0,
+        data: Buffer.from("hello").toString("base64"),
+        final: false,
+      },
+      {
+        operationId: started.id,
+        stagePath: base.stagePath,
+        offset: 5,
+        data: Buffer.from("!").toString("base64"),
+        final: true,
+        sha256,
+      },
+    ]);
+  });
+
+  test("forwards a file mode to the destination and omits it when absent", async () => {
+    const env = setup();
+    const started = await start(env);
+    for (const mode of ["0", "420", "493", "511"]) {
+      const response = await putChunk(
+        env,
+        started.id,
+        started.token,
+        { ...base, mode },
+        "x",
+      );
+      expect(response.status).toBe(200);
+    }
+    await putChunk(env, started.id, started.token, base, "x");
+    const puts = destCallsOf(env, "transfer.put").map((c) => c.params);
+    expect(puts.map((p) => p.mode)).toEqual([0, 420, 493, 511, undefined]);
+    expect(puts[4]).not.toHaveProperty("mode");
+    expect(puts[1]).toEqual({
+      operationId: started.id,
+      stagePath: base.stagePath,
+      offset: 0,
+      data: Buffer.from("x").toString("base64"),
+      final: false,
+      mode: 420,
+    });
+  });
+
+  test("accepts an empty chunk and a chunk of exactly the maximum size", async () => {
+    const env = setup();
+    const started = await start(env);
+    expect((await putChunk(env, started.id, started.token, base)).status).toBe(
+      200,
+    );
+    expect(destCallsOf(env, "transfer.put")[0]?.params.data).toBe("");
+    const full = new Uint8Array(FILE_CHUNK_BYTES);
+    expect(
+      (
+        await putChunk(
+          env,
+          started.id,
+          started.token,
+          { ...base, stagePath: "big" },
+          full,
+        )
+      ).status,
+    ).toBe(200);
+  });
+
+  test("rejects an oversized chunk before forwarding it", async () => {
+    const env = setup();
+    const started = await start(env);
+    const response = await putChunk(
+      env,
+      started.id,
+      started.token,
+      base,
+      new Uint8Array(FILE_CHUNK_BYTES + 1),
+    );
+    expect(response.status).toBe(413);
+    expect((await json(response)).code).toBe("chunk-too-large");
+    expect(destCallsOf(env, "transfer.put")).toEqual([]);
+  });
+
+  test.each([
+    ["a missing stagePath", { offset: "0" }],
+    ["a parent segment", { stagePath: "../x", offset: "0" }],
+    ["an inner parent segment", { stagePath: "a/../b", offset: "0" }],
+    ["an absolute path", { stagePath: "/abs", offset: "0" }],
+    ["an empty segment", { stagePath: "a//b", offset: "0" }],
+    ["a backslash", { stagePath: "a\\b", offset: "0" }],
+    ["a control character", { stagePath: "a\u0001b", offset: "0" }],
+    ["a missing offset", { stagePath: "a" }],
+    ["a negative offset", { stagePath: "a", offset: "-1" }],
+    ["a fractional offset", { stagePath: "a", offset: "1.5" }],
+    ["a bad final flag", { stagePath: "a", offset: "0", final: "2" }],
+    ["a bad digest", { stagePath: "a", offset: "0", sha256: "xyz" }],
+    ["a mode above 511", { stagePath: "a", offset: "0", mode: "512" }],
+    ["a non-numeric mode", { stagePath: "a", offset: "0", mode: "abc" }],
+    ["a negative mode", { stagePath: "a", offset: "0", mode: "-1" }],
+    ["a fractional mode", { stagePath: "a", offset: "0", mode: "1.5" }],
+  ])("rejects %s", async (_, query) => {
+    const env = setup();
+    const started = await start(env);
+    const response = await putChunk(env, started.id, started.token, query, "x");
+    expect(response.status).toBe(400);
+    expect(destCallsOf(env, "transfer.put")).toEqual([]);
+  });
+
+  test("needs the operation's Bearer token and its bound destination", async () => {
+    const env = setup();
+    const started = await start(env);
+    expect((await putChunk(env, started.id, undefined, base, "x")).status).toBe(
+      401,
+    );
+    expect((await putChunk(env, started.id, "nope", base, "x")).status).toBe(
+      401,
+    );
+    expect(
+      (await putChunk(env, "missing", started.token, base, "x")).status,
+    ).toBe(404);
+    const foreign = await putChunk(
+      env,
+      started.id,
+      started.token,
+      { ...base, destination: "user@elsewhere" },
+      "x",
+    );
+    expect(foreign.status).toBe(403);
+    expect((await json(foreign)).code).toBe("destination-mismatch");
+    expect(destCallsOf(env, "transfer.put")).toEqual([]);
+  });
+
+  test("allows one chunk in flight per operation", async () => {
+    const entered = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    const env = setup(
+      {},
+      {
+        dest: {
+          "transfer.put": async () => {
+            entered.resolve();
+            await gate.promise;
+            return { ok: true, size: 1 };
+          },
+        },
+      },
+    );
+    const started = await start(env);
+    const first = putChunk(env, started.id, started.token, base, "x");
+    await entered.promise;
+    const second = await putChunk(
+      env,
+      started.id,
+      started.token,
+      { ...base, stagePath: "b" },
+      "y",
+    );
+    expect(second.status).toBe(429);
+    expect(second.headers.get("retry-after")).toBe("1");
+    expect((await json(second)).code).toBe("put-in-flight");
+    gate.resolve();
+    expect((await first).status).toBe(200);
+    expect(
+      (
+        await putChunk(
+          env,
+          started.id,
+          started.token,
+          { ...base, stagePath: "b" },
+          "y",
+        )
+      ).status,
+    ).toBe(200);
+    expect(destCallsOf(env, "transfer.put")).toHaveLength(2);
+  });
+
+  test("caps the bytes staged per operation without counting a repeated chunk twice", async () => {
+    const env = setup({}, { routes: { maxOperationBytes: 10 } });
+    const started = await start(env);
+    const put = (stagePath: string, offset: number, body: string) =>
+      putChunk(
+        env,
+        started.id,
+        started.token,
+        { stagePath, offset: String(offset) },
+        body,
+      );
+    expect((await put("a", 0, "abcdef")).status).toBe(200);
+    const over = await put("b", 0, "abcdef");
+    expect(over.status).toBe(413);
+    expect((await json(over)).code).toBe("operation-byte-cap");
+    expect((await put("a", 0, "abcdef")).status).toBe(200);
+    expect((await put("a", 6, "wxyz")).status).toBe(200);
+    expect((await put("a", 10, "!")).status).toBe(413);
+    expect(destCallsOf(env, "transfer.put")).toHaveLength(3);
+  });
+
+  test("a chunk the destination refused does not use up the cap", async () => {
+    let refuse = true;
+    const env = setup(
+      {},
+      {
+        routes: { maxOperationBytes: 6 },
+        dest: {
+          "transfer.put": (params) => {
+            if (refuse) {
+              refuse = false;
+              throw new RpcFault(-32006, "busy");
+            }
+            return { ok: true, size: Number(params.offset) + 6 };
+          },
+        },
+      },
+    );
+    const started = await start(env);
+    const put = (stagePath: string) =>
+      putChunk(
+        env,
+        started.id,
+        started.token,
+        { stagePath, offset: "0" },
+        "abcdef",
+      );
+    const refused = await put("a");
+    expect(refused.status).toBe(409);
+    expect((await json(refused)).code).toBe("destination-error");
+    expect((await put("a")).status).toBe(200);
+    expect((await put("b")).status).toBe(413);
+  });
+
+  test("the cap starts again after the operation ends", async () => {
+    const env = setup({}, { routes: { maxOperationBytes: 6 } });
+    const started = await start(env);
+    const put = (stagePath: string) =>
+      putChunk(
+        env,
+        started.id,
+        started.token,
+        { stagePath, offset: "0" },
+        "abcdef",
+      );
+    expect((await put("a")).status).toBe(200);
+    expect((await put("b")).status).toBe(413);
+    await event(env, started, { state: "rolled-back" });
+    expect((await put("b")).status).toBe(200);
+  });
+
+  test("answers 503 for an offline destination, 504 for a silent one, and frees the slot", async () => {
+    const env = setup(
+      {},
+      { dest: { "transfer.put": hang }, routes: { putTimeoutMs: 20 } },
+    );
+    const started = await start(env);
+    const silent = await putChunk(env, started.id, started.token, base, "x");
+    expect(silent.status).toBe(504);
+    expect((await json(silent)).code).toBe("destination-timeout");
+    dropDestination(env);
+    const offline = await putChunk(env, started.id, started.token, base, "x");
+    expect(offline.status).toBe(503);
+    expect((await json(offline)).code).toBe("destination-offline");
+  });
+
+  test("is refused once the worker finished", async () => {
+    const env = setup();
+    const started = await start(env);
+    await worker(env, started.id, "finish", { bearer: started.token });
+    const response = await putChunk(env, started.id, started.token, base, "x");
+    expect(response.status).toBe(409);
+    expect((await json(response)).code).toBe("finished");
+  });
+});
+
+function rawPost(
+  env: Env,
+  route: string,
+  id: string,
+  bearer: string | undefined,
+  text: string,
+) {
+  return env.app.handle(
+    new Request(`${TRANSFERS}/${id}/worker/${route}`, {
+      method: "POST",
+      headers:
+        bearer === undefined ? {} : { authorization: `Bearer ${bearer}` },
+      body: text,
+    }),
+  );
+}
+
+/** The plan credentials the source session received, oldest first. */
+function planCredentials(env: Env): TransferPlanCredential[] {
+  return env.calls
+    .filter((c) => c.method === "transfer.plan")
+    .map((c) => c.params.planCredential as TransferPlanCredential);
+}
+
+describe("transfer-routes: destination list hardening", () => {
+  test("a host that reports another host id is unavailable", async () => {
+    const env = setup();
+    addHost(
+      env,
+      "user@host-b",
+      { "transfer.dest.info": infoOf("user@someone-else") },
+      DEST_FEATURES,
+    );
+    const entry = (await destinationsOf(env)).find(
+      (d) => d.hostId === "user@host-b",
+    );
+    expect(entry).toEqual({
+      hostId: "user@host-b",
+      label: "user@host-b",
+      available: false,
+      reason: "the host reported a different host id",
+      acceptIncoming: false,
+    });
+  });
+
+  test("shows a home directory only for hosts that can receive, and never a host's own text", async () => {
+    const env = setup();
+    addHost(
+      env,
+      "user@host-b",
+      {
+        "transfer.dest.info": infoOf("user@host-b", { acceptIncoming: false }),
+      },
+      DEST_FEATURES,
+    );
+    addHost(
+      env,
+      "user@host-c",
+      {
+        "transfer.dest.info": () => {
+          throw new RpcFault(-32004, "secret detail from the host");
+        },
+      },
+      DEST_FEATURES,
+    );
+    const list = await destinationsOf(env);
+    expect(
+      list.filter((d) => d.home !== undefined).map((d) => d.hostId),
+    ).toEqual([DEST_HOST]);
+    expect(JSON.stringify(list)).not.toContain("secret detail");
+  });
+
+  test("drops the cached answer of a host that disappears", async () => {
+    const env = setup();
+    expect((await destinationsOf(env))[0]?.available).toBe(true);
+    dropDestination(env);
+    expect(await destinationsOf(env)).toEqual([]);
+    // Within the cache period: a new session must be asked, not the old answer used.
+    const fresh = addHost(
+      env,
+      DEST_HOST,
+      { "transfer.dest.info": infoOf(DEST_HOST) },
+      DEST_FEATURES,
+      "dest-2",
+    );
+    expect((await destinationsOf(env))[0]?.available).toBe(true);
+    expect(fresh.filter((c) => c.method === "transfer.dest.info")).toHaveLength(
+      1,
+    );
+  });
+});
+
+describe("transfer-routes: pinned destination agent", () => {
+  /** A second capable session on the destination host, answering like the first. */
+  function secondAgent(env: Env): Call[] {
+    return addHost(env, DEST_HOST, destDefaults, DEST_FEATURES, "dest-2");
+  }
+
+  test("commit pins the destination agent in the record, not in any view", async () => {
+    const env = setup();
+    secondAgent(env);
+    const started = await start(env);
+    expect(env.store.destinationAgent(started.id)).toBe(`${DEST_HOST}:dest-1`);
+    const file = readFileSync(join(env.dir, "transfers.json"), "utf8");
+    expect(file).toContain(`"destinationAgent":"${DEST_HOST}:dest-1"`);
+    for (const path of ["", `/${started.id}`]) {
+      const response = await env.app.handle(new Request(`${TRANSFERS}${path}`));
+      expect(await response.text()).not.toContain("destinationAgent");
+    }
+    const reloaded = new TransferStore(env.dir, () => env.clock.now);
+    expect(reloaded.destinationAgent(started.id)).toBe(`${DEST_HOST}:dest-1`);
+  });
+
+  test("helper and put calls go to the pinned agent only", async () => {
+    const env = setup();
+    const other = secondAgent(env);
+    const started = await start(env);
+    const helper = await relayPost(
+      env,
+      started.id,
+      "helper",
+      { request: { op: "status", operationId: started.id } },
+      started.token,
+    );
+    expect(helper.status).toBe(200);
+    const put = await putChunk(
+      env,
+      started.id,
+      started.token,
+      { stagePath: "a", offset: "0" },
+      "x",
+    );
+    expect(put.status).toBe(200);
+    expect(destCallsOf(env, "transfer.helper")).toHaveLength(1);
+    expect(destCallsOf(env, "transfer.put")).toHaveLength(1);
+    expect(other).toEqual([]);
+  });
+
+  test("when the pinned agent is gone the relay answers 503 and does not fail over", async () => {
+    const env = setup();
+    const other = secondAgent(env);
+    const started = await start(env);
+    dropDestination(env);
+    const helper = await relayPost(
+      env,
+      started.id,
+      "helper",
+      { request: { op: "status", operationId: started.id } },
+      started.token,
+    );
+    expect(helper.status).toBe(503);
+    expect((await json(helper)).code).toBe("destination-offline");
+    const put = await putChunk(
+      env,
+      started.id,
+      started.token,
+      { stagePath: "a", offset: "0" },
+      "x",
+    );
+    expect(put.status).toBe(503);
+    expect((await json(put)).code).toBe("destination-offline");
+    expect(other).toEqual([]);
+    // A new commit picks the surviving agent.
+    await worker(env, started.id, "finish", { bearer: started.token });
+    const next = await start(env);
+    expect(env.store.destinationAgent(next.id)).toBe(`${DEST_HOST}:dest-2`);
+    expect(
+      (
+        await relayPost(
+          env,
+          next.id,
+          "helper",
+          { request: { op: "status", operationId: next.id } },
+          next.token,
+        )
+      ).status,
+    ).toBe(200);
+    expect(other.filter((c) => c.method === "transfer.helper")).toHaveLength(1);
+  });
+
+  test("a plan credential is pinned too", async () => {
+    const env = setup();
+    const other = secondAgent(env);
+    expect(
+      (await sessionPost(env, "plan", { destination: DEST_HOST })).status,
+    ).toBe(200);
+    const [credential] = planCredentials(env);
+    dropDestination(env);
+    const response = await relayPost(
+      env,
+      credential?.id ?? "",
+      "helper",
+      { request: { op: "hello" } },
+      credential?.token,
+    );
+    expect(response.status).toBe(503);
+    expect(other).toEqual([]);
+  });
+
+  test("the pin survives a hub restart", async () => {
+    const env = setup();
+    const started = await start(env);
+    const reloaded = new TransferStore(env.dir, () => env.clock.now);
+    const app = transferRoutes(env.registry, reloaded, {
+      publicOrigin: PUBLIC_ORIGIN,
+      now: () => env.clock.now,
+    });
+    const response = await app.handle(
+      request(
+        `${TRANSFERS}/${started.id}/worker/helper`,
+        "POST",
+        { request: { op: "status", operationId: started.id } },
+        started.token,
+      ),
+    );
+    expect(response.status).toBe(200);
+    expect(destCallsOf(env, "transfer.helper")).toHaveLength(1);
+  });
+});
+
+describe("transfer-routes: helper identity and limits", () => {
+  test("an operation token may only act on its own operation", async () => {
+    const env = setup();
+    const started = await start(env);
+    const send = (request: Json) =>
+      relayPost(env, started.id, "helper", { request }, started.token);
+    for (const request of [
+      { op: "stage-dir" },
+      { op: "release", operationId: "another-operation" },
+      { op: "cleanup", operationId: 7 },
+    ]) {
+      const response = await send(request);
+      expect(response.status).toBe(400);
+      expect((await json(response)).code).toBe("operation-id-mismatch");
+    }
+    expect(destCallsOf(env, "transfer.helper")).toEqual([]);
+    expect(
+      (await send({ op: "release", operationId: started.id })).status,
+    ).toBe(200);
+    // hello and inspect read the destination and carry no operation.
+    expect((await send({ op: "hello" })).status).toBe(200);
+    expect(
+      (await send({ op: "inspect", path: "/home/user/project" })).status,
+    ).toBe(200);
+  });
+
+  test("a plan credential carries no operation or session identity", async () => {
+    const env = setup();
+    expect(
+      (await sessionPost(env, "plan", { destination: DEST_HOST })).status,
+    ).toBe(200);
+    const [credential] = planCredentials(env);
+    const send = (request: Json) =>
+      relayPost(
+        env,
+        credential?.id ?? "",
+        "helper",
+        { request },
+        credential?.token,
+      );
+    for (const extra of [
+      { operationId: "x" },
+      { sessionId: "s" },
+      { sessionId: null },
+    ]) {
+      const response = await send({ op: "inspect", ...extra });
+      expect(response.status).toBe(400);
+      expect((await json(response)).code).toBe("plan-request-identity");
+    }
+    expect(destCallsOf(env, "transfer.helper")).toEqual([]);
+    expect(
+      (await send({ op: "inspect", path: "/home/user/project" })).status,
+    ).toBe(200);
+  });
+
+  test("allows one helper request in flight per operation", async () => {
+    const entered = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    const env = setup(
+      {},
+      {
+        dest: {
+          "transfer.helper": async () => {
+            entered.resolve();
+            await gate.promise;
+            return { ok: true };
+          },
+        },
+      },
+    );
+    const started = await start(env);
+    const body = { request: { op: "status", operationId: started.id } };
+    const first = relayPost(env, started.id, "helper", body, started.token);
+    await entered.promise;
+    const second = await relayPost(
+      env,
+      started.id,
+      "helper",
+      body,
+      started.token,
+    );
+    expect(second.status).toBe(429);
+    expect(second.headers.get("retry-after")).toBe("1");
+    expect((await json(second)).code).toBe("helper-in-flight");
+    gate.resolve();
+    expect((await first).status).toBe(200);
+    expect(
+      (await relayPost(env, started.id, "helper", body, started.token)).status,
+    ).toBe(200);
+  });
+
+  test("limits the helper requests in flight to one destination host", async () => {
+    const gate = Promise.withResolvers<void>();
+    const bothIn = Promise.withResolvers<void>();
+    let active = 0;
+    const env = setup(
+      {},
+      {
+        routes: { maxHelperPerHost: 2 },
+        dest: {
+          "transfer.helper": async () => {
+            active += 1;
+            if (active === 2) bothIn.resolve();
+            await gate.promise;
+            return { ok: true };
+          },
+        },
+      },
+    );
+    for (let i = 0; i < 3; i++)
+      expect(
+        (await sessionPost(env, "plan", { destination: DEST_HOST })).status,
+      ).toBe(200);
+    const [a, b, c] = planCredentials(env) as [
+      TransferPlanCredential,
+      TransferPlanCredential,
+      TransferPlanCredential,
+    ];
+    const hello = (credential: TransferPlanCredential) =>
+      relayPost(
+        env,
+        credential.id,
+        "helper",
+        { request: { op: "hello" } },
+        credential.token,
+      );
+    const first = hello(a);
+    const second = hello(b);
+    await bothIn.promise;
+    const busy = await hello(c);
+    expect(busy.status).toBe(429);
+    expect(busy.headers.get("retry-after")).toBe("1");
+    expect((await json(busy)).code).toBe("destination-busy");
+    gate.resolve();
+    expect((await first).status).toBe(200);
+    expect((await second).status).toBe(200);
+    expect((await hello(c)).status).toBe(200);
+  });
+
+  test("a helper request is limited to 1 MiB of JSON bytes", async () => {
+    const env = setup();
+    const started = await start(env);
+    const send = (pad: string) =>
+      relayPost(
+        env,
+        started.id,
+        "helper",
+        { request: { op: "hello", pad } },
+        started.token,
+      );
+    const base = Buffer.byteLength(JSON.stringify({ op: "hello", pad: "" }));
+    expect((await send("x".repeat(MAX_HELPER_REQUEST - base))).status).toBe(
+      200,
+    );
+    const over = await send("x".repeat(MAX_HELPER_REQUEST - base + 1));
+    expect(over.status).toBe(413);
+    // Two-byte characters: under 1 MiB in characters, over it in bytes.
+    expect((await send("é".repeat(MAX_HELPER_REQUEST / 2))).status).toBe(413);
+    expect((await send("x".repeat(MAX_HELPER_REQUEST + 5000))).status).toBe(
+      413,
+    );
+    expect(destCallsOf(env, "transfer.helper")).toHaveLength(1);
+  });
+
+  test("caps the files one operation may stage", async () => {
+    const env = setup({}, { routes: { maxOperationFiles: 2 } });
+    const started = await start(env);
+    const put = (stagePath: string) =>
+      putChunk(env, started.id, started.token, { stagePath, offset: "0" }, "x");
+    expect((await put("a")).status).toBe(200);
+    expect((await put("b")).status).toBe(200);
+    const refused = await put("c");
+    expect(refused.status).toBe(413);
+    expect((await json(refused)).code).toBe("file-count-cap");
+    // A file already staged is not a new file.
+    expect((await put("a")).status).toBe(200);
+    expect(destCallsOf(env, "transfer.put")).toHaveLength(3);
+  });
+});
+
+describe("transfer-routes: worker bodies are read after the token check", () => {
+  test("a bad token answers 401 before any body is parsed", async () => {
+    const env = setup();
+    const started = await start(env);
+    for (const route of ["helper", "events"]) {
+      const garbage = "{not json";
+      const huge = "x".repeat(MAX_HELPER_REQUEST + 10_000);
+      for (const text of [garbage, huge]) {
+        expect(
+          (await rawPost(env, route, started.id, undefined, text)).status,
+        ).toBe(401);
+        expect(
+          (await rawPost(env, route, started.id, "nope", text)).status,
+        ).toBe(401);
+      }
+      expect(
+        (await rawPost(env, route, "missing", started.token, garbage)).status,
+      ).toBe(404);
+    }
+    expect(destCallsOf(env, "transfer.helper")).toEqual([]);
+    expect(env.store.view(started.id)?.state).toBe("prepared");
+  });
+
+  test("a valid token with a body that is not JSON answers 400", async () => {
+    const env = setup();
+    const started = await start(env);
+    for (const route of ["helper", "events"]) {
+      const response = await rawPost(
+        env,
+        route,
+        started.id,
+        started.token,
+        "{not json",
+      );
+      expect(response.status).toBe(400);
+      expect((await json(response)).error).toBe("body must be JSON");
+    }
+  });
+
+  test("an oversized event body answers 413", async () => {
+    const env = setup();
+    const started = await start(env);
+    const body = JSON.stringify({
+      state: "staged",
+      detail: "x".repeat(70_000),
+    });
+    const response = await rawPost(
+      env,
+      "events",
+      started.id,
+      started.token,
+      body,
+    );
+    expect(response.status).toBe(413);
+    expect(env.store.view(started.id)?.state).toBe("prepared");
+  });
+
+  test("events and helper requests still parse with a valid token", async () => {
+    const env = setup();
+    const started = await start(env);
+    const accepted = await rawPost(
+      env,
+      "events",
+      started.id,
+      started.token,
+      JSON.stringify({ state: "source-stopping" }),
+    );
+    expect(await json(accepted)).toEqual({ ok: true, applied: true });
+    const helper = await rawPost(
+      env,
+      "helper",
+      started.id,
+      started.token,
+      JSON.stringify({ request: { op: "hello" } }),
+    );
+    expect(helper.status).toBe(200);
   });
 });

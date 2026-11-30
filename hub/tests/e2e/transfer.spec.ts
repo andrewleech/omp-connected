@@ -22,10 +22,7 @@ async function planToBuildbox(page: Page) {
   await item.click();
   const dialog = page.locator("dialog[data-transfer-dialog]");
   await expect(dialog).toBeVisible();
-  await dialog
-    .locator(".transfer-destinations button")
-    .filter({ hasText: "buildbox" })
-    .click();
+  await dialog.locator("select.transfer-host").selectOption("buildbox-host");
   await expect(dialog.locator(".transfer-conflict-box")).toBeVisible();
   return dialog;
 }
@@ -57,7 +54,7 @@ test("the conflict box offers three choices and gates Update on its preview", as
 
   const labels = dialog.locator(".transfer-choice");
   await expect(labels).toHaveCount(3);
-  await expect(labels.nth(0)).toContainText("Update project with rsync");
+  await expect(labels.nth(0)).toContainText("Update project");
   await expect(labels.nth(1)).toContainText(
     "Leave project untouched; transfer session only",
   );
@@ -95,8 +92,8 @@ test("the conflict box offers three choices and gates Update on its preview", as
   await expect(choice(dialog, "update")).toBeChecked();
   await expect(update).toBeEnabled();
   expect(planRequests).toEqual([
-    { destination: "buildbox" },
-    { destination: "buildbox", projectMode: "update" },
+    { destination: "buildbox-host" },
+    { destination: "buildbox-host", projectMode: "update" },
   ]);
 });
 
@@ -140,7 +137,7 @@ test("committing an update shows progress until the transfer completes", async (
   );
   await send.click();
   expect((await committed).postDataJSON()).toEqual({
-    destination: "buildbox",
+    destination: "buildbox-host",
     planId: expect.stringMatching(/^plan-\d+$/),
     planDigest: expect.stringMatching(/^digest-\d+$/),
     projectMode: "update",
@@ -201,19 +198,6 @@ test("handoff waits for observed order and retries a failed reorder before movin
     for (const session of body.sessions) session.sessionId = "sess-fixture-1";
     await route.fulfill({ response, json: body });
   });
-  await page.route(
-    "**/api/hosts/writer/sessions/writer-room/transfer/destinations",
-    async (route) => {
-      const response = await route.fetch();
-      const body = (await response.json()) as {
-        destinations: { hostId: string }[];
-      };
-      const destination = body.destinations[0];
-      if (!destination) throw new Error("Missing transfer destination");
-      destination.hostId = "viewer";
-      await route.fulfill({ response, json: body });
-    },
-  );
 
   const failedReorder = Promise.withResolvers<void>();
   const releaseFailure = Promise.withResolvers<void>();
@@ -243,15 +227,12 @@ test("handoff waits for observed order and retries a failed reorder before movin
     .click({ button: "right" });
   await page.getByRole("button", { name: "Send to host", exact: true }).click();
   const dialog = page.locator("dialog[data-transfer-dialog]");
-  await dialog
-    .locator(".transfer-destinations button")
-    .filter({ hasText: "buildbox" })
-    .click();
+  await dialog.locator("select.transfer-host").selectOption("viewer");
   await expect(dialog.locator(".transfer-conflict-box")).toBeVisible();
   await dialog
     .locator(".transfer-actions")
     .getByRole("button", {
-      name: "Send session only to buildbox",
+      name: "Send session only to viewer",
       exact: true,
     })
     .click();
@@ -314,4 +295,175 @@ test("handoff waits for observed order and retries a failed reorder before movin
   expect(
     state.groups.find((group) => group.name === "Project")?.sessions,
   ).toEqual(["viewer:instance:viewer-room"]);
+});
+
+const OFFLINE = {
+  hostId: "offline-host",
+  label: "offline-host",
+  available: false,
+  reason: "No ompc session on this host accepts incoming transfers",
+  acceptIncoming: false,
+};
+
+async function openDialog(page: Page) {
+  const item = await openTransferMenu(page);
+  await item.click();
+  const dialog = page.locator("dialog[data-transfer-dialog]");
+  await expect(dialog).toBeVisible();
+  return dialog;
+}
+
+test("the destination is a dropdown of hub hosts with unavailable ones disabled", async ({
+  page,
+}) => {
+  const dialog = await openDialog(page);
+  const host = dialog.locator("select.transfer-host");
+  await expect(host.locator("option")).toHaveText([
+    "Choose a host…",
+    "buildbox",
+    "viewer",
+    `offline-host (unavailable: ${OFFLINE.reason})`,
+  ]);
+  await expect(
+    host.locator("option", { hasText: "offline-host" }),
+  ).toHaveAttribute("disabled", "");
+  await expect(host.locator("option", { hasText: "buildbox" })).toBeEnabled();
+  await expect(host).toBeEnabled();
+  await expect(dialog.locator(".transfer-path")).toBeHidden();
+  await expect(
+    dialog.getByText("No other host with an ompc session"),
+  ).toHaveCount(0);
+});
+
+test("with no available host the dialog explains how to accept transfers", async ({
+  page,
+}) => {
+  await page.route("**/transfer/destinations", (route) =>
+    route.fulfill({ json: [OFFLINE] }),
+  );
+  const dialog = await openDialog(page);
+  await expect(dialog).toContainText(
+    "No other host with an ompc session that accepts incoming transfers is connected.",
+  );
+  await expect(dialog).toContainText('"acceptIncoming": true');
+  await expect(dialog).toContainText("omp-connected/transfer.json");
+  await expect(dialog.locator("select.transfer-host")).toBeDisabled();
+});
+
+test("the destination path is pre-filled, shows the home and re-plans when edited", async ({
+  page,
+}) => {
+  test.setTimeout(60_000);
+  const planRequests: unknown[] = [];
+  page.on("request", (request) => {
+    if (request.url().endsWith("/transfer/plan"))
+      planRequests.push(request.postDataJSON());
+  });
+  const dialog = await planToBuildbox(page);
+  const path = dialog.locator(".transfer-path");
+  await expect(path).toHaveValue("/home/dev/writer");
+  await expect(dialog.locator(".transfer-home")).toHaveText(
+    "Home on the destination: /home/dev",
+  );
+  expect(planRequests).toEqual([{ destination: "buildbox-host" }]);
+
+  await path.fill("/home/dev/other");
+  await expect(dialog.locator(".transfer-project")).toContainText(
+    "The destination project does not exist. It will be created at /home/dev/other",
+  );
+  await expect(dialog.locator(".transfer-conflict-box")).toHaveCount(0);
+  await expect(path).toHaveValue("/home/dev/other");
+  expect(planRequests).toEqual([
+    { destination: "buildbox-host" },
+    { destination: "buildbox-host", destinationPath: "/home/dev/other" },
+  ]);
+
+  const committed = page.waitForRequest((request) =>
+    request.url().endsWith("/transfer/commit"),
+  );
+  await dialog
+    .locator(".transfer-actions")
+    .getByRole("button", { name: "Send to buildbox", exact: true })
+    .click();
+  expect((await committed).postDataJSON()).toEqual({
+    destination: "buildbox-host",
+    destinationPath: "/home/dev/other",
+    planId: expect.stringMatching(/^plan-\d+$/),
+    planDigest: expect.stringMatching(/^digest-\d+$/),
+    projectMode: "create",
+    acceptIncomplete: false,
+  });
+  await expect(dialog.locator("h2")).toHaveText("Sending to buildbox");
+});
+
+test("choosing another host plans with that host and its default path", async ({
+  page,
+}) => {
+  const planRequests: unknown[] = [];
+  page.on("request", (request) => {
+    if (request.url().endsWith("/transfer/plan"))
+      planRequests.push(request.postDataJSON());
+  });
+  const dialog = await planToBuildbox(page);
+  const path = dialog.locator(".transfer-path");
+  await expect(path).toHaveValue("/home/dev/writer");
+  await dialog.locator("select.transfer-host").selectOption("viewer");
+  await expect(path).toHaveValue("/home/viewer/writer");
+  await expect(dialog.locator(".transfer-home")).toHaveText(
+    "Home on the destination: /home/viewer",
+  );
+  expect(planRequests).toEqual([
+    { destination: "buildbox-host" },
+    { destination: "viewer" },
+  ]);
+});
+
+test("an invalid path shows the hub's error and can be corrected", async ({
+  page,
+}) => {
+  const dialog = await planToBuildbox(page);
+  const path = dialog.locator(".transfer-path");
+  await path.fill("/etc/elsewhere");
+  await expect(dialog.locator(".transfer-note.error")).toContainText(
+    "outside the allowed roots of buildbox",
+  );
+  await expect(path).toHaveValue("/etc/elsewhere");
+  await expect(path).toBeEnabled();
+  await expect(dialog.locator(".transfer-conflict-box")).toHaveCount(0);
+
+  await path.fill("/home/dev/writer");
+  await expect(dialog.locator(".transfer-conflict-box")).toBeVisible();
+});
+
+test("a late plan answer for an older path is dropped", async ({ page }) => {
+  const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+  await page.route(PLAN_URL, async (route) => {
+    const body = route.request().postDataJSON() as {
+      destinationPath?: string;
+    };
+    if (body.destinationPath === "/home/dev/first") await gate;
+    await route.continue();
+  });
+  const dialog = await planToBuildbox(page);
+  const path = dialog.locator(".transfer-path");
+  await path.fill("/home/dev/first");
+  await page.waitForRequest(
+    (request) =>
+      request.url().endsWith("/transfer/plan") &&
+      request.postDataJSON()?.destinationPath === "/home/dev/first",
+  );
+  await path.fill("/home/dev/second");
+  await expect(dialog.locator(".transfer-project")).toContainText(
+    "/home/dev/second",
+  );
+  release();
+  // The held answer for the first path arrives after the second one.
+  await page.waitForTimeout(500);
+  await expect(path).toHaveValue("/home/dev/second");
+  await expect(dialog.locator(".transfer-project")).toContainText(
+    "/home/dev/second",
+  );
+  await expect(dialog.locator(".transfer-project")).not.toContainText(
+    "/home/dev/first",
+  );
 });

@@ -101,7 +101,7 @@ export const CONFLICT_CHOICES = ["update", "session-only", "cancel"] as const;
 export type ConflictChoice = (typeof CONFLICT_CHOICES)[number];
 export const DEFAULT_CONFLICT_CHOICE: ConflictChoice = "session-only";
 export const CONFLICT_LABELS: Record<ConflictChoice, string> = {
-  update: "Update project with rsync",
+  update: "Update project",
   "session-only": "Leave project untouched; transfer session only",
   cancel: "Cancel",
 };
@@ -144,8 +144,16 @@ export interface DialogState {
   step: DialogStep;
   /** Null until the destinations request settles. */
   destinations: TransferDestination[] | null;
-  enabled: boolean;
+  /** Dashboard host id of the selected destination. */
   destination: string | null;
+  /** The destination path field; the plan's default until the user edits it. */
+  path: string;
+  /** The user typed the path, so it is sent with plan and commit requests. */
+  pathEdited: boolean;
+  /** The typed path has not been planned yet (debounce pending). */
+  pathDirty: boolean;
+  /** Home directory on the destination, when known. */
+  home: string;
   plan: TransferPlanView | null;
   choice: ConflictChoice;
   acceptIncomplete: boolean;
@@ -160,8 +168,11 @@ export function initialDialogState(): DialogState {
   return {
     step: "destination",
     destinations: null,
-    enabled: false,
     destination: null,
+    path: "",
+    pathEdited: false,
+    pathDirty: false,
+    home: "",
     plan: null,
     choice: DEFAULT_CONFLICT_CHOICE,
     acceptIncomplete: false,
@@ -173,13 +184,11 @@ export function initialDialogState(): DialogState {
 }
 
 export type DialogEvent =
-  | {
-      type: "destinations-loaded";
-      enabled: boolean;
-      destinations: TransferDestination[];
-    }
+  | { type: "destinations-loaded"; destinations: TransferDestination[] }
   | { type: "destinations-failed"; message: string }
-  | { type: "select-destination"; name: string }
+  | { type: "select-destination"; hostId: string }
+  | { type: "edit-path"; path: string }
+  | { type: "commit-path" }
   | {
       type: "plan-loaded";
       seq: number;
@@ -231,24 +240,60 @@ export function reduceDialog(
 ): DialogState {
   switch (event.type) {
     case "destinations-loaded":
-      return {
-        ...state,
-        destinations: event.destinations,
-        enabled: event.enabled,
-        error: null,
-      };
+      return { ...state, destinations: event.destinations, error: null };
     case "destinations-failed":
       return { ...state, destinations: null, error: event.message };
     case "select-destination": {
-      if (state.step !== "destination") return state;
-      if (!state.destinations?.some((d) => d.name === event.name)) return state;
+      if (state.step === "committing" || state.step === "progress")
+        return state;
+      const target = state.destinations?.find((d) => d.hostId === event.hostId);
+      if (!target?.available) return state;
       return requestPlan({
         ...state,
         step: "planning",
-        destination: event.name,
+        destination: target.hostId,
         plan: null,
         choice: DEFAULT_CONFLICT_CHOICE,
         acceptIncomplete: false,
+        path: "",
+        pathEdited: false,
+        pathDirty: false,
+        home: target.home ?? "",
+        error: null,
+      });
+    }
+    case "edit-path": {
+      if (
+        !state.destination ||
+        state.step === "committing" ||
+        state.step === "progress"
+      )
+        return state;
+      // Before the first plan answers there is no default path to edit.
+      if (!state.plan && !state.pathEdited && !state.path) return state;
+      // Typing makes any request in flight stale; the debounce re-plans.
+      return {
+        ...state,
+        path: event.path,
+        pathEdited: true,
+        pathDirty: true,
+        pendingPlan: null,
+        planSeq: state.planSeq + 1,
+        error: null,
+      };
+    }
+    case "commit-path": {
+      if (!state.destination || !state.pathDirty) return state;
+      const path = state.path.trim();
+      return requestPlan({
+        ...state,
+        step: "planning",
+        plan: null,
+        choice: DEFAULT_CONFLICT_CHOICE,
+        acceptIncomplete: false,
+        path,
+        pathEdited: path !== "",
+        pathDirty: false,
         error: null,
       });
     }
@@ -263,6 +308,9 @@ export function reduceDialog(
         step: "plan",
         plan,
         pendingPlan: null,
+        pathDirty: false,
+        path: plan.destinationPath || state.path,
+        home: plan.destinationHome || state.home,
         acceptIncomplete: keepAccept && state.acceptIncomplete,
         error:
           event.requested && plan.mode !== event.requested
@@ -278,11 +326,12 @@ export function reduceDialog(
     }
     case "plan-failed": {
       if (event.seq !== state.planSeq || !state.pendingPlan) return state;
+      // With no plan shown (first answer, or a new host or path) the form
+      // stays on the destination step so the host or path can be changed.
       if (!state.plan)
         return {
           ...state,
           step: "destination",
-          destination: null,
           pendingPlan: null,
           error: event.message,
         };
@@ -336,7 +385,10 @@ export function reduceDialog(
         error: null,
       };
     case "back":
-      if (state.step !== "plan" && state.step !== "planning") return state;
+      if (state.step === "committing" || state.step === "progress")
+        return state;
+      if (state.step === "destination" && state.destination === null)
+        return state;
       return {
         ...state,
         step: "destination",
@@ -346,6 +398,10 @@ export function reduceDialog(
         planSeq: state.planSeq + 1,
         choice: DEFAULT_CONFLICT_CHOICE,
         acceptIncomplete: false,
+        path: "",
+        pathEdited: false,
+        pathDirty: false,
+        home: "",
         error: null,
       };
   }
@@ -382,6 +438,8 @@ export function commitBlockers(
   if (!plan) return ["No plan yet."];
   const reasons: string[] = [];
   if (agentBusy) reasons.push(REASON_BUSY);
+  if (state.pathDirty)
+    reasons.push("The destination path changed; it is being planned.");
   if (state.pendingPlan) reasons.push("Loading the project preview.");
   const mode = modeForChoice(plan.destinationExists, state.choice);
   if (mode === null) reasons.push("Cancel is selected.");
@@ -412,7 +470,7 @@ export function primaryAction(
   const { plan } = state;
   if (state.step !== "plan" || !plan)
     return { kind: "none", label: "", disabled: true, reasons: [] };
-  const destination = state.destination ?? "destination";
+  const destination = destinationLabel(state.destinations, state.destination);
   if (plan.destinationExists && state.choice === "cancel")
     return { kind: "close", label: "Cancel", disabled: false, reasons: [] };
   const mode = modeForChoice(plan.destinationExists, state.choice);
@@ -434,6 +492,59 @@ export function pendingPlanRequest(state: DialogState): PlanRequest | null {
     ...(state.pendingPlan.projectMode
       ? { projectMode: state.pendingPlan.projectMode }
       : {}),
+    // Only a path the user typed is sent; otherwise the host maps the default.
+    ...(state.pathEdited && state.path ? { destinationPath: state.path } : {}),
+  };
+}
+
+/** The name shown for a destination host; its id until the list is known. */
+export function destinationLabel(
+  destinations: TransferDestination[] | null,
+  hostId: string | null,
+): string {
+  if (!hostId) return "destination";
+  return destinations?.find((d) => d.hostId === hostId)?.label || hostId;
+}
+
+export const NO_DESTINATION_MESSAGE =
+  "No other host with an ompc session that accepts incoming transfers is connected.";
+export const ENABLE_INCOMING_HELP =
+  'To receive sessions, set "acceptIncoming": true in omp-connected/transfer.json (under the XDG config directory) on the destination host, then restart an ompc session there.';
+/** Delay before an edited destination path is planned. */
+export const PATH_DEBOUNCE_MS = 500;
+
+export function hasAvailableDestination(
+  destinations: TransferDestination[],
+): boolean {
+  return destinations.some((d) => d.available);
+}
+
+/** Dropdown text for a host; an unavailable one says why. */
+export function destinationOptionText(
+  destination: TransferDestination,
+): string {
+  const name = destination.label || destination.hostId;
+  if (destination.available) return name;
+  return `${name} (unavailable: ${destination.reason || "not accepting transfers"})`;
+}
+
+export interface PathInputState {
+  visible: boolean;
+  disabled: boolean;
+  /** Home directory line, empty when the home is unknown. */
+  hint: string;
+}
+
+/** The destination path field: shown once a host is chosen, locked while sending. */
+export function pathInputState(state: DialogState): PathInputState {
+  const visible = state.destination !== null && state.step !== "progress";
+  // No default path yet: the first plan has not answered or has failed.
+  const unknownDefault =
+    state.plan === null && !state.pathEdited && state.path === "";
+  return {
+    visible,
+    disabled: !visible || state.step === "committing" || unknownDefault,
+    hint: state.home ? `Home on the destination: ${state.home}` : "",
   };
 }
 
@@ -452,7 +563,11 @@ export function planFacts(
     ["Launcher name", plan.launcherName],
     [
       "Destination host",
-      destination ? `${destination.name} (${destination.hostId})` : "",
+      destination
+        ? destination.label && destination.label !== destination.hostId
+          ? `${destination.label} (${destination.hostId})`
+          : destination.hostId
+        : "",
     ],
     ["Source project", plan.sourceProject],
     ["Destination project", plan.destinationProject],
@@ -1046,6 +1161,14 @@ export class TransferDialog {
   #downtime: HTMLElement | null = null;
   /** Whether the last progress render offered Abandon. */
   #abandonShown = false;
+  readonly #form = el("div", { className: "transfer-form" });
+  readonly #host = document.createElement("select");
+  readonly #path = document.createElement("input");
+  readonly #pathField = el("label", { className: "transfer-field" });
+  readonly #home = el("small", { className: "transfer-home" });
+  #pathTimer: number | undefined;
+  /** The destinations the dropdown options were built from. */
+  #hostOptions: TransferDestination[] | null | undefined;
 
   constructor(
     private readonly hooks: TransferDialogHooks,
@@ -1062,7 +1185,38 @@ export class TransferDialog {
       if (this.#state.step !== "committing") this.#dialog.close();
     };
     header.append(this.#title, close);
-    this.#dialog.append(header, this.#body, this.#footer);
+    this.#host.className = "transfer-host";
+    this.#host.setAttribute("aria-label", "Destination host");
+    this.#host.onchange = () => {
+      window.clearTimeout(this.#pathTimer);
+      this.#dispatch(
+        this.#host.value
+          ? { type: "select-destination", hostId: this.#host.value }
+          : { type: "back" },
+      );
+    };
+    this.#path.type = "text";
+    this.#path.className = "transfer-path";
+    this.#path.spellcheck = false;
+    this.#path.autocomplete = "off";
+    this.#path.setAttribute("aria-label", "Destination path");
+    // Typing re-plans once it pauses; each keystroke makes older answers stale.
+    this.#path.oninput = () => {
+      this.#dispatch({ type: "edit-path", path: this.#path.value });
+      window.clearTimeout(this.#pathTimer);
+      this.#pathTimer = window.setTimeout(
+        () => this.#dispatch({ type: "commit-path" }),
+        PATH_DEBOUNCE_MS,
+      );
+    };
+    const hostField = el("label", {
+      className: "transfer-field",
+      text: "Destination host",
+    });
+    hostField.append(this.#host);
+    this.#pathField.append("Destination path", this.#path);
+    this.#form.append(hostField, this.#pathField, this.#home);
+    this.#dialog.append(header, this.#form, this.#body, this.#footer);
     this.#dialog.addEventListener("click", (event) => {
       if (event.target === this.#dialog && this.#state.step !== "committing")
         this.#dialog.close();
@@ -1073,6 +1227,7 @@ export class TransferDialog {
     });
     this.#dialog.addEventListener("close", () => {
       this.#openRequest++;
+      window.clearTimeout(this.#pathTimer);
       this.#stopClock();
     });
     document.body.append(this.#dialog);
@@ -1113,7 +1268,10 @@ export class TransferDialog {
       }
     }
     if (destinations.status === "fulfilled")
-      this.#dispatch({ type: "destinations-loaded", ...destinations.value });
+      this.#dispatch({
+        type: "destinations-loaded",
+        destinations: destinations.value,
+      });
     else
       this.#dispatch({
         type: "destinations-failed",
@@ -1176,7 +1334,7 @@ export class TransferDialog {
       type: "attach",
       operationId: transfer.id,
     });
-    this.#title.textContent = `Sending to ${transfer.destination}`;
+    this.#title.textContent = `Sending to ${this.#label(transfer.destination)}`;
     if (!this.#dialog.open) this.#dialog.showModal();
     this.#render();
   }
@@ -1203,7 +1361,7 @@ export class TransferDialog {
     if (transfer.state === "completed" && !this.#handled.has(transfer.id)) {
       this.#handled.add(transfer.id);
       this.hooks.showStatus(
-        `Transferred ${transfer.sessionId.slice(0, 8)} to ${transfer.destination}; waiting for it to register…`,
+        `Transferred ${transfer.sessionId.slice(0, 8)} to ${this.#label(transfer.destination)}; waiting for it to register…`,
         "ok",
       );
       this.hooks.onCompleted(transfer);
@@ -1217,7 +1375,7 @@ export class TransferDialog {
       if (key === this.#notifiedError) return;
       this.#notifiedError = key;
       this.hooks.showStatus(
-        `Transfer to ${transfer.destination} needs attention: ${transfer.error.message}`,
+        `Transfer to ${this.#label(transfer.destination)} needs attention: ${transfer.error.message}`,
         "warning",
       );
       if (!this.#dialog.open) this.#show(transfer);
@@ -1318,6 +1476,9 @@ export class TransferDialog {
           planDigest: plan.digest,
           projectMode: mode,
           acceptIncomplete: this.#state.acceptIncomplete,
+          ...(this.#state.pathEdited && this.#state.path
+            ? { destinationPath: this.#state.path }
+            : {}),
         },
       );
       dropHandoff(this.hooks.storage, pendingId);
@@ -1328,7 +1489,7 @@ export class TransferDialog {
       this.#watch.add(operationId);
       this.#shownId = operationId;
       this.#dispatch({ type: "commit-accepted", operationId });
-      this.#title.textContent = `Sending to ${destination}`;
+      this.#title.textContent = `Sending to ${this.#label(destination)}`;
       this.#schedulePoll(0);
     } catch (error) {
       await this.#commitFailed(session, error as TransferApiError, {
@@ -1368,7 +1529,7 @@ export class TransferDialog {
         type: "attach",
         operationId: error.operationId,
       });
-      this.#title.textContent = `Sending to ${ctx.destination}`;
+      this.#title.textContent = `Sending to ${this.#label(ctx.destination)}`;
       this.#render();
       this.#schedulePoll(0);
       return;
@@ -1409,9 +1570,7 @@ export class TransferDialog {
       sourceHost: session.host_id,
       sourceInstance: session.instanceId,
       memberKey: groupMemberKey(session),
-      destinationHostId:
-        this.#state.destinations?.find((d) => d.name === destination)?.hostId ??
-        "",
+      destinationHostId: destination,
       createdAt: Date.now(),
     };
   }
@@ -1470,9 +1629,47 @@ export class TransferDialog {
     this.#clock = undefined;
   }
 
+  #label(hostId: string): string {
+    return destinationLabel(this.#state.destinations, hostId);
+  }
+
+  /** Keeps the host dropdown and path field in step with the state. */
+  #syncForm(): void {
+    const state = this.#state;
+    this.#form.hidden = state.step === "progress";
+    const { destinations } = state;
+    if (destinations !== this.#hostOptions) {
+      this.#hostOptions = destinations;
+      this.#host.replaceChildren(
+        new Option("Choose a host…", ""),
+        ...(destinations ?? []).map((destination) => {
+          const option = new Option(
+            destinationOptionText(destination),
+            destination.hostId,
+          );
+          option.disabled = !destination.available;
+          return option;
+        }),
+      );
+    }
+    this.#host.value = state.destination ?? "";
+    this.#host.disabled =
+      destinations === null ||
+      !hasAvailableDestination(destinations) ||
+      state.step === "committing";
+    const path = pathInputState(state);
+    this.#pathField.hidden = !path.visible;
+    this.#path.disabled = path.disabled;
+    // The field is only rewritten when the state differs, which keeps the caret.
+    if (this.#path.value !== state.path) this.#path.value = state.path;
+    this.#home.textContent = path.hint;
+    this.#home.hidden = path.hint === "" || !path.visible;
+  }
+
   // -- rendering ------------------------------------------------------------
 
   #render(): void {
+    this.#syncForm();
     const scroll = this.#body.scrollTop;
     this.#body.replaceChildren();
     this.#footer.replaceChildren();
@@ -1495,11 +1692,11 @@ export class TransferDialog {
   }
 
   #renderDestination(): void {
-    const { destinations, enabled, error } = this.#state;
+    const { destinations, error } = this.#state;
     this.#body.append(
       el("p", {
         className: "empty",
-        text: "Moves this conversation to another configured host, at the same project path relative to home. Running processes, subagents and terminals do not move.",
+        text: "Moves this conversation to another host connected to this hub, at the same project path relative to home. Running processes, subagents and terminals do not move.",
       }),
     );
     if (error) this.#body.append(notice("error", error));
@@ -1510,44 +1707,21 @@ export class TransferDialog {
           if (this.#session) void this.open(this.#session);
         };
         this.#footer.append(retry);
-      } else this.#body.append(notice("info", "Loading destinations…"));
+      } else this.#body.append(notice("info", "Loading hosts…"));
       return;
     }
-    if (!enabled)
+    if (!hasAvailableDestination(destinations))
       this.#body.append(
-        notice(
-          "warning",
-          'Send to host is off for this session. Set "enabled": true in omp-connected/transfer.json (under the XDG config directory) and restart the session.',
-        ),
+        notice("warning", NO_DESTINATION_MESSAGE),
+        el("p", { className: "empty", text: ENABLE_INCOMING_HELP }),
       );
-    else if (destinations.length === 0)
-      this.#body.append(
-        notice(
-          "warning",
-          'No destinations are configured. Add named entries under "destinations" in omp-connected/transfer.json with an ssh target and allowed roots, then restart the session.',
-        ),
-      );
-    const list = el("div", { className: "transfer-destinations" });
-    list.setAttribute("role", "list");
-    for (const destination of destinations) {
-      const row = button("", "past-session");
-      row.disabled = !enabled;
-      row.append(
-        el("strong", { text: destination.name }),
-        el("span", { text: destination.hostId }),
-      );
-      row.onclick = () =>
-        this.#dispatch({ type: "select-destination", name: destination.name });
-      list.append(row);
-    }
-    this.#body.append(list);
   }
 
   #renderPlanning(): void {
     this.#body.append(
       notice(
         "info",
-        `Inspecting ${this.#state.destination ?? "the destination"}. This compares both project trees and can take a while for large projects…`,
+        `Inspecting ${destinationLabel(this.#state.destinations, this.#state.destination)}. This compares both project trees and can take a while for large projects…`,
       ),
     );
     const back = button("Back");
@@ -1563,7 +1737,7 @@ export class TransferDialog {
     const busy = session ? this.hooks.isBusy(session) : false;
     const committing = state.step === "committing";
     const destination = state.destinations?.find(
-      (d) => d.name === state.destination,
+      (d) => d.hostId === state.destination,
     );
 
     if (state.error) this.#body.append(notice("error", state.error));
@@ -1773,7 +1947,7 @@ export class TransferDialog {
       if (this.#pollNote) this.#body.append(notice("warning", this.#pollNote));
       return;
     }
-    this.#title.textContent = `Sending to ${transfer.destination}`;
+    this.#title.textContent = `Sending to ${this.#label(transfer.destination)}`;
     const timeline = el("ol", { className: "transfer-timeline" });
     for (const step of transferTimeline(transfer)) {
       if (step.status === "skipped") continue;

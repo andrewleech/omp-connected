@@ -56,6 +56,8 @@ function fakeFetch(...responses: (Response | Error)[]): {
 const RAW_PLAN = {
   planId: "plan-1",
   digest: "digest-1",
+  destinationPath: "/home/user/project",
+  destinationHome: "/home/user",
   plan: {
     mode: "update",
     entries: [
@@ -122,6 +124,30 @@ describe("parsePlanResult", () => {
     expect(view.gitDirty).toBe(true);
     expect(view.knownUsers).toEqual(["editor (pid 12)"]);
     expect(view.runtimeCompatible).toBe(true);
+    expect(view.destinationPath).toBe("/home/user/project");
+    expect(view.destinationHome).toBe("/home/user");
+  });
+
+  test("the destination path falls back to the preflight project path", () => {
+    const view = parsePlanResult({
+      planId: "p",
+      digest: "d",
+      plan: { mode: "create" },
+      preflight: {
+        destinationProject: "/home/user/mapped",
+        destinationHome: "/home/user",
+      },
+    });
+    expect(view.destinationPath).toBe("/home/user/mapped");
+    expect(view.destinationProject).toBe("/home/user/mapped");
+    expect(view.destinationHome).toBe("/home/user");
+    const bare = parsePlanResult({
+      planId: "p",
+      digest: "d",
+      plan: { mode: "create" },
+    });
+    expect(bare.destinationPath).toBe("");
+    expect(bare.destinationHome).toBe("");
   });
 
   test("caps the listed entries but counts every one", () => {
@@ -189,24 +215,46 @@ describe("parsePlanResult", () => {
 });
 
 describe("transfer API requests", () => {
-  test("destinations posts an empty object to the session route", async () => {
+  test("destinations posts an empty object and reads the host list", async () => {
     const { fetch, calls } = fakeFetch(
-      json({
-        enabled: true,
-        destinations: [
-          { name: "worker", hostId: "user@worker-host" },
-          { name: "", hostId: "ignored" },
-        ],
-      }),
+      json([
+        {
+          hostId: "user@worker-host",
+          label: "worker-host",
+          available: true,
+          home: "/home/user",
+          acceptIncoming: true,
+        },
+        {
+          hostId: "user@idle-host",
+          label: "idle-host",
+          available: false,
+          reason: "does not accept incoming transfers",
+          acceptIncoming: false,
+        },
+        { hostId: "", label: "ignored", available: true },
+      ]),
     );
     const result = await createTransferApi(fetch).destinations(
       "hub/host",
       "i 1",
     );
-    expect(result).toEqual({
-      enabled: true,
-      destinations: [{ name: "worker", hostId: "user@worker-host" }],
-    });
+    expect(result).toEqual([
+      {
+        hostId: "user@worker-host",
+        label: "worker-host",
+        available: true,
+        home: "/home/user",
+        acceptIncoming: true,
+      },
+      {
+        hostId: "user@idle-host",
+        label: "idle-host",
+        available: false,
+        reason: "does not accept incoming transfers",
+        acceptIncoming: false,
+      },
+    ]);
     expect(calls).toEqual([
       {
         url: "/api/hosts/hub%2Fhost/sessions/i%201/transfer/destinations",
@@ -218,12 +266,28 @@ describe("transfer API requests", () => {
     ]);
   });
 
-  test("a non-object destinations answer reads as disabled", async () => {
-    const { fetch } = fakeFetch(json(null));
-    expect(await createTransferApi(fetch).destinations("h", "i")).toEqual({
-      enabled: false,
-      destinations: [],
-    });
+  test("a host is unavailable unless the hub says so, and its id is its label by default", async () => {
+    const { fetch } = fakeFetch(json([{ hostId: "user@worker-host" }]));
+    expect(await createTransferApi(fetch).destinations("h", "i")).toEqual([
+      {
+        hostId: "user@worker-host",
+        label: "user@worker-host",
+        available: false,
+        acceptIncoming: false,
+      },
+    ]);
+  });
+
+  test("a wrapped destinations object is accepted; anything else is no host", async () => {
+    const { fetch } = fakeFetch(
+      json({ destinations: [{ hostId: "a", label: "A", available: true }] }),
+      json(null),
+    );
+    const api = createTransferApi(fetch);
+    expect((await api.destinations("h", "i")).map((d) => d.hostId)).toEqual([
+      "a",
+    ]);
+    expect(await api.destinations("h", "i")).toEqual([]);
   });
 
   test("plan sends only the fields it was given", async () => {
@@ -271,6 +335,31 @@ describe("transfer API requests", () => {
       planDigest: "digest-1",
       projectMode: "session-only",
       acceptIncomplete: true,
+    });
+  });
+
+  test("commit carries destinationPath only when it is given", async () => {
+    const { fetch, calls } = fakeFetch(
+      json({ operationId: "op-1" }),
+      json({ operationId: "op-2" }),
+    );
+    const api = createTransferApi(fetch);
+    const request = {
+      destination: "worker-host",
+      planId: "p",
+      planDigest: "d",
+      projectMode: "create" as const,
+      acceptIncomplete: false,
+    };
+    await api.commit("h", "i", request);
+    await api.commit("h", "i", {
+      ...request,
+      destinationPath: "~/other",
+    });
+    expect(calls[0]?.body).not.toHaveProperty("destinationPath");
+    expect(calls[1]?.body).toEqual({
+      ...request,
+      destinationPath: "~/other",
     });
   });
 

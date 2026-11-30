@@ -87,6 +87,8 @@ export interface NewTransfer {
   host: string;
   instance: string;
   destination: string;
+  /** The destination host's agent that relays this operation's calls. */
+  destinationAgent: string;
   planDigest: string;
   projectMode: TransferProjectMode;
 }
@@ -101,8 +103,13 @@ export interface TransferCredentials {
 export type TokenCheck = "ok" | "invalid" | "expired";
 
 export function transferView(record: TransferRecord): TransferView {
-  const { tokenVerifier, tokenExpiresAt, renewalVerifier, ...view } =
-    structuredClone(record);
+  const {
+    tokenVerifier,
+    tokenExpiresAt,
+    renewalVerifier,
+    destinationAgent,
+    ...view
+  } = structuredClone(record);
   return view;
 }
 
@@ -158,6 +165,8 @@ function parseRecord(value: unknown): value is TransferRecord {
     ) &&
     Array.isArray(value.commands) &&
     value.commands.every(parseCommand) &&
+    (value.destinationAgent === undefined ||
+      typeof value.destinationAgent === "string") &&
     (value.error === undefined || isObject(value.error)) &&
     (value.progress === undefined || isObject(value.progress))
   );
@@ -206,6 +215,11 @@ export class TransferStore {
   view(id: string): TransferView | undefined {
     const record = this.records.get(id);
     return record && transferView(record);
+  }
+
+  /** The agent pinned at commit for this operation's relay, if any. */
+  destinationAgent(id: string): string | undefined {
+    return this.require(id).destinationAgent;
   }
 
   /**

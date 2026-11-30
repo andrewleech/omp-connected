@@ -117,6 +117,9 @@ export interface HostMethodParams extends CollabMethodParams {
     sessionId?: string;
     reservedLabels?: string[];
   };
+  "transfer.dest.info": Record<string, never>;
+  "transfer.helper": TransferHelperParams;
+  "transfer.put": TransferPutParams;
 }
 
 export interface HostMethodResult extends CollabMethodResult {
@@ -124,6 +127,9 @@ export interface HostMethodResult extends CollabMethodResult {
   "host.folders.list": { path: string; entries: string[] };
   "host.folders.mkdir": { ok: true };
   "host.sessions.start": { ok: true; label: string };
+  "transfer.dest.info": TransferDestInfo;
+  "transfer.helper": Record<string, unknown>;
+  "transfer.put": TransferPutResult;
 }
 
 export type HostMethod = keyof HostMethodParams;
@@ -562,6 +568,9 @@ export const FILES_TEMP_UPLOAD_FEATURE = "files.temp_upload.v1";
 
 /** Advertised by sessions that serve the transfer.* methods (send to host). */
 export const SESSION_TRANSFER_FEATURE = "session.transfer.v1";
+/** Advertised by sessions of a host that accepts incoming transfers; the
+ *  extension serves transfer.dest.info, transfer.helper and transfer.put. */
+export const TRANSFER_DEST_FEATURE = "transfer.dest.v1";
 
 // ---------------------------------------------------------------------------
 // Send to host. The hub keeps one record per operation, creates the worker's
@@ -604,6 +613,8 @@ export const TRANSFER_RECOVER_ACTIONS = [
 export type TransferRecoverAction = (typeof TRANSFER_RECOVER_ACTIONS)[number];
 /** Worker credential lifetime; the renewal secret obtains the next one. */
 export const TRANSFER_TOKEN_TTL_MS = 10 * 60 * 1000;
+/** Lifetime of the credential the hub issues for one plan request. */
+export const TRANSFER_PLAN_TOKEN_TTL_MS = 5 * 60 * 1000;
 /** An operation whose worker has been silent this long may be abandoned. */
 export const TRANSFER_ABANDON_AFTER_MS = 15 * 60 * 1000;
 /** Finished terminal operations are dropped from the state file after this. */
@@ -660,26 +671,78 @@ export interface TransferRecord {
   renewalVerifier: string;
   /** The worker called finish: no more renewals. */
   finished: boolean;
+  /** Agent id on the destination host that relays this operation's helper
+   *  and put calls; chosen at commit. */
+  destinationAgent?: string;
 }
 
 /** What REST and the dashboard socket expose: no verifiers. */
 export type TransferView = Omit<
   TransferRecord,
-  "tokenVerifier" | "tokenExpiresAt" | "renewalVerifier"
+  "tokenVerifier" | "tokenExpiresAt" | "renewalVerifier" | "destinationAgent"
 >;
 
+/** One entry of the dashboard's destination dropdown: a live hub host. */
 export interface TransferDestination {
-  name: string;
   hostId: string;
+  /** What the dropdown shows; the host id. */
+  label: string;
+  available: boolean;
+  /** Why an unavailable host cannot receive a transfer. */
+  reason?: string;
+  /** The host's home directory, when it reported one. */
+  home?: string;
+  acceptIncoming: boolean;
 }
-export interface TransferDestinationsResult {
-  enabled: boolean;
-  destinations: TransferDestination[];
+export type TransferDestinationsResult = TransferDestination[];
+
+/** Answer of `transfer.dest.info` on a destination host. */
+export interface TransferDestInfo {
+  home: string;
+  hostId: string;
+  acceptIncoming: boolean;
+  allowedRoots: string[];
+  hasHelper: boolean;
+}
+/** `transfer.helper`: one request for the destination's transfer helper. */
+export interface TransferHelperParams {
+  request: Record<string, unknown>;
+}
+/** `transfer.put`: one chunk of a staged file on the destination. */
+export interface TransferPutParams {
+  operationId: string;
+  /** Relative to the operation's stage directory. */
+  stagePath: string;
+  offset: number;
+  /** Base64 chunk. */
+  data: string;
+  final: boolean;
+  sha256?: string;
+  /** Permission bits of the source file, 0-511. */
+  mode?: number;
+}
+export interface TransferPutResult {
+  ok: true;
+  size: number;
+}
+
+/** Credential for the helper relay during one plan request: `hello` and
+ *  `inspect` against the plan's destination only. `id` takes the place of
+ *  the operation id in `/api/transfers/:id/worker/helper`. */
+export interface TransferPlanCredential {
+  id: string;
+  token: string;
+  /** Epoch ms. */
+  expiresAt: number;
+  hubUrl: string;
 }
 export interface TransferPlanParams {
+  /** Destination host id. */
   destination: string;
   projectMode?: TransferProjectMode;
+  /** Absolute, or `~/...` relative to the destination home. */
   destinationPath?: string;
+  planCredential: TransferPlanCredential;
 }
 /** `plan` and `preflight` are produced by the extension and shown by the
  *  dashboard; the hub does not interpret them. */
@@ -688,10 +751,16 @@ export interface TransferPlanResult {
   digest: string;
   plan: unknown;
   preflight: unknown;
+  /** The default or validated destination project path. */
+  destinationPath: string;
+  destinationHome: string;
 }
 export interface TransferCommitParams {
   planId: string;
   planDigest: string;
+  /** Destination host id. */
+  destination: string;
+  destinationPath?: string;
   projectMode: TransferProjectMode;
   acceptIncomplete: boolean;
   operation: {
@@ -741,7 +810,8 @@ export interface SessionMethodParams {
   "session.set_model_role": SetModelRoleParams;
   "session.usage": Record<string, never>;
   "terminal.open": { ticket: string; relayUrl: string };
-  "transfer.destinations": Record<string, never>;
+  "transfer.helper": TransferHelperParams;
+  "transfer.put": TransferPutParams;
   "transfer.plan": TransferPlanParams;
   "transfer.commit": TransferCommitParams;
 }
@@ -774,7 +844,8 @@ export interface SessionMethodResult {
   "session.usage": SessionUsageResult;
   "session.set_model_role": ModelRolesInfo;
   "terminal.open": { ok: true; directUrl?: string; directTicket?: string };
-  "transfer.destinations": TransferDestinationsResult;
+  "transfer.helper": Record<string, unknown>;
+  "transfer.put": TransferPutResult;
   "transfer.plan": TransferPlanResult;
   "transfer.commit": TransferCommitResult;
 }

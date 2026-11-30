@@ -283,17 +283,43 @@ const history = [
     modifiedAt: 1_700_000_000_000,
   },
 ];
-// Send to host: one configured destination, plans that report an existing
-// destination project, and one operation that advances a state on every
+// Send to host: three hub hosts (one unavailable), plans that report an
+// existing project at each host's default path and a new one at any other
+// path under its home, and one operation that advances a state on every
 // GET /api/transfers/:id until it completes.
-const transferDestination = { name: "buildbox", hostId: "buildbox-host" };
+const transferDestinations = [
+  {
+    hostId: "buildbox-host",
+    label: "buildbox",
+    available: true,
+    home: "/home/dev",
+    acceptIncoming: true,
+  },
+  {
+    hostId: "viewer",
+    label: "viewer",
+    available: true,
+    home: "/home/viewer",
+    acceptIncoming: true,
+  },
+  {
+    hostId: "offline-host",
+    label: "offline-host",
+    available: false,
+    reason: "No ompc session on this host accepts incoming transfers",
+    acceptIncoming: false,
+  },
+];
 const transferSequence = [
   "source-stopping",
   "source-stopping",
   "publishing",
   "completed",
 ] as const;
-const transferPlans = new Map<string, { digest: string; mode: string }>();
+const transferPlans = new Map<
+  string,
+  { digest: string; mode: string; path: string; edited: boolean }
+>();
 let transferPlanSeq = 0;
 let transfer: {
   id: string;
@@ -363,23 +389,44 @@ async function transferApi(
   if (!url.pathname.startsWith(scoped) || request.method !== "POST")
     return undefined;
   const route = url.pathname.slice(scoped.length);
-  if (route === "destinations")
-    return json({ enabled: true, destinations: [transferDestination] });
+  if (route === "destinations") return json(transferDestinations);
   if (route === "plan") {
     const body = (await request.json()) as {
       destination: string;
+      destinationPath?: string;
       projectMode?: string;
     };
-    if (body.destination !== transferDestination.name)
+    const destination = transferDestinations.find(
+      (d) => d.available && d.hostId === body.destination,
+    );
+    if (!destination)
       return Response.json({ error: "unknown destination" }, { status: 400 });
-    const mode = body.projectMode ?? "session-only";
+    const defaultPath = `${destination.home}/writer`;
+    const path = body.destinationPath ?? defaultPath;
+    if (!path.startsWith(`${destination.home}/`))
+      return Response.json(
+        {
+          error: `${path} is outside the allowed roots of ${destination.label}`,
+        },
+        { status: 400 },
+      );
+    // Only the default path holds an existing project.
+    const exists = path === defaultPath;
+    const mode = exists ? (body.projectMode ?? "session-only") : "create";
     const seq = ++transferPlanSeq;
     const planId = `plan-${seq}`;
     const digest = `digest-${seq}`;
-    transferPlans.set(planId, { digest, mode });
+    transferPlans.set(planId, {
+      digest,
+      mode,
+      path,
+      edited: body.destinationPath !== undefined,
+    });
     return json({
       planId,
       digest,
+      destinationPath: path,
+      destinationHome: destination.home,
       plan: {
         mode,
         entries:
@@ -407,9 +454,9 @@ async function transferApi(
         warnings: [],
       },
       preflight: {
-        destinationExists: true,
+        destinationExists: exists,
         sourceProject: "/work/writer",
-        destinationProject: "/home/dev/writer",
+        destinationProject: path,
         sessionId: "sess-fixture-1",
         title: "Writable room",
         launcherName: "writer",
@@ -430,16 +477,23 @@ async function transferApi(
   if (route === "commit") {
     const body = (await request.json()) as {
       destination: string;
+      destinationPath?: string;
       planId: string;
       planDigest: string;
       projectMode: string;
     };
     const plan = transferPlans.get(body.planId);
+    // A path is committed only when the user edited it.
     if (
-      body.destination !== transferDestination.name ||
+      !transferDestinations.some(
+        (d) => d.available && d.hostId === body.destination,
+      ) ||
       !plan ||
       plan.digest !== body.planDigest ||
-      plan.mode !== body.projectMode
+      plan.mode !== body.projectMode ||
+      (plan.edited
+        ? body.destinationPath !== plan.path
+        : "destinationPath" in body)
     )
       return Response.json(
         { error: "plan does not match the request" },
