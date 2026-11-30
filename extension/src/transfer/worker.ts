@@ -497,7 +497,7 @@ interface HelperInspect {
 	stagingSameFilesystem: boolean | null;
 }
 
-/** One destination host, reached through the hub relay. The destination applies its own path policy to every helper request. */
+/** One destination host, reached through the hub relay. */
 class Target {
 	constructor(
 		readonly rt: Runtime,
@@ -606,7 +606,7 @@ class Target {
 		};
 	}
 
-	/** Creates the staging directories. `totalBytes` is the declared size of everything that will be uploaded (the destination's byte cap). */
+	/** Creates the staging directories. `totalBytes` is the declared size of everything that will be uploaded. */
 	async stageDir(operationId: string, totalBytes?: number): Promise<StagingPaths> {
 		const reply = await this.call("stage-dir", { operationId, ...(totalBytes !== undefined && { totalBytes }) }, { retry: true });
 		const stagingRoot = replyAbsolutePath(reply, "stagingRoot");
@@ -698,7 +698,7 @@ function planTarget(rt: Runtime, request: PlanRequest): Target {
 	return new Target(rt, createRelay(client), request.destination);
 }
 
-/** Maps the session project below the source home to the same relative path below the destination home. */
+/** The default destination path: the source project with the source home replaced by the destination home. A project outside the source home keeps its absolute path. */
 async function mapProject(rt: Runtime, cwd: string, destinationHome: string, override: string | undefined): Promise<{ sourceProject: string; destinationProject: string }> {
 	const attempts: [string, string][] = [[path.resolve(cwd), path.resolve(rt.home)]];
 	try {
@@ -706,15 +706,15 @@ async function mapProject(rt: Runtime, cwd: string, destinationHome: string, ove
 	} catch {
 		// a missing project is reported by the manifest step
 	}
-	let failure: unknown;
+	let first: { sourceProject: string; destinationProject: string } | undefined;
 	for (const [project, home] of attempts) {
-		try {
-			return { sourceProject: project, destinationProject: resolveDestinationProject(project, home, destinationHome, override) };
-		} catch (error) {
-			failure ??= error;
-		}
+		const destinationProject = resolveDestinationProject(project, home, destinationHome, override);
+		first ??= { sourceProject: project, destinationProject };
+		// A path below the home maps the same way whichever spelling found it; try the real paths when the first spelling is outside.
+		const relative = path.relative(home, project);
+		if (override || !(relative === ".." || relative.startsWith(`..${path.sep}`))) return { sourceProject: project, destinationProject };
 	}
-	throw failure;
+	return first as { sourceProject: string; destinationProject: string };
 }
 
 async function sourceHead(file: string): Promise<string> {
@@ -752,12 +752,12 @@ function unsupportedUploads(projectPlan: ProjectPlan, mode: ProjectMode): string
 	const problems: string[] = [];
 	const symlinks = sent.filter((entry) => entry.kind === "symlink");
 	if (symlinks.length > 0) {
-		problems.push(`${symlinks.length} symlink(s) cannot be sent through the hub (first: ${symlinks[0]?.path}); only regular files are uploaded`);
+		problems.push(`${symlinks.length} symlink(s) cannot be sent (first: ${symlinks[0]?.path}).`);
 	}
 	if (mode === "create") {
 		const occupied = sent.filter((entry) => entry.kind !== "dir").map((entry) => entry.path);
 		const empty = sent.filter((entry) => entry.kind === "dir" && !occupied.some((file) => file.startsWith(`${entry.path}/`)));
-		if (empty.length > 0) problems.push(`${empty.length} empty director${empty.length === 1 ? "y" : "ies"} cannot be sent through the hub (first: ${empty[0]?.path})`);
+		if (empty.length > 0) problems.push(`${empty.length} empty folder(s) cannot be sent (first: ${empty[0]?.path}).`);
 	}
 	return problems;
 }
@@ -774,9 +774,9 @@ export async function plan(request: PlanRequest, ctx: WorkerContext = {}): Promi
 	const blockers: string[] = [];
 	const warnings: string[] = [];
 
-	if (hello.transferProtocol !== TRANSFER_PROTOCOL) blockers.push(`destination helper speaks protocol ${hello.transferProtocol}; this worker needs ${TRANSFER_PROTOCOL}`);
-	if (hello.ompBin === null) blockers.push("OMP is not installed on the destination");
-	if (hello.ompc === null) blockers.push("ompc is not installed on the destination");
+	if (hello.transferProtocol !== TRANSFER_PROTOCOL) blockers.push("The destination needs a newer omp-connected.");
+	if (hello.ompBin === null) blockers.push("OMP is not installed on the destination.");
+	if (hello.ompc === null) blockers.push("ompc is not installed on the destination.");
 
 	const sessionStat = await fs.stat(session.sessionFile).catch(() => undefined);
 	if (!sessionStat?.isFile()) throw new WorkerError("session-missing", "the session journal does not exist");
@@ -788,10 +788,10 @@ export async function plan(request: PlanRequest, ctx: WorkerContext = {}): Promi
 
 	let mode: ProjectMode = request.projectMode ?? (inspected.exists ? "session-only" : "create");
 	if (!inspected.exists && mode !== "create") {
-		blockers.push(`the destination project ${inspected.resolvedProject} does not exist; ${mode} needs an existing directory`);
+		blockers.push("The destination folder does not exist.");
 	}
-	if (inspected.exists && !inspected.isDirectory) blockers.push(`${inspected.resolvedProject} exists and is not a directory`);
-	if (inspected.exists && mode === "create") blockers.push(`${inspected.resolvedProject} already exists; choose update or session-only`);
+	if (inspected.exists && !inspected.isDirectory) blockers.push("The destination path is not a folder.");
+	if (inspected.exists && mode === "create") blockers.push("The destination folder already exists. Update it or send the session only.");
 
 	let projectPlan: ProjectPlan;
 	if (mode === "session-only" || (inspected.exists && !inspected.isDirectory)) {
@@ -807,19 +807,14 @@ export async function plan(request: PlanRequest, ctx: WorkerContext = {}): Promi
 			projectPlan = diffManifests({ root: sourceProject, entries: [], warnings: [] }, undefined, "session-only");
 		}
 	}
-	if (projectPlan.conflicts.length > 0) blockers.push(`${projectPlan.conflicts.length} project path(s) conflict with the destination; resolve them and plan again`);
+	if (projectPlan.conflicts.length > 0) blockers.push(`${projectPlan.conflicts.length} file(s) conflict with the destination. Resolve them and plan again.`);
 	blockers.push(...unsupportedUploads(projectPlan, mode));
 	for (const warning of projectPlan.warnings) warnings.push(warningText(warning));
-	if (mode === "update" && inspected.knownUsers.length > 0) blockers.push(`other processes use the destination project: ${inspected.knownUsers.join(", ")}`);
-	if (mode === "update" && inspected.gitDirty) warnings.push("the destination working tree has uncommitted changes");
-	if (inspected.session.existsLocally) {
-		const where = inspected.session.sessionFile ? ` (${inspected.session.sessionFile})` : "";
-		blockers.push(`the destination already holds a copy of this session${where}; remove it first, a transfer never overwrites a session`);
-	}
+	if (mode === "update" && inspected.knownUsers.length > 0) blockers.push("Other processes use the destination folder.");
+	if (mode === "update" && inspected.gitDirty) warnings.push("The destination folder has uncommitted changes.");
+	if (inspected.session.existsLocally) blockers.push("The destination already has a copy of this session. Remove it first.");
 	if (inspected.stagingSameFilesystem === false && mode !== "session-only") {
-		blockers.push(
-			"the destination project and the helper's journal directory (omp-connected/transfers under XDG_STATE_HOME or ~/.local/state) are on different filesystems; the staged project is moved into place, so the journal directory and the destination must share a filesystem",
-		);
+		blockers.push("The destination folder and the transfer folder are on different filesystems.");
 	}
 
 	const live = sessionIsLive(session);
@@ -830,17 +825,17 @@ export async function plan(request: PlanRequest, ctx: WorkerContext = {}): Promi
 		archive = await archiveFacts(rt, session.sessionFile, live);
 	} catch (error) {
 		if (!(error instanceof SessionArchiveError)) throw error;
-		blockers.push(`the session cannot be archived: ${error.message}`);
+		blockers.push("The session files cannot be read.");
 		archive = { children: 0, bytes: sessionStat.size, missingBlobs: [], skippedSymlinks: [], externalReferences: [], estimated: live };
 	}
-	if (live) warnings.push("the session is running; the archive is checked again after it stops");
-	warnings.push("the source copy of the session stays in place and stays resumable; resuming it later diverges from the destination copy");
-	if (archive.missingBlobs.length > 0) warnings.push(`${archive.missingBlobs.length} referenced image blob(s) are missing and will not travel`);
-	if (archive.externalReferences.length > 0) warnings.push(`${archive.externalReferences.length} path(s) in the session point outside the packed tree`);
-	if (archive.skippedSymlinks.length > 0) warnings.push(`${archive.skippedSymlinks.length} artifact symlink(s) will not be packed`);
+	if (live) warnings.push("The session is running. Its files are checked again after it stops.");
+	warnings.push("The original stays in place. Resuming it later will differ from the copy.");
+	if (archive.missingBlobs.length > 0) warnings.push(`${archive.missingBlobs.length} image(s) are missing and will not be copied.`);
+	if (archive.externalReferences.length > 0) warnings.push(`${archive.externalReferences.length} path(s) in the session point outside the copied files.`);
+	if (archive.skippedSymlinks.length > 0) warnings.push(`${archive.skippedSymlinks.length} symlink(s) in the session are not copied.`);
 
 	const needed = Math.ceil((archive.bytes + (mode === "session-only" ? 0 : projectPlan.totalBytes)) * 1.1) + 64 * 1024 * 1024;
-	if (hello.freeBytes !== null && hello.freeBytes < needed) blockers.push(`the destination has ${hello.freeBytes} bytes free; about ${needed} are needed`);
+	if (hello.freeBytes !== null && hello.freeBytes < needed) blockers.push("The destination has too little free space.");
 
 	const bound: BoundFacts = {
 		version: 1,
@@ -1279,7 +1274,7 @@ class TransferRun {
 		await this.#verifyProject(bound, inspected);
 		if (bound.sourceHead !== null) {
 			if (sessionIsLive(this.#request.session)) throw new WorkerError("source-changed", "the session started running after the plan was made");
-			if ((await sourceHead(bound.sessionFile)) !== bound.sourceHead) throw new WorkerError("source-changed", "the session changed after the plan was made");
+			if ((await sourceHead(bound.sessionFile)) !== bound.sourceHead) throw new WorkerError("source-changed", "The session changed after the plan was made.");
 		}
 	}
 
@@ -1430,7 +1425,7 @@ class TransferRun {
 		const archiveBytes = (await fs.stat(localArchive)).size;
 		const projectBytes = uploads.reduce((sum, file) => sum + file.bytes, 0);
 		// Always asked again: the helper keeps this idempotent, a cancel or cleanup may have removed the directories,
-		// and the declared total is the destination's byte cap for this operation.
+		// and the declared total is checked by the destination and sizes its free-space check.
 		const staging = await this.#target.stageDir(this.#id, archiveBytes + projectBytes);
 		await this.#saveProgress({ staging });
 
@@ -1543,7 +1538,7 @@ class TransferRun {
 			} catch (error) {
 				if (error instanceof HelperFailure && error.code === "project-restored") {
 					await this.#saveProgress({ restored: true });
-					throw new WorkerError("project-restored", "the destination refused the launch because the project change was restored; roll back the source session");
+					throw new WorkerError("project-restored", "The project change was restored, so the launch was refused. Roll back.");
 				}
 				if (!(error instanceof TargetUnreachable)) throw error;
 				// The reply may have been lost after the helper spawned; ask before deciding anything.
@@ -1578,7 +1573,7 @@ class TransferRun {
 				reason = typeof reply.reason === "string" ? reply.reason : "";
 			}
 			if (!arrival) {
-				if (Date.now() > deadline) throw new WorkerError("arrival-timeout", `the destination did not register in time${reason ? ` (${reason})` : ""}`);
+				if (Date.now() > deadline) throw new WorkerError("arrival-timeout", "The destination did not start in time.");
 				await this.pollHub();
 				await sleep(this.#rt.timing.arrivalPollMs);
 			}
@@ -1779,7 +1774,7 @@ class TransferRun {
 		const conflicts = Array.isArray(reply.conflicts) ? reply.conflicts.filter((entry): entry is string => typeof entry === "string").slice(0, 50) : [];
 		await this.#saveProgress({ restored: true });
 		await this.#hub.event({ state: record.state, progress: { restore: { restored, conflicts } } });
-		if (conflicts.length > 0) throw new WorkerError("restore-conflicts", `${conflicts.length} path(s) changed since the update and were left alone: ${conflicts.slice(0, 5).join(", ")}`);
+		if (conflicts.length > 0) throw new WorkerError("restore-conflicts", `${conflicts.length} file(s) changed since the update and were left alone.`);
 	}
 
 	async #cleanup(): Promise<void> {

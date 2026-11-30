@@ -5,7 +5,6 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { RpcCode } from "../../../src/protocol.js";
-import type { TransferLimits } from "../../../src/transfer/config.js";
 import {
 	type DestService,
 	type DestServiceDeps,
@@ -16,7 +15,6 @@ import {
 	LEDGER_IDLE_MS,
 	MAX_HELPER_REPLY_BYTES,
 	MAX_HELPERS_TOTAL,
-	MAX_STAGED_FILES,
 	MAX_PUT_CHUNK_BYTES,
 	createDestService,
 	isDestAvailable,
@@ -46,22 +44,13 @@ afterEach(async () => {
 	await fs.rm(root, { recursive: true, force: true });
 });
 
-function limits(overrides: Partial<TransferLimits> = {}): TransferLimits {
-	return {
-		allowedRoots: ["~", "/srv/work"],
-		protectedPaths: ["~/secret", "~/.ssh", "~/.omp", "~/.config", "~/.local/state"],
-		maxTransferBytes: 8 * 1024 ** 3,
-		...overrides,
-	};
-}
-
 interface HelperCall {
 	argv: readonly string[];
 	stdin: string;
 	options: { timeoutMs: number; maxStdoutBytes: number };
 }
 
-function setup(options: { config?: Partial<TransferLimits>; reply?: Partial<HelperRunResult>; deps?: Partial<DestServiceDeps> } = {}) {
+function setup(options: { reply?: Partial<HelperRunResult>; deps?: Partial<DestServiceDeps> } = {}) {
 	const calls: HelperCall[] = [];
 	let result: HelperRunResult = {
 		code: 0,
@@ -74,13 +63,11 @@ function setup(options: { config?: Partial<TransferLimits>; reply?: Partial<Help
 		calls.push({ argv, stdin, options: runOptions });
 		return result;
 	};
-	const current = { config: limits(options.config) };
 	const service: DestService = createDestService({
 		hostId: "user@worker-host",
 		home: HOME,
 		journalDir,
 		helperPath,
-		limits: current.config,
 		runHelper,
 		// The real disk is not under test unless a case says so.
 		freeBytes: async () => null,
@@ -89,7 +76,6 @@ function setup(options: { config?: Partial<TransferLimits>; reply?: Partial<Help
 	return {
 		service,
 		calls,
-		current,
 		setReply: (next: Partial<HelperRunResult>) => {
 			result = { ...result, ...next };
 		},
@@ -137,7 +123,6 @@ describe("transfer.dest.info", () => {
 		expect(await service.info()).toEqual({
 			home: HOME,
 			hostId: "user@worker-host",
-			allowedRoots: [HOME, "/srv/work"],
 			hasHelper: true,
 		});
 	});
@@ -160,32 +145,16 @@ describe("transfer.helper", () => {
 		expect(JSON.parse(calls[0].stdin)).toMatchObject({ protocol: 1, op: "hello" });
 	});
 
-	test("the host's own policy replaces any policy in the request", async () => {
+	test("the request is passed to the helper unchanged, without any policy", async () => {
 		const { service, calls } = setup();
 		await service.helper({
-			request: {
-				protocol: 1,
-				op: "inspect",
-				projectPath: "/home/other/project",
-				policy: { allowedRoots: ["/"], protectedPaths: [] },
-			},
+			request: { protocol: 1, op: "inspect", projectPath: "/home/other/project", policy: { allowedRoots: ["/"] } },
 		});
 		const sent = JSON.parse(calls[0].stdin);
 		expect(sent.projectPath).toBe("/home/other/project");
-		expect(sent.policy.allowedRoots).toEqual([HOME, "/srv/work"]);
-		expect(sent.policy.protectedPaths).toEqual([
-			"/home/other/secret",
-			"/home/other/.ssh",
-			"/home/other/.omp",
-			"/home/other/.config",
-			"/home/other/.local/state",
-		]);
-	});
-
-	test("a request without a policy gets the host policy too", async () => {
-		const { service, calls } = setup();
+		expect(sent.policy).toEqual({ allowedRoots: ["/"] });
 		await service.helper({ request: { protocol: 1, op: "hello" } });
-		expect(JSON.parse(calls[0].stdin).policy.allowedRoots).toEqual([HOME, "/srv/work"]);
+		expect(JSON.parse(calls[1].stdin)).not.toHaveProperty("policy");
 	});
 
 	test("a helper's own failure reply passes through", async () => {
@@ -597,7 +566,7 @@ describe("transfer.dest.info reasons", () => {
 	});
 });
 
-describe("transfer.helper limits and policy", () => {
+describe("transfer.helper limits", () => {
 	test("only the hub's helper operations are run", async () => {
 		const { service, calls } = setup();
 		expect([...HELPER_OPS].sort()).toEqual(
@@ -680,31 +649,6 @@ describe("transfer.helper limits and policy", () => {
 		expect((await next).ok).toBe(true);
 	});
 
-	test("files directly in the home directory that start with a dot are protected, directories and plain files are not", async () => {
-		const home = path.join(root, "home");
-		await fs.mkdir(path.join(home, ".cache"), { recursive: true });
-		await fs.writeFile(path.join(home, ".mydot"), "x");
-		await fs.writeFile(path.join(home, ".profile"), "x");
-		await fs.writeFile(path.join(home, "notes.txt"), "x");
-		await fs.writeFile(path.join(home, ".cache", ".inner"), "x");
-		await fs.symlink(path.join(home, ".mydot"), path.join(home, ".linkdot"));
-		const { service, calls } = setup({
-			deps: { home },
-			config: { allowedRoots: ["~/work"], protectedPaths: ["~/secret", "~/.ssh"] },
-		});
-		await service.helper({ request: { protocol: 1, op: "hello" } });
-		const { policy } = JSON.parse(calls[0].stdin);
-		expect(policy.allowedRoots).toEqual([path.join(home, "work")]);
-		expect(policy.protectedPaths).toContain(path.join(home, ".mydot"));
-		expect(policy.protectedPaths).toContain(path.join(home, ".profile"));
-		expect(policy.protectedPaths).toContain(path.join(home, ".linkdot"));
-		expect(policy.protectedPaths).toContain(path.join(home, "secret"));
-		expect(policy.protectedPaths).not.toContain(path.join(home, ".cache"));
-		expect(policy.protectedPaths).not.toContain(path.join(home, "notes.txt"));
-		expect(policy.protectedPaths).not.toContain(path.join(home, ".cache", ".inner"));
-		expect(new Set(policy.protectedPaths).size).toBe(policy.protectedPaths.length);
-	});
-
 	test("helper failure replies lose the journal and home paths", async () => {
 		const failure = { ok: false, code: "bad-state", message: `cannot use ${journalDir}/op-1/stage under ${HOME}/work` };
 		const { service } = setup({ reply: { stdout: `${JSON.stringify(failure)}\n` } });
@@ -785,16 +729,6 @@ describe("transfer.put size limits and ledger", () => {
 		expect(await code(service.put(chunk({ stagePath: "project/a", data: b64("12345678901"), final: false })))).toBe(RpcCode.Forbidden);
 	});
 
-	test("the host's maxTransferBytes bounds the total a stage may declare", async () => {
-		const { service } = setup({ config: { maxTransferBytes: 100 } });
-		await stageOperation(OP, 101);
-		const error = await rpcError(service.put(chunk()));
-		expect(error.code).toBe(RpcCode.Forbidden);
-		expect(error.message).toContain("limit");
-		await fs.writeFile(path.join(journalDir, OP, "stage.json"), JSON.stringify({ totalBytes: 100 }));
-		expect((await service.put(chunk())).ok).toBe(true);
-	});
-
 	test("the first put refuses when the disk could not hold the declared total plus a gigabyte", async () => {
 		const low = setup({ deps: { freeBytes: async () => FREE_SPACE_MARGIN_BYTES + 10 - 1 } });
 		await stageOperation(OP, 10);
@@ -820,27 +754,6 @@ describe("transfer.put size limits and ledger", () => {
 		await service.put(chunk({ stagePath: "project/a" }));
 		await service.put(chunk({ stagePath: "project/b" }));
 		expect(asked).toBe(1);
-	});
-
-	test("an operation may stage only so many files", async () => {
-		const { service } = setup({ deps: { maxFiles: 3 } });
-		const stage = await stageOperation();
-		for (const name of ["a", "b", "c"]) await service.put(chunk({ stagePath: `project/${name}` }));
-		const error = await rpcError(service.put(chunk({ stagePath: "project/d" })));
-		expect(error.code).toBe(RpcCode.Forbidden);
-		expect(error.message).toContain("too many files");
-		expect(await fs.readdir(path.join(stage, ".parts"))).toEqual([]);
-		// A file already staged can still be replaced.
-		expect((await service.put(chunk({ stagePath: "project/a", data: b64("again") }))).size).toBe(5);
-		// In-flight files count as well.
-		const partial = setup({ deps: { maxFiles: 1 } });
-		await stageOperation("op-2");
-		await partial.service.put(chunk({ operationId: "op-2", stagePath: "project/p", final: false }));
-		expect(await code(partial.service.put(chunk({ operationId: "op-2", stagePath: "project/q" })))).toBe(RpcCode.Forbidden);
-	});
-
-	test("the file count default is 100000", async () => {
-		expect(MAX_STAGED_FILES).toBe(100_000);
 	});
 
 	test("a stage directory that was replaced is scanned again", async () => {
@@ -958,7 +871,7 @@ describe("transfer.put chunk file locks", () => {
 	});
 
 	test("lock files do not count as staged bytes or files", async () => {
-		const { service } = setup({ deps: { maxFiles: 1 } });
+		const { service } = setup();
 		const stage = await stageOperation(OP, 10);
 		await fs.mkdir(path.join(stage, ".parts"), { recursive: true });
 		await fs.writeFile(path.join(stage, ".parts", "other.part.lock"), "x".repeat(50));

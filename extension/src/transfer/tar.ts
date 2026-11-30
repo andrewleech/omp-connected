@@ -7,6 +7,7 @@ import { type FileHandle, open } from "node:fs/promises";
 export const TAR_BLOCK = 512;
 const COPY_CHUNK = 1024 * 1024;
 const MAX_PAX_BYTES = 64 * 1024;
+const MAX_USTAR_SIZE = 0o77777777777;
 
 export class TarError extends Error {
 	constructor(message: string) {
@@ -23,8 +24,8 @@ export interface TarEntry {
 }
 
 export interface TarLimits {
+	/** Memory bound for the header list: more entries than this are refused. */
 	maxEntries: number;
-	maxEntryBytes: number;
 }
 
 function octal(value: number, width: number): Buffer {
@@ -91,13 +92,18 @@ export class TarWriter {
 	async addFile(name: string, source: TarSource): Promise<void> {
 		const size = "buffer" in source ? source.buffer.length : source.size;
 		if (name === "" || name.includes("\0")) throw new TarError("invalid member name");
-		if (Buffer.byteLength(name) > 100) {
-			const pax = paxRecord("path", name);
+		const records: Buffer[] = [];
+		if (Buffer.byteLength(name) > 100) records.push(paxRecord("path", name));
+		// The ustar size field holds at most 8 GiB - 1; a PAX record carries larger sizes.
+		const oversize = size > MAX_USTAR_SIZE;
+		if (oversize) records.push(paxRecord("size", String(size)));
+		if (records.length > 0) {
+			const pax = Buffer.concat(records);
 			await this.#write(header(`PaxHeader/${this.#position}`, pax.length, "x"));
 			await this.#write(pax);
 			await this.#write(Buffer.alloc((TAR_BLOCK - (pax.length % TAR_BLOCK)) % TAR_BLOCK));
 		}
-		await this.#write(header(name, size, "0"));
+		await this.#write(header(name, oversize ? 0 : size, "0"));
 		if ("buffer" in source) {
 			await this.#write(source.buffer);
 		} else {
@@ -230,7 +236,6 @@ export async function listTar(handle: FileHandle, fileSize: number, limits: TarL
 			}
 			pax = undefined;
 		}
-		if (size > limits.maxEntryBytes) throw new TarError(`entry ${JSON.stringify(name.slice(0, 120))} is larger than the ${limits.maxEntryBytes} byte limit`);
 		const dataPadded = Math.ceil(size / TAR_BLOCK) * TAR_BLOCK;
 		if (dataStart + dataPadded > fileSize) throw new TarError("the archive ends inside an entry");
 		if (entries.length >= limits.maxEntries) throw new TarError(`the archive has more than ${limits.maxEntries} entries`);

@@ -408,65 +408,41 @@ describe("inspect", () => {
 		expect(reply.session).toEqual({ existsLocally: false, sessionFile: null });
 	});
 
-	test("protected, home and out-of-root paths fail the path policy", async () => {
-		const cases = [join(home, ".ssh", "proj"), join(home, ".ssh"), join(home, ".local", "state", "x"), home, "/", "/etc/project", join(home, ".config")];
-		for (const projectPath of cases) {
+	test("paths equal to, inside or above the journal directory fail with invalid-path", async () => {
+		await mkdir(journalDir, { recursive: true });
+		for (const projectPath of [journalDir, join(journalDir, "x", "proj"), dirname(journalDir), root, "/"]) {
 			const reply = await call({ op: "inspect", sessionId: SID, projectPath });
-			expect(fail(reply).code).toBe("path-policy");
+			expect(fail(reply).code).toBe("invalid-path");
 		}
 	});
 
-	test("a request policy cannot remove the built-in protections", async () => {
-		const reply = await call({
-			op: "inspect",
-			sessionId: SID,
-			projectPath: join(home, ".ssh", "proj"),
-			policy: { allowedRoots: ["~"], protectedPaths: [] },
-		});
-		expect(fail(reply).code).toBe("path-policy");
+	test("a symlink into the journal directory and a dangling symlink are rejected", async () => {
+		await mkdir(journalDir, { recursive: true });
+		await symlink(journalDir, join(home, "to-journal"));
+		await symlink(join(root, "missing-target"), join(home, "dangling"));
+		for (const projectPath of [join(home, "to-journal", "proj"), join(home, "dangling", "proj")]) {
+			const reply = await call({ op: "inspect", sessionId: SID, projectPath });
+			expect(fail(reply).code).toBe("invalid-path");
+		}
 	});
 
-	test("a request policy can add protected paths and narrow allowed roots", async () => {
-		const protectedReply = await call({
-			op: "inspect",
-			sessionId: SID,
-			projectPath: join(home, "vault", "proj"),
-			policy: { allowedRoots: ["~"], protectedPaths: [join(home, "vault")] },
-		});
-		expect(fail(protectedReply).code).toBe("path-policy");
-		const rootsReply = await call({
-			op: "inspect",
-			sessionId: SID,
-			projectPath: join(home, "elsewhere", "proj"),
-			policy: { allowedRoots: [join(home, "work")], protectedPaths: [] },
-		});
-		expect(fail(rootsReply).code).toBe("path-policy");
-		const allowed = await ok({
-			op: "inspect",
-			sessionId: SID,
-			projectPath: join(home, "work", "proj"),
-			policy: { allowedRoots: ["~/work"], protectedPaths: [] },
-		});
-		expect(allowed.exists).toBe(false);
+	test("any directory outside the journal directory is accepted", async () => {
+		await mkdir(join(home, ".config"), { recursive: true });
+		for (const projectPath of [join(home, ".ssh", "proj"), join(home, ".config"), home, join(root, "outside-home", "proj")]) {
+			const reply = await ok({ op: "inspect", sessionId: SID, projectPath });
+			expect(reply.resolvedProject).toBe(projectPath);
+		}
+		expect((await ok({ op: "inspect", sessionId: SID, projectPath: join(home, ".config") })).exists).toBe(true);
 	});
 
-	test("a symlink escaping the allowed root is rejected", async () => {
-		await mkdir(join(root, "outside"), { recursive: true });
-		await mkdir(join(home, "work"), { recursive: true });
-		await symlink(join(root, "outside"), join(home, "work", "link"));
-		const reply = await call({
-			op: "inspect",
-			sessionId: SID,
-			projectPath: join(home, "work", "link", "proj"),
-			policy: { allowedRoots: ["~/work"], protectedPaths: [] },
-		});
-		expect(fail(reply).code).toBe("path-policy");
+	test("a policy field in the request is ignored", async () => {
+		const projectPath = join(home, ".ssh", "proj");
+		const reply = await ok({ op: "inspect", sessionId: SID, projectPath, policy: { allowedRoots: [1] } });
+		expect(reply.resolvedProject).toBe(projectPath);
 	});
 
-	test("malformed policy and exclude are rejected", async () => {
+	test("malformed exclude is rejected", async () => {
 		const projectPath = join(home, "proj");
-		expect(fail(await call({ op: "inspect", sessionId: SID, projectPath, policy: "x" })).code).toBe("invalid-request");
-		expect(fail(await call({ op: "inspect", sessionId: SID, projectPath, policy: { allowedRoots: [1] } })).code).toBe("invalid-request");
 		expect(fail(await call({ op: "inspect", sessionId: SID, projectPath, exclude: "x" })).code).toBe("invalid-request");
 	});
 });
@@ -528,7 +504,7 @@ describe("import-session", () => {
 		expect(await exists(where.artifacts)).toBe(false);
 	});
 
-	test("a missing archive, a foreign session id and a protected cwd are refused", async () => {
+	test("a missing archive, a foreign session id and a cwd inside the journal directory are refused", async () => {
 		const op = newOp();
 		await prepare(op);
 		const cwd = join(home, "proj");
@@ -536,8 +512,8 @@ describe("import-session", () => {
 		expect(fail(await call({ op: "import-session", operationId: op, sessionId: SID, cwd })).code).toBe("archive-missing");
 		expect(fail(await call({ op: "import-session", operationId: op, sessionId: "other", cwd })).code).toBe("session-mismatch");
 		await stageArchive(op);
-		for (const bad of [home, join(home, ".ssh"), join(home, ".omp", "agent")]) {
-			expect(fail(await call({ op: "import-session", operationId: op, sessionId: SID, cwd: bad })).code).toBe("path-policy");
+		for (const bad of [journalDir, join(journalDir, op, "stage")]) {
+			expect(fail(await call({ op: "import-session", operationId: op, sessionId: SID, cwd: bad })).code).toBe("invalid-path");
 		}
 		expect(await listTree(dataRoot())).toEqual([]);
 		expect((await journal().load(op))?.state).toBe("prepared");
@@ -886,12 +862,17 @@ describe("publish-project", () => {
 		expect((await journal().load(op))?.error?.code).toBe("destination-changed");
 	});
 
-	test("destRoot runs through the path policy and the recorded project", async () => {
+	test("destRoot accepts any directory outside the journal directory and checks the recorded project", async () => {
 		const op = newOp();
 		await prepare(op);
-		for (const destRoot of [home, join(home, ".ssh", "p"), join(home, ".omp"), "/tmp-outside-home/p", join(home, ".local", "state", "omp-connected")]) {
+		for (const destRoot of [journalDir, join(journalDir, op), dirname(journalDir)]) {
 			const reply = await call({ op: "publish-project", operationId: op, mode: "session-only", destRoot });
-			expect(fail(reply).code).toBe("path-policy");
+			expect(fail(reply).code).toBe("invalid-path");
+		}
+		await mkdir(join(home, ".ssh", "p"), { recursive: true });
+		for (const destRoot of [home, join(home, ".ssh", "p")]) {
+			const reply = await ok({ op: "publish-project", operationId: op, mode: "session-only", destRoot });
+			expect(reply).toMatchObject({ mode: "session-only", destRoot });
 		}
 		const op2 = newOp();
 		await mkdir(join(home, "proj"), { recursive: true });
@@ -976,7 +957,7 @@ describe("launch", () => {
 
 		expect(fail(await call(launchRequest(op, join(placed(cwd).dir, "other.jsonl"), cwd))).code).toBe("session-mismatch");
 		expect(fail(await call(launchRequest(op, file, join(home, "missing")))).code).toBe("cwd-missing");
-		expect(fail(await call(launchRequest(op, file, home))).code).toBe("path-policy");
+		expect(fail(await call(launchRequest(op, file, join(journalDir, op)))).code).toBe("invalid-path");
 		expect(fail(await call(launchRequest(op, file, cwd, { name: "bad name" }))).code).toBe("invalid-request");
 		expect(fail(await call(launchRequest(op, file, cwd, { name: "-x" }))).code).toBe("invalid-request");
 		expect(fail(await call(launchRequest(op, file, cwd, { nonce: "a b" }))).code).toBe("invalid-request");
@@ -1831,7 +1812,6 @@ describe("inspect stagingSameFilesystem", () => {
 			op: "inspect",
 			sessionId: SID,
 			projectPath: join(shm, `ompc-helper-test-${process.pid}`, "proj"),
-			policy: { allowedRoots: [shm], protectedPaths: [] },
 		});
 		expect(reply.stagingSameFilesystem).toBe(false);
 	});
@@ -1942,61 +1922,56 @@ describe("stage-dir totalBytes and stage-status", () => {
 	});
 });
 
-describe("request policy bounds the session cwd", () => {
-	async function stagedOperation(): Promise<string> {
-		return (await stagedImport()).op;
-	}
-
-	test("import-session refuses a cwd outside the policy's allowed roots and unpacks nothing", async () => {
-		const op = await stagedOperation();
-		const cwd = join(home, "proj");
-		await mkdir(cwd, { recursive: true });
-		const policy = { allowedRoots: [join(home, "work")], protectedPaths: [] };
-		expect(fail(await call({ op: "import-session", operationId: op, sessionId: SID, cwd, policy })).code).toBe("path-policy");
+describe("session cwd", () => {
+	test("import-session refuses a cwd inside or above the journal directory and places nothing", async () => {
+		const { op } = await stagedImport();
+		for (const cwd of [journalDir, join(journalDir, op), dirname(journalDir), root]) {
+			expect(fail(await call({ op: "import-session", operationId: op, sessionId: SID, cwd })).code).toBe("invalid-path");
+		}
 		expect(await listTree(dataRoot())).toEqual([]);
 		expect((await journal().load(op))?.state).toBe("prepared");
 	});
 
-	test("import-session accepts a cwd under an allowed root outside the home", async () => {
-		const op = await stagedOperation();
+	test("import-session accepts a cwd outside the home", async () => {
+		const { op } = await stagedImport();
 		const cwd = join(root, "outside-home", "proj");
-		const policy = { allowedRoots: [join(root, "outside-home")], protectedPaths: [] };
-		const reply = await ok({ op: "import-session", operationId: op, sessionId: SID, cwd, policy });
+		const reply = await ok({ op: "import-session", operationId: op, sessionId: SID, cwd });
 		expect(reply.state).toBe("publishing");
 		expect(reply.sessionFile).toBe(placed(cwd).journal);
 		expect(JSON.parse(((await readFile(reply.sessionFile as string, "utf8")).split("\n")[1]) as string).cwd).toBe(cwd);
 	});
 
-	test("the same cwd is refused without that root, using the default roots", async () => {
-		const op = await stagedOperation();
-		const cwd = join(root, "outside-home", "proj");
-		expect(fail(await call({ op: "import-session", operationId: op, sessionId: SID, cwd })).code).toBe("path-policy");
-	});
-
-	test("a request policy cannot drop the built-in protected paths for cwd", async () => {
-		const op = await stagedOperation();
-		const policy = { allowedRoots: ["~"], protectedPaths: [] };
-		for (const cwd of [join(home, ".ssh", "p"), join(home, ".omp", "agent"), join(home, ".local", "state", "x")]) {
-			expect(fail(await call({ op: "import-session", operationId: op, sessionId: SID, cwd, policy })).code).toBe("path-policy");
+	test("import-session accepts the home directory and its dot directories", async () => {
+		for (const cwd of [join(home, ".ssh", "p"), join(home, ".omp", "agent"), home]) {
+			const { op } = await stagedImport();
+			const reply = await ok({ op: "import-session", operationId: op, sessionId: SID, cwd });
+			expect(reply.sessionFile).toBe(placed(cwd).journal);
+			expect(await exists(placed(cwd).journal)).toBe(true);
+			expect(await ok({ op: "rollback", operationId: op })).toMatchObject({ importedCopyKept: false });
+			expect(await exists(placed(cwd).journal)).toBe(false);
 		}
 	});
 
-	test("launch applies the request policy to cwd before consuming the intent", async () => {
+	test("a policy field on import-session is ignored", async () => {
+		const { request } = await stagedImport();
+		expect((await ok({ ...request, policy: "x" })).state).toBe("publishing");
+	});
+
+	test("launch refuses a cwd inside the journal directory before consuming the intent", async () => {
 		const op = newOp();
 		const { sessionFile, cwd } = await importedOperation(op);
-		const policy = { allowedRoots: [join(home, "work")], protectedPaths: [] };
-		const reply = await call({ op: "launch", operationId: op, sessionFile, cwd, name: "moved", nonce: "pol-1", policy });
-		expect(fail(reply).code).toBe("path-policy");
+		const reply = await call({ op: "launch", operationId: op, sessionFile, cwd: join(journalDir, op), name: "moved", nonce: "pol-1" });
+		expect(fail(reply).code).toBe("invalid-path");
 		expect(spawns).toHaveLength(0);
 		expect((await journal().load(op))?.launch).toBeUndefined();
 		expect(await ok({ op: "launch", operationId: op, sessionFile, cwd, name: "moved", nonce: "pol-1" })).toMatchObject({ launched: true });
 	});
 
-	test("a malformed policy on import-session is invalid-request", async () => {
-		const op = await stagedOperation();
-		const cwd = join(home, "proj");
-		expect(fail(await call({ op: "import-session", operationId: op, sessionId: SID, cwd, policy: "x" })).code).toBe("invalid-request");
-		expect(fail(await call({ op: "import-session", operationId: op, sessionId: SID, cwd, policy: { allowedRoots: [1] } })).code).toBe("invalid-request");
+	test("launch accepts any existing directory as cwd", async () => {
+		const op = newOp();
+		const { sessionFile } = await importedOperation(op);
+		expect(await ok({ op: "launch", operationId: op, sessionFile, cwd: home, name: "moved", nonce: "any-1" })).toMatchObject({ launched: true });
+		expect(spawns[0]?.cwd).toBe(home);
 	});
 });
 

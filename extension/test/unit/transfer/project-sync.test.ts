@@ -380,11 +380,11 @@ describe("resolveDestinationProject", () => {
 		expect(resolveDestinationProject("/home/user/work/", "/home/user/", "/home/other")).toBe("/home/other/work");
 	});
 
-	test("throws when the project is outside the source home or is the home", async () => {
-		for (const project of ["/opt/proj", "/home/user2/proj", "/home/user", "/home"]) {
-			expect(() => resolveDestinationProject(project, "/home/user", "/home/other")).toThrow(ProjectSyncError);
+	test("a project outside the source home keeps its absolute path; the home maps to the destination home", () => {
+		for (const project of ["/opt/proj", "/home/user2/proj", "/home"]) {
+			expect(resolveDestinationProject(project, "/home/user", "/home/other")).toBe(project);
 		}
-		expect(await codeOf(() => resolveDestinationProject("/opt/proj", "/home/user", "/home/other"))).toBe("project-outside-home");
+		expect(resolveDestinationProject("/home/user", "/home/user", "/home/other")).toBe("/home/other");
 	});
 
 	test("an override wins, expands ~ against the destination home and must be absolute without '..'", () => {
@@ -397,69 +397,55 @@ describe("resolveDestinationProject", () => {
 
 describe("validateDestinationPath", () => {
 	let home: string;
-	let policy: { home: string; allowedRoots: string[]; protectedPaths: string[] };
+	let options: { home: string; avoid: string[] };
 
 	beforeEach(async () => {
 		home = path.join(base, "home");
 		await mkdir(home, ".");
 		await mkdir(home, ".ssh");
 		await mkdir(home, "work");
-		policy = { home, allowedRoots: ["~"], protectedPaths: ["~/.ssh", "~/.omp", "~/.config/omp-connected"] };
+		options = { home, avoid: [path.join(base, "state", "transfers")] };
 	});
 
-	test("accepts a new project below an allowed root and returns the canonical path", async () => {
-		expect(await validateDestinationPath(path.join(home, "work", "new proj", "ü"), policy)).toBe(
+	test("accepts a new project and returns the canonical path", async () => {
+		expect(await validateDestinationPath(path.join(home, "work", "new proj", "ü"), options)).toBe(
 			path.join(home, "work", "new proj", "ü"),
 		);
-		expect(await validateDestinationPath("~/work/x", policy)).toBe(path.join(home, "work", "x"));
+		expect(await validateDestinationPath("~/work/x", options)).toBe(path.join(home, "work", "x"));
 	});
 
-	test("canonicalises a symlinked ancestor that stays inside the allowed root", async () => {
+	test("accepts any absolute path: outside home, the home itself and dot directories", async () => {
+		expect(await validateDestinationPath(path.join(base, "outside", "p"), options)).toBe(path.join(base, "outside", "p"));
+		expect(await validateDestinationPath(home, options)).toBe(home);
+		expect(await validateDestinationPath("~", options)).toBe(home);
+		expect(await validateDestinationPath(path.join(home, ".ssh", "proj"), options)).toBe(path.join(home, ".ssh", "proj"));
+	});
+
+	test("canonicalises a symlinked ancestor", async () => {
 		await fs.symlink(path.join(home, "work"), path.join(home, "alias"));
-		expect(await validateDestinationPath(path.join(home, "alias", "p"), policy)).toBe(path.join(home, "work", "p"));
+		expect(await validateDestinationPath(path.join(home, "alias", "p"), options)).toBe(path.join(home, "work", "p"));
 	});
 
-	test("rejects the home directory and the filesystem root", async () => {
-		expect(await codeOf(validateDestinationPath(home, policy))).toBe("path-policy");
-		expect(await codeOf(validateDestinationPath(`${home}/`, policy))).toBe("path-policy");
-		expect(await codeOf(validateDestinationPath("~", policy))).toBe("path-policy");
-		expect(await codeOf(validateDestinationPath("/", { ...policy, allowedRoots: ["/"] }))).toBe("path-policy");
-	});
-
-	test("rejects protected paths, their descendants and their ancestors", async () => {
-		for (const candidate of [
-			path.join(home, ".ssh"),
-			path.join(home, ".ssh", "keys"),
-			path.join(home, ".omp", "agent"),
-			path.join(home, ".config"),
-			path.join(home, ".config", "omp-connected", "transfers"),
-		]) {
-			expect(await codeOf(validateDestinationPath(candidate, policy))).toBe("path-policy");
+	test("rejects the avoided directory, its descendants and its ancestors", async () => {
+		const journal = options.avoid[0] as string;
+		for (const candidate of [journal, path.join(journal, "op-1", "stage"), path.join(base, "state"), base]) {
+			expect(await codeOf(validateDestinationPath(candidate, options))).toBe("invalid-path");
 		}
+		expect(await validateDestinationPath(path.join(base, "state-other", "p"), options)).toBe(path.join(base, "state-other", "p"));
 	});
 
-	test("rejects paths outside the allowed roots and an allowed root itself", async () => {
-		const narrow = { ...policy, allowedRoots: ["~/work"] };
-		expect(await codeOf(validateDestinationPath(path.join(home, "other"), narrow))).toBe("path-policy");
-		expect(await codeOf(validateDestinationPath(path.join(base, "outside"), policy))).toBe("path-policy");
-		expect(await codeOf(validateDestinationPath(path.join(home, "work"), narrow))).toBe("path-policy");
-		expect(await validateDestinationPath(path.join(home, "work", "p"), narrow)).toBe(path.join(home, "work", "p"));
-	});
-
-	test("rejects symlink escapes and symlinks into protected paths", async () => {
-		const outside = path.join(base, "outside");
-		await mkdir(outside, ".");
-		await fs.symlink(outside, path.join(home, "escape"));
-		await fs.symlink(path.join(home, ".ssh"), path.join(home, "sneaky"));
+	test("rejects a symlink that leads into the avoided directory and a dangling symlink", async () => {
+		await mkdir(base, "state");
+		await mkdir(base, "state/transfers");
+		await fs.symlink(options.avoid[0] as string, path.join(home, "sneaky"));
 		await fs.symlink(path.join(base, "nowhere"), path.join(home, "dangling"));
-		expect(await codeOf(validateDestinationPath(path.join(home, "escape", "proj"), policy))).toBe("path-policy");
-		expect(await codeOf(validateDestinationPath(path.join(home, "sneaky", "proj"), policy))).toBe("path-policy");
-		expect(await codeOf(validateDestinationPath(path.join(home, "dangling", "proj"), policy))).toBe("path-policy");
+		expect(await codeOf(validateDestinationPath(path.join(home, "sneaky", "proj"), options))).toBe("invalid-path");
+		expect(await codeOf(validateDestinationPath(path.join(home, "dangling", "proj"), options))).toBe("invalid-path");
 	});
 
 	test("rejects relative paths, traversal and NUL bytes", async () => {
 		for (const candidate of ["work/p", `${home}/work/../../outside`, `${home}/work/../work/p`, `${home}/a\0b`]) {
-			expect(await codeOf(validateDestinationPath(candidate, policy))).toBe("path-policy");
+			expect(await codeOf(validateDestinationPath(candidate, options))).toBe("invalid-path");
 		}
 	});
 });

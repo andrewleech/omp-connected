@@ -11,7 +11,6 @@ import { accessSync, constants as fsc, statSync, type Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import { homedir, hostname as osHostname, userInfo } from "node:os";
 import * as path from "node:path";
-import { DEFAULT_ALLOWED_ROOTS, DEFAULT_PROTECTED_PATHS } from "./config.js";
 import {
 	defaultJournalDir,
 	JournalError,
@@ -361,28 +360,9 @@ function stringList(value: unknown, label: string): string[] | undefined {
 	return value as string[];
 }
 
-interface PathPolicy {
-	home: string;
-	allowedRoots: string[];
-	protectedPaths: string[];
-}
-
-/** Request policy unioned with the built-in protected paths and the journal directory. */
-function readPolicy(deps: HelperDeps, raw: unknown): PathPolicy {
-	if (raw !== undefined && !isObject(raw)) throw invalid("policy must be an object");
-	const policy = (raw ?? {}) as Record<string, unknown>;
-	const allowedRoots = stringList(policy.allowedRoots, "policy.allowedRoots") ?? [...DEFAULT_ALLOWED_ROOTS];
-	const requested = stringList(policy.protectedPaths, "policy.protectedPaths") ?? [];
-	return {
-		home: deps.home,
-		allowedRoots,
-		protectedPaths: [...new Set([...DEFAULT_PROTECTED_PATHS, ...requested, deps.journalDir])],
-	};
-}
-
-/** Only the built-in protections; used for paths the request cannot attach a policy to. */
-function builtinPolicy(deps: HelperDeps): PathPolicy {
-	return { home: deps.home, allowedRoots: ["/"], protectedPaths: [...DEFAULT_PROTECTED_PATHS, deps.journalDir] };
+/** Options for `validateDestinationPath`: `~` expands against home, and the journal directory is never a project target. */
+function pathOptions(deps: HelperDeps): { home: string; avoid: string[] } {
+	return { home: deps.home, avoid: [deps.journalDir] };
 }
 
 function nonceEquals(a: string, b: string): boolean {
@@ -492,14 +472,13 @@ async function recordFailure(ctx: Ctx, id: string, error: unknown): Promise<void
 }
 
 /**
- * Canonical path for a session working directory. The request policy (allowed roots plus the
- * built-in protected paths) applies as for project paths; a destination project recorded at prepare
- * time bounds it too.
+ * Canonical path for a session working directory; a destination project recorded at prepare
+ * time bounds it.
  */
 async function checkCwd(ctx: Ctx, record: OperationRecord, raw: unknown, mustExist: boolean): Promise<string> {
-	const cwd = await validateDestinationPath(checkPath(raw, "cwd"), readPolicy(ctx.deps, ctx.req.policy));
+	const cwd = await validateDestinationPath(checkPath(raw, "cwd"), pathOptions(ctx.deps));
 	if (record.destinationProject !== undefined) {
-		const project = await validateDestinationPath(record.destinationProject, builtinPolicy(ctx.deps));
+		const project = await validateDestinationPath(record.destinationProject, pathOptions(ctx.deps));
 		if (cwd !== project && !cwd.startsWith(`${project}${path.sep}`)) {
 			throw new HelperError("cwd-mismatch", "cwd is outside the operation's destination project");
 		}
@@ -552,9 +531,8 @@ async function opInspect(ctx: Ctx): Promise<Record<string, unknown>> {
 	const { deps, req } = ctx;
 	const sessionId = reqSessionId(req);
 	const projectPath = checkPath(req.projectPath, "projectPath");
-	const policy = readPolicy(deps, req.policy);
 	const exclude = stringList(req.exclude, "exclude") ?? [];
-	const resolvedProject = await validateDestinationPath(projectPath, policy);
+	const resolvedProject = await validateDestinationPath(projectPath, pathOptions(deps));
 
 	const stat = await fs.lstat(resolvedProject).catch((error: NodeJS.ErrnoException) => {
 		if (error.code === "ENOENT" || error.code === "ENOTDIR") return undefined;
@@ -593,7 +571,7 @@ async function opPrepare(ctx: Ctx): Promise<Record<string, unknown>> {
 	if (req.destinationProject !== undefined) {
 		destinationProject = await validateDestinationPath(
 			checkPath(req.destinationProject, "destinationProject"),
-			readPolicy(deps, req.policy),
+			pathOptions(deps),
 		);
 	}
 	const destinationName = optionalText(req, "destinationName");
@@ -819,11 +797,10 @@ async function opPublishProject(ctx: Ctx): Promise<Record<string, unknown>> {
 	const operationId = reqOperationId(req);
 	const mode = req.mode;
 	if (mode !== "create" && mode !== "update" && mode !== "session-only") throw invalid("mode is malformed");
-	const policy = readPolicy(deps, req.policy);
 	const record = await loadRecord(ctx, operationId);
-	const destRoot = await validateDestinationPath(checkPath(req.destRoot, "destRoot"), policy);
+	const destRoot = await validateDestinationPath(checkPath(req.destRoot, "destRoot"), pathOptions(deps));
 	if (record.destinationProject !== undefined) {
-		const project = await validateDestinationPath(record.destinationProject, builtinPolicy(deps));
+		const project = await validateDestinationPath(record.destinationProject, pathOptions(deps));
 		if (project !== destRoot) throw new HelperError("destination-mismatch", "destRoot is not the operation's destination project");
 	}
 

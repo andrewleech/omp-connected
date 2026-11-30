@@ -195,7 +195,7 @@ test("a hub-shaped transfer.plan reaches the worker's plan path and returns the 
 	expect(typeof result.digest).toBe("string");
 	// The session is read from its stock-layout files; the owner (this process) is live, so the archive is only estimated.
 	expect(result.preflight).toMatchObject({ live: true, archiveEstimated: true, children: 1, blockers: [] });
-	expect((result.preflight.warnings as string[]).join(" ")).toContain("stays in place and stays resumable");
+	expect((result.preflight.warnings as string[]).join(" ")).toContain("The original stays in place. Resuming it later will differ from the copy.");
 
 	// The worker used the plan credential, at the extension's own hub URL, for hello and inspect only.
 	expect(hubCalls.map((call) => call.request.op)).toEqual(["hello", "inspect"]);

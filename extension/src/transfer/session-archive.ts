@@ -13,8 +13,8 @@ import { isRecord } from "./hub-client.js";
 import { listTar, readTarData, type TarEntry, TarError, TarWriter, type TarSource } from "./tar.js";
 
 export const SESSION_ARCHIVE_VERSION = 1;
-export const MAX_ARCHIVE_BYTES = 2 * 1024 ** 3;
-export const MAX_ARCHIVE_ENTRIES = 100_000;
+/** Memory bound for the tar header list when unpacking; far above any real session directory. */
+export const MAX_ARCHIVE_ENTRIES = 1_000_000;
 
 const MANIFEST_MEMBER = "manifest.json";
 const SESSION_MEMBER = "session.jsonl";
@@ -35,7 +35,6 @@ const CONTROL_RE = /[\x00-\x1f\x7f]/;
 export type SessionArchiveErrorCode =
 	| "missing-input"
 	| "invalid-archive"
-	| "archive-too-large"
 	| "session-exists"
 	| "bad-profile"
 	| "source-changed";
@@ -346,8 +345,6 @@ async function scanSession(sessionFile: string, layout: Layout): Promise<Scanned
 			missingBlobs.push(hash);
 		}
 	}
-	if (members.length > MAX_ARCHIVE_ENTRIES) throw new SessionArchiveError("archive-too-large", `the session has more than ${MAX_ARCHIVE_ENTRIES} files`);
-	if (bytes > MAX_ARCHIVE_BYTES) throw new SessionArchiveError("archive-too-large", `the session is larger than ${MAX_ARCHIVE_BYTES} bytes`);
 	return {
 		id,
 		cwd,
@@ -482,11 +479,10 @@ export async function unpackSession(archivePath: string, options: { cwd: string;
 	const cwd = path.resolve(options.cwd);
 	const info = await lstat(archivePath).catch(() => undefined);
 	if (!info?.isFile()) throw new SessionArchiveError("missing-input", "the staged archive is not a regular file");
-	if (info.size > MAX_ARCHIVE_BYTES) throw new SessionArchiveError("archive-too-large", `the archive is larger than ${MAX_ARCHIVE_BYTES} bytes`);
 	const handle = await open(archivePath, "r");
 	let staging: string | undefined;
 	try {
-		const entries: TarEntry[] = await listTar(handle, info.size, { maxEntries: MAX_ARCHIVE_ENTRIES, maxEntryBytes: MAX_ARCHIVE_BYTES });
+		const entries: TarEntry[] = await listTar(handle, info.size, { maxEntries: MAX_ARCHIVE_ENTRIES });
 
 		let manifestEntry: TarEntry | undefined;
 		let journalEntry: TarEntry | undefined;

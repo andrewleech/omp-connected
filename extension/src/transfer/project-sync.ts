@@ -1,5 +1,5 @@
 // Project tree synchronisation for send-to-host: manifest, diff, destination
-// path policy, apply with undo, and undo. All relative paths are POSIX and
+// path validation, apply with undo, and undo. All relative paths are POSIX and
 // never leave their root. Symlinks are recorded and never followed; special
 // files are skipped; setuid, setgid and sticky bits are never recorded or
 // recreated. File contents are only ever streamed through a hash or a copy.
@@ -115,8 +115,7 @@ export type ProjectSyncErrorCode =
 	| "invalid-plan"
 	| "invalid-exclude"
 	| "invalid-root"
-	| "path-policy"
-	| "project-outside-home"
+	| "invalid-path"
 	| "conflicts"
 	| "destination-changed"
 	| "staging-mismatch"
@@ -636,7 +635,7 @@ export function diffManifests(
 	return sealPlan({ mode, entries, unchanged, destinationOnly, conflicts, totalBytes, warnings: source.warnings.slice() });
 }
 
-// ------------------------------------------------------------ path policy
+// ------------------------------------------------------------------ paths
 
 function expandTilde(value: string, home: string): string {
 	if (value === "~") return home;
@@ -646,11 +645,11 @@ function expandTilde(value: string, home: string): string {
 
 function assertAbsolutePath(value: string, label: string): void {
 	if (typeof value !== "string" || value === "" || value.includes("\0")) {
-		throw new ProjectSyncError("path-policy", `${label}: invalid path`);
+		throw new ProjectSyncError("invalid-path", `${label}: invalid path`);
 	}
-	if (!path.isAbsolute(value)) throw new ProjectSyncError("path-policy", `${label}: path must be absolute`);
+	if (!path.isAbsolute(value)) throw new ProjectSyncError("invalid-path", `${label}: path must be absolute`);
 	if (value.split("/").includes("..")) {
-		throw new ProjectSyncError("path-policy", `${label}: path must not contain '..' segments`);
+		throw new ProjectSyncError("invalid-path", `${label}: path must not contain '..' segments`);
 	}
 }
 
@@ -667,7 +666,7 @@ async function canonicalise(absolute: string): Promise<string> {
 		}
 		try {
 			await fs.lstat(current);
-			throw new ProjectSyncError("path-policy", `dangling symlink in path: ${current}`);
+			throw new ProjectSyncError("invalid-path", `dangling symlink in path: ${current}`);
 		} catch (error) {
 			if (error instanceof ProjectSyncError) throw error;
 			if (!isMissing(error)) throw error;
@@ -680,10 +679,10 @@ async function canonicalise(absolute: string): Promise<string> {
 }
 
 /**
- * Maps a project below `sourceHome` to the same relative path below
- * `destinationHome` by path components. `override` wins and must be an absolute
- * path (or `~`-relative to `destinationHome`). Without an override a project
- * outside the home, or the home itself, is an error.
+ * The default destination path of a project: the source project with the source home replaced
+ * by `destinationHome`, or the same absolute path when the project is not below the source home.
+ * `override` wins and must be an absolute path (or `~`-relative to `destinationHome`); it is the
+ * whole project path, never joined under a home.
  */
 export function resolveDestinationProject(
 	sourceProject: string,
@@ -702,55 +701,28 @@ export function resolveDestinationProject(
 	const project = path.resolve(sourceProject);
 	const home = path.resolve(sourceHome);
 	const relative = path.relative(home, project);
-	if (relative === "" || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
-		throw new ProjectSyncError(
-			"project-outside-home",
-			"source project is not below the source home; an explicit destination path is required",
-		);
-	}
+	if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return project;
 	return path.join(path.resolve(destinationHome), relative);
 }
 
 /**
- * Canonicalises `candidate` (existing ancestors via realpath) and returns it
- * when policy allows a project there. Rejects relative paths, `..` segments,
- * the home itself, the filesystem root, protected paths and anything beneath
- * or above one, and anything not strictly beneath an allowed root. Allowed and
- * protected entries are `~`-expanded against `policy.home`.
+ * Canonicalises `candidate` (existing ancestors via realpath) and returns it. Rejects relative
+ * paths, `..` segments and NUL bytes, and any path equal to, inside or above one of `avoid`
+ * (the helper passes its operation journal directory). `~` is expanded against `home`.
  */
 export async function validateDestinationPath(
 	candidate: string,
-	policy: { home: string; allowedRoots: string[]; protectedPaths: string[] },
+	options: { home: string; avoid?: readonly string[] },
 ): Promise<string> {
-	assertAbsolutePath(policy.home, "policy home");
-	const home = await canonicalise(policy.home);
-	const resolvePolicyPath = async (entry: string, label: string): Promise<string> => {
-		const expanded = expandTilde(entry, policy.home);
-		assertAbsolutePath(expanded, label);
-		return canonicalise(expanded);
-	};
-	assertAbsolutePath(expandTilde(candidate, policy.home), "destination");
-	const target = await canonicalise(expandTilde(candidate, policy.home));
-	const reject = (why: string): never => {
-		throw new ProjectSyncError("path-policy", `destination ${target}: ${why}`);
-	};
-
-	if (target === path.parse(target).root) reject("is the filesystem root");
-	if (target === home) reject("is the home directory");
-	for (const entry of policy.protectedPaths) {
-		const protectedPath = await resolvePolicyPath(entry, "protected path");
-		if (target === protectedPath || isWithin(target, protectedPath) || isWithin(protectedPath, target)) {
-			reject(`overlaps protected path ${protectedPath}`);
+	assertAbsolutePath(options.home, "home");
+	assertAbsolutePath(expandTilde(candidate, options.home), "destination");
+	const target = await canonicalise(expandTilde(candidate, options.home));
+	for (const entry of options.avoid ?? []) {
+		const avoided = await canonicalise(entry);
+		if (target === avoided || isWithin(target, avoided) || isWithin(avoided, target)) {
+			throw new ProjectSyncError("invalid-path", `destination ${target}: overlaps ${avoided}, which transfers use for their own state`);
 		}
 	}
-	let allowed = false;
-	for (const entry of policy.allowedRoots) {
-		if (isWithin(target, await resolvePolicyPath(entry, "allowed root"))) {
-			allowed = true;
-			break;
-		}
-	}
-	if (!allowed) reject("is not beneath an allowed root");
 	return target;
 }
 

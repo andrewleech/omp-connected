@@ -945,7 +945,7 @@ describe("plan", () => {
 		});
 		expect(planned.preflight.archiveBytes).toBeGreaterThan(0);
 		// The stopped source session is not moved or marked, so it stays resumable; the plan says so.
-		expect(planned.preflight.warnings.join(" ")).toContain("the source copy of the session stays in place and stays resumable");
+		expect(planned.preflight.warnings.join(" ")).toContain("The original stays in place. Resuming it later will differ from the copy.");
 		const stored = JSON.parse(await readFile(join(env.journalDir, "plans", `${planned.planId}.json`), "utf8"));
 		expect(stored.digest).toBe(planned.digest);
 		expect(stored.bound.projectPlanDigest).toBe(planned.plan.digest);
@@ -969,7 +969,7 @@ describe("plan", () => {
 		expect(update.plan.destinationOnly).toBe(1);
 		expect(update.preflight.blockers).toEqual([]);
 		const create = await planFor(env, { projectMode: "create" });
-		expect(create.preflight.blockers.join(" ")).toContain("already exists");
+		expect(create.preflight.blockers.join(" ")).toContain("The destination folder already exists. Update it or send the session only.");
 	});
 
 	test("a missing blob and a parent session outside the packed tree are reported and require acceptance", async () => {
@@ -979,8 +979,8 @@ describe("plan", () => {
 		expect(planned.preflight.externalReferences).toEqual(["/outside/parent.jsonl"]);
 		expect(planned.preflight.acceptIncompleteRequired).toBe(true);
 		expect(planned.preflight.blockers).toEqual([]);
-		expect(planned.preflight.warnings.join(" ")).toContain("missing");
-		expect(planned.preflight.warnings.join(" ")).toContain("outside");
+		expect(planned.preflight.warnings.join(" ")).toContain("1 image(s) are missing and will not be copied.");
+		expect(planned.preflight.warnings.join(" ")).toContain("1 path(s) in the session point outside the copied files.");
 	});
 
 	test("an artifact symlink is reported as skipped", async () => {
@@ -989,7 +989,7 @@ describe("plan", () => {
 		const planned = await planFor(env);
 		expect(planned.preflight.skippedSymlinks).toHaveLength(1);
 		expect(planned.preflight.skippedSymlinks[0]).toEndWith("link.txt");
-		expect(planned.preflight.warnings.join(" ")).toContain("symlink");
+		expect(planned.preflight.warnings.join(" ")).toContain("1 symlink(s) in the session are not copied.");
 	});
 
 	test("a copy of the session anywhere under the destination sessions root blocks the plan", async () => {
@@ -999,7 +999,7 @@ describe("plan", () => {
 		await writeFile(copy, `${JSON.stringify({ type: "session", id: SESSION_ID, timestamp: "2025-01-01T00:00:00.000Z", cwd: "/elsewhere" })}\n`);
 		const planned = await planFor(env);
 		expect(planned.preflight.destinationSession).toEqual({ existsLocally: true, sessionFile: copy });
-		expect(planned.preflight.blockers.join(" ")).toContain("already holds a copy of this session");
+		expect(planned.preflight.blockers.join(" ")).toContain("The destination already has a copy of this session. Remove it first.");
 	});
 
 	test("a running session is estimated from its files, not packed", async () => {
@@ -1010,8 +1010,8 @@ describe("plan", () => {
 		expect(planned.preflight.archiveEstimated).toBe(true);
 		expect(planned.preflight.children).toBe(2);
 		expect(planned.preflight.archiveBytes).toBeGreaterThan(0);
-		expect(planned.preflight.warnings.join(" ")).toContain("running");
-		expect(planned.preflight.warnings.join(" ")).toContain("stays resumable");
+		expect(planned.preflight.warnings.join(" ")).toContain("The session is running. Its files are checked again after it stops.");
+		expect(planned.preflight.warnings.join(" ")).toContain("The original stays in place. Resuming it later will differ from the copy.");
 		await expectSourceUntouched(env);
 	});
 
@@ -1059,7 +1059,7 @@ describe("plan", () => {
 		expect(JSON.parse(failure)).toMatchObject({ ok: false, code: "invalid-request" });
 	});
 
-	test("a custom destination path is honoured and checked by the destination policy", async () => {
+	test("a custom destination path is honoured; only relative, '..' and journal-overlapping paths are refused", async () => {
 		const env = await setup();
 		const custom = join(env.dstHome, "elsewhere", "copy");
 		const planned = await planFor(env, { destinationPath: custom });
@@ -1068,7 +1068,48 @@ describe("plan", () => {
 		expect(planned.preflight.blockers).toEqual([]);
 		const homeRelative = await planFor(env, { destinationPath: "~/other/copy" });
 		expect(homeRelative.destinationPath).toBe(join(env.dstHome, "other", "copy"));
-		await expect(planFor(env, { destinationPath: "/etc/not-allowed" })).rejects.toMatchObject({ code: "path-policy" });
+
+		// A path outside the destination home is an ordinary new project.
+		const outside = join(env.root, "outside", "copy");
+		const elsewhere = await planFor(env, { destinationPath: outside });
+		expect(elsewhere.destinationPath).toBe(outside);
+		expect(elsewhere.preflight).toMatchObject({ destinationExists: false, projectMode: "create", blockers: [] });
+
+		await expect(planFor(env, { destinationPath: "relative/copy" })).rejects.toMatchObject({ code: "invalid-path" });
+		await expect(planFor(env, { destinationPath: `${env.dstHome}/a/../b` })).rejects.toMatchObject({ code: "invalid-path" });
+		await expect(planFor(env, { destinationPath: join(env.dstJournalDir, "copy") })).rejects.toMatchObject({ code: "invalid-path" });
+	}, 90_000);
+
+	test("a project outside the source home keeps its absolute path as the default destination", async () => {
+		const env = await setup();
+		const outsideProject = join(env.root, "elsewhere", "proj");
+		await mkdir(outsideProject, { recursive: true });
+		await writeFile(join(outsideProject, "a.txt"), "alpha\n");
+		const planned = await plan(
+			{ destination: "user@worker-host", planCredential: relayCredential(env), session: { ...facts(env), cwd: outsideProject } },
+			env.ctx(),
+		);
+		expect(planned.destinationPath).toBe(outsideProject);
+		expect(planned.preflight.sourceProject).toBe(outsideProject);
+		expect(planned.preflight.destinationProject).toBe(outsideProject);
+		const inspect = relayLogEntries(env).find((entry) => entry.helper === "inspect");
+		expect(inspect?.request.projectPath).toBe(outsideProject);
+	}, 90_000);
+
+	test("a project and session sent to a path outside the destination home land there", async () => {
+		const env = await setup();
+		const outside = join(env.root, "outside", "copy");
+		const planned = await planFor(env, { destinationPath: outside });
+		const operationId = await commit(env, planned);
+		expect((await run(operationId, env.ctx())).state).toBe("completed");
+		expect(readFileSync(join(outside, "a.txt"), "utf8")).toBe("alpha from source\n");
+		const file = await locateSession(SESSION_ID, outside, env.destLayout);
+		expect(file).toBe(join(sessionDirFor(outside, env.destLayout), sessionFileName(SESSION_TIMESTAMP, SESSION_ID)));
+		const lines = readFileSync(file as string, "utf8").split("\n");
+		expect(JSON.parse(lines[1] as string)).toMatchObject({ type: "session", id: SESSION_ID, cwd: outside });
+		expect(await readTree(artifactsDirOf(file as string))).toEqual(env.sourceSnapshot.artifacts);
+		expect(relayLogEntries(env).find((entry) => entry.helper === "launch")?.request.cwd).toBe(outside);
+		await expectSourceUntouched(env);
 	}, 90_000);
 });
 
@@ -1804,15 +1845,14 @@ describe("publish order and plan blockers", () => {
 		const base = { ok: true, resolvedProject: env.destProject, exists: false, isDirectory: false, gitDirty: null, knownUsers: [] };
 		await setFaults(env, { override: { inspect: { ...base, session: { existsLocally: true, sessionFile: "/dst/x.jsonl" } } } });
 		const blocked = await planFor(env);
-		expect(blocked.preflight.blockers.join(" ")).toContain("already holds a copy of this session (/dst/x.jsonl)");
+		expect(blocked.preflight.blockers.join(" ")).toContain("The destination already has a copy of this session. Remove it first.");
 
 		await setFaults(env, {
 			override: { inspect: { ...base, stagingSameFilesystem: false, session: { existsLocally: false, sessionFile: null } } },
 		});
 		const split = await planFor(env);
 		expect(split.preflight.stagingSameFilesystem).toBe(false);
-		expect(split.preflight.blockers.join(" ")).toContain("different filesystems");
-		expect(split.preflight.blockers.join(" ")).toContain("share a filesystem");
+		expect(split.preflight.blockers.join(" ")).toContain("The destination folder and the transfer folder are on different filesystems.");
 	}, 90_000);
 
 	test("a prior copy of the session on the destination blocks session-only and update plans and their runs", async () => {
@@ -1827,7 +1867,7 @@ describe("publish order and plan blockers", () => {
 
 			const planned = await planFor(env, { projectMode: mode });
 			expect(planned.preflight.projectMode).toBe(mode);
-			expect(planned.preflight.blockers.join(" ")).toContain("already holds a copy of this session");
+			expect(planned.preflight.blockers.join(" ")).toContain("The destination already has a copy of this session. Remove it first.");
 
 			const operationId = await commit(env, planned);
 			expect(await run(operationId, env.ctx())).toMatchObject({ state: "rolled-back", error: { code: "blocked" } });
@@ -1948,7 +1988,7 @@ describe("arrival checks", () => {
 		await writeArrival(env, operationId, "other@elsewhere");
 		const wrong = await recover(operationId, "retry-launch", env.ctx({ timing }));
 		expect(wrong.state).toBe("destination-starting");
-		expect(wrong.error?.message).toContain("host-mismatch");
+		expect(wrong.error).toMatchObject({ code: "arrival-timeout", message: "The destination did not start in time." });
 
 		await writeArrival(env, operationId, "user@worker-host");
 		const right = await recover(operationId, "retry-launch", env.ctx({ timing }));

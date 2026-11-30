@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { listTar, readTarData, TarError, TarWriter, TAR_BLOCK } from "../../../src/transfer/tar.js";
 
-const LIMITS = { maxEntries: 100, maxEntryBytes: 10 * 1024 * 1024 };
+const LIMITS = { maxEntries: 100 };
 let dir: string;
 
 beforeEach(async () => {
@@ -107,14 +107,14 @@ describe("TarWriter and listTar", () => {
 		await expect(TarWriter.create(file)).rejects.toThrow();
 	});
 
-	test("enforces the entry count and entry size limits", async () => {
+	test("enforces the entry count limit and has no size limit", async () => {
 		const file = await build([
 			["a", Buffer.from("1")],
 			["b", Buffer.from("22")],
 			["c", Buffer.from("333")],
 		]);
-		expect(await listError(file, { maxEntries: 2, maxEntryBytes: 100 })).toContain("more than 2 entries");
-		expect(await listError(file, { maxEntries: 10, maxEntryBytes: 2 })).toContain("larger than the 2 byte limit");
+		expect(await listError(file, { maxEntries: 2 })).toContain("more than 2 entries");
+		expect(await listError(file, { maxEntries: 3 })).toBe("");
 	});
 });
 

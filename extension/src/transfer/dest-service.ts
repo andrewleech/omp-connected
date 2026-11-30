@@ -1,7 +1,7 @@
 // Destination half of send-to-host over the hub (`transfer.dest.v1`): the extension on the
 // receiving host runs the transfer helper for the source worker, accepts staged file chunks
-// and reports its own policy. The hub relays them; nothing here trusts the caller beyond
-// the fixed limits in `config.ts`. Error messages carry fixed text, never host paths.
+// and reports its home directory. The hub relays them; nothing here trusts the caller beyond
+// transport sanity limits. Error messages carry fixed text, never host paths.
 
 import { type ChildProcess, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -11,7 +11,6 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { RpcCode, RpcError, paramsRecord } from "../protocol.js";
-import { DEFAULT_TRANSFER_LIMITS, type TransferLimits, resolvePolicy } from "./config.js";
 import { OPERATION_ID_PATTERN, OperationJournal, type OperationRecord, defaultJournalDir } from "./journal.js";
 
 /** Largest decoded chunk, the same limit as `files.write`. */
@@ -24,8 +23,6 @@ export const MAX_HELPER_REQUEST_BYTES = 1024 * 1024;
 /** Helper calls running at once for one operation, and across all operations. */
 export const MAX_HELPERS_PER_OPERATION = 1;
 export const MAX_HELPERS_TOTAL = 4;
-/** Files (including in-flight ones) one operation may stage. */
-export const MAX_STAGED_FILES = 100_000;
 /** Free space that must remain after the declared total has been staged. */
 export const FREE_SPACE_MARGIN_BYTES = 1024 ** 3;
 /** A ledger untouched this long is dropped; the next put rebuilds it from disk. */
@@ -161,8 +158,6 @@ export function isDestAvailable(options: { helperPath?: string } = {}): boolean 
 export interface DestInfo {
 	home: string;
 	hostId: string;
-	/** `allowedRoots` with `~` resolved against `home`. */
-	allowedRoots: string[];
 	hasHelper: boolean;
 	/** Why this host cannot receive, when it cannot. */
 	reason?: string;
@@ -172,13 +167,10 @@ export interface DestServiceDeps {
 	/** `user@host` of this machine, as registered with the hub. */
 	hostId: string;
 	home?: string;
-	limits?: TransferLimits;
 	journalDir?: string;
 	helperPath?: string;
 	runHelper?: HelperRunner;
 	helperTimeoutMs?: number;
-	/** Files one operation may stage; default `MAX_STAGED_FILES`. */
-	maxFiles?: number;
 	/** Free bytes on the filesystem holding `dir`, or null when unknown. */
 	freeBytes?: (dir: string) => Promise<number | null>;
 	/** Milliseconds clock for ledger eviction. */
@@ -263,11 +255,9 @@ export function createDestService(deps: DestServiceDeps): DestService {
 	const journalDir = deps.journalDir ?? defaultJournalDir();
 	const journal = new OperationJournal(journalDir);
 	const home = deps.home ?? homedir();
-	const limits = deps.limits ?? DEFAULT_TRANSFER_LIMITS;
 	const helperPath = deps.helperPath ?? defaultHelperPath();
 	const runHelper = deps.runHelper ?? spawnHelper;
 	const helperTimeoutMs = deps.helperTimeoutMs ?? HELPER_TIMEOUT_MS;
-	const maxFiles = deps.maxFiles ?? MAX_STAGED_FILES;
 	const freeBytes = deps.freeBytes ?? statfsFreeBytes;
 	const now = deps.now ?? Date.now;
 	const lockWaitMs = deps.lockWaitMs ?? PART_LOCK_WAIT_MS;
@@ -300,27 +290,8 @@ export function createDestService(deps: DestServiceDeps): DestService {
 		return {
 			home,
 			hostId: deps.hostId,
-			allowedRoots: resolvePolicy(limits, home).allowedRoots,
 			hasHelper,
 			...(hasHelper ? {} : { reason: "the transfer helper is not installed" }),
-		};
-	}
-
-	/** The host's own policy: its fixed limits, plus every dotfile that sits directly in the home directory. */
-	async function policyFor(): Promise<{ allowedRoots: string[]; protectedPaths: string[] }> {
-		const policy = resolvePolicy(limits, home);
-		let dotfiles: string[] = [];
-		try {
-			const entries = await fs.readdir(home, { withFileTypes: true });
-			dotfiles = entries
-				.filter((entry) => entry.name.startsWith(".") && (entry.isFile() || entry.isSymbolicLink()))
-				.map((entry) => join(home, entry.name));
-		} catch {
-			// An unreadable home leaves the default paths in force.
-		}
-		return {
-			allowedRoots: policy.allowedRoots,
-			protectedPaths: [...new Set([...policy.protectedPaths, ...dotfiles])],
 		};
 	}
 
@@ -339,9 +310,7 @@ export function createDestService(deps: DestServiceDeps): DestService {
 			throw new RpcError(RpcCode.Invalid, "unsupported helper operation");
 		}
 		if (!existsSync(helperPath)) throw new RpcError(RpcCode.NotFound, "the transfer helper is not installed");
-		// This host's own policy always replaces whatever the caller supplied.
-		const policy = await policyFor();
-		const body = JSON.stringify({ ...request, policy });
+		const body = JSON.stringify(request);
 		if (Buffer.byteLength(body) > MAX_HELPER_REQUEST_BYTES) {
 			throw new RpcError(RpcCode.Invalid, `request exceeds ${MAX_HELPER_REQUEST_BYTES} bytes`);
 		}
@@ -451,7 +420,7 @@ export function createDestService(deps: DestServiceDeps): DestService {
 		return total;
 	}
 
-	/** Sizes of everything already below the stage root, so the byte cap survives a restart. */
+	/** Sizes of everything already below the stage root, so the declared-total check survives a restart. */
 	async function scan(root: string): Promise<Pick<Ledger, "entries" | "total">> {
 		const result = { entries: new Map<string, number>(), total: 0 };
 		const walk = async (dir: string, relative: string): Promise<void> => {
@@ -641,9 +610,6 @@ export function createDestService(deps: DestServiceDeps): DestService {
 			throw error;
 		}
 		const cap = await declaredTotal(operationDir);
-		if (cap > limits.maxTransferBytes) {
-			throw new RpcError(RpcCode.Forbidden, "the declared total exceeds this host's transfer size limit");
-		}
 
 		await ensureDirectories(root, [PARTS_DIR]);
 		await ensureDirectories(root, parts.slice(0, -1));
@@ -675,9 +641,6 @@ export function createDestService(deps: DestServiceDeps): DestService {
 			() => true,
 			() => false,
 		);
-		if (!partExisted && !ledger.entries.has(fileKey) && !ledger.entries.has(partKey) && ledger.entries.size >= maxFiles) {
-			throw new RpcError(RpcCode.Forbidden, "this operation has staged too many files");
-		}
 
 		const flags = fsConstants.O_RDWR | fsConstants.O_NOFOLLOW | (offset === 0 ? fsConstants.O_CREAT : 0);
 		let handle: fs.FileHandle;
