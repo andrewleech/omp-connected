@@ -464,10 +464,8 @@ async function transferApi(
         acceptIncompleteRequired: false,
         warnings: ["The original stays where it is."],
         notes: projectExists
-          ? []
-          : [
-              "The project folder does not exist there yet. It will be created empty.",
-            ],
+          ? ["The project folder already exists there."]
+          : [],
         blockers: taken
           ? ["This session already exists on the destination."]
           : [],

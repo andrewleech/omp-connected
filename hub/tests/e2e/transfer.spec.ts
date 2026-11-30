@@ -62,6 +62,9 @@ test("the plan lists the session files, where they go and the notes", async ({
       .getByRole("button", { name: "Send to buildbox", exact: true }),
   ).toBeEnabled();
   expect(planRequests).toEqual([{ destination: "buildbox-host" }]);
+  await expect(dialog.locator(".transfer-note.info")).toHaveText([
+    "The project folder already exists there.",
+  ]);
 });
 
 test("committing shows progress until the transfer completes", async ({
@@ -306,9 +309,7 @@ test("the destination path is pre-filled, shows the home and re-plans when edite
   expect(planRequests).toEqual([{ destination: "buildbox-host" }]);
 
   await path.fill("/home/dev/other");
-  await expect(dialog.locator(".transfer-note.info")).toHaveText([
-    "The project folder does not exist there yet. It will be created empty.",
-  ]);
+  await expect(dialog.locator(".transfer-note.info")).toHaveCount(0);
   await expect(dialog.locator(".transfer-note.warning")).toHaveText([
     "The original stays where it is.",
   ]);

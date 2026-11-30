@@ -87,9 +87,7 @@ const RAW_PLAN = {
     skippedSymlinks: [],
     acceptIncompleteRequired: true,
     warnings: ["The original stays where it is."],
-    notes: [
-      "The project folder does not exist there yet. It will be created empty.",
-    ],
+    notes: ["The project folder already exists there."],
     blockers: ["This session already exists on the destination."],
     runtimeVersion: "1.2.3",
     runtimeCompatible: true,
@@ -116,9 +114,7 @@ describe("parsePlanResult", () => {
     expect(view.externalReferences).toEqual(["/home/user/other.jsonl"]);
     expect(view.acceptIncompleteRequired).toBe(true);
     expect(view.warnings).toEqual(["The original stays where it is."]);
-    expect(view.notes).toEqual([
-      "The project folder does not exist there yet. It will be created empty.",
-    ]);
+    expect(view.notes).toEqual(["The project folder already exists there."]);
     expect(view.blockers).toEqual([
       "This session already exists on the destination.",
     ]);
