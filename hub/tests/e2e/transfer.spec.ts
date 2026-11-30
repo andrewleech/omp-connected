@@ -306,9 +306,12 @@ test("the destination path is pre-filled, shows the home and re-plans when edite
   expect(planRequests).toEqual([{ destination: "buildbox-host" }]);
 
   await path.fill("/home/dev/other");
-  await expect(dialog.locator(".transfer-note.warning").first()).toContainText(
-    "The project folder does not exist on the destination",
-  );
+  await expect(dialog.locator(".transfer-note.info")).toHaveText([
+    "The project folder does not exist there yet. It will be created empty.",
+  ]);
+  await expect(dialog.locator(".transfer-note.warning")).toHaveText([
+    "The original stays where it is.",
+  ]);
   await expect(dialog.locator(".transfer-files")).toContainText(
     "Goes to: /home/dev/.omp/agent/sessions/-home-dev-other/",
   );
@@ -333,6 +336,30 @@ test("the destination path is pre-filled, shows the home and re-plans when edite
     acceptIncomplete: false,
   });
   await expect(dialog.locator("h2")).toHaveText("Sending to buildbox");
+});
+
+test("files the session refers to are one collapsed warning that does not block Send", async ({
+  page,
+}) => {
+  const dialog = await planToBuildbox(page);
+  await dialog.locator(".transfer-path").fill("/home/dev/refs");
+  const refs = dialog.locator("details.transfer-note.warning");
+  await expect(refs.locator("summary")).toHaveText(
+    "The session refers to 7 files that are not copied.",
+  );
+  await expect(refs).not.toHaveAttribute("open", "");
+  await refs.locator("summary").click();
+  await expect(refs.locator("p")).toHaveText(
+    "These are other files the conversation mentions, for example the session it was forked from. The session still resumes without them.",
+  );
+  await expect(refs.locator("li")).toHaveCount(6);
+  await expect(refs.locator("li").last()).toHaveText("and 2 more");
+  await expect(dialog.locator(".transfer-incomplete")).toHaveCount(0);
+  await expect(
+    dialog
+      .locator(".transfer-actions")
+      .getByRole("button", { name: "Send to buildbox", exact: true }),
+  ).toBeEnabled();
 });
 
 test("choosing another host plans with that host and its default path", async ({

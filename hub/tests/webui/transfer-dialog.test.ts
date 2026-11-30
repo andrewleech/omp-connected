@@ -10,6 +10,8 @@ import {
   ABANDON_CONFIRM,
   ABANDON_EXPLANATION,
   type DialogState,
+  EXTERNAL_REFERENCES_EXPLANATION,
+  EXTERNAL_REFERENCES_SHOWN,
   type Handoff,
   NO_DESTINATION_MESSAGE,
   REASON_BUSY,
@@ -44,6 +46,7 @@ import {
   pendingPlanRequest,
   planFacts,
   planFileLines,
+  planNotices,
   primaryAction,
   promoteHandoff,
   readHandoffs,
@@ -119,6 +122,7 @@ function makePlan(over: Partial<TransferPlanView> = {}): TransferPlanView {
     skippedSymlinks: [],
     acceptIncompleteRequired: false,
     warnings: [],
+    notes: [],
     blockers: [],
     runtimeVersion: "",
     runtimeCompatible: null,
@@ -319,10 +323,36 @@ describe("commit enabling", () => {
     expect(externalReferenceSummary(makePlan())).toBe("");
     expect(
       externalReferenceSummary(makePlan({ externalReferences: ["/a"] })),
-    ).toBe("1 file the session mentions is not copied.");
+    ).toBe("The session refers to 1 file that is not copied.");
     expect(
-      externalReferenceSummary(makePlan({ externalReferences: ["/a", "/b"] })),
-    ).toBe("2 files the session mentions are not copied.");
+      externalReferenceSummary(
+        makePlan({ externalReferences: ["/a", "/b", "/c"] }),
+      ),
+    ).toBe("The session refers to 3 files that are not copied.");
+  });
+
+  test("the references explanation sits above the paths", () => {
+    expect(EXTERNAL_REFERENCES_EXPLANATION).toBe(
+      "These are other files the conversation mentions, for example the session it was forked from. The session still resumes without them.",
+    );
+    expect(EXTERNAL_REFERENCES_SHOWN).toBe(5);
+  });
+
+  test("notes are shown as info after the warnings, never as warnings", () => {
+    const plan = makePlan({
+      blockers: ["b"],
+      warnings: ["w"],
+      notes: ["n"],
+    });
+    expect(planNotices(plan)).toEqual([
+      { kind: "error", text: "b" },
+      { kind: "warning", text: "w" },
+      { kind: "info", text: "n" },
+    ]);
+    expect(commitBlockers(planState(plan), false)).toEqual(["b"]);
+    expect(
+      commitBlockers(planState(makePlan({ notes: ["n"] })), false),
+    ).toEqual([]);
   });
 
   test("a busy agent blocks the commit with the reason", () => {

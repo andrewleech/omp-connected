@@ -122,6 +122,8 @@ export interface TransferPlanView {
   skippedSymlinks: string[];
   acceptIncompleteRequired: boolean;
   warnings: string[];
+  /** Plain information lines from the extension; shown without warning style. */
+  notes: string[];
   blockers: string[];
   runtimeVersion: string;
   runtimeCompatible: boolean | null;
@@ -311,6 +313,7 @@ export function parsePlanResult(raw: unknown): TransferPlanView {
         ? pre.acceptIncompleteRequired
         : missingBlobs.length > 0,
     warnings: strings(pre.warnings),
+    notes: strings(pre.notes),
     blockers: strings(pre.blockers),
     runtimeVersion: str(pre.runtimeVersion),
     runtimeCompatible:

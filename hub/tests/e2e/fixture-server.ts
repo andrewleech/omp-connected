@@ -283,10 +283,10 @@ const history = [
     modifiedAt: 1_700_000_000_000,
   },
 ];
-// Send to host: three hub hosts (one unavailable), plans that report an
-// existing project at each host's default path and a new one at any other
-// path under its home, and one operation that advances a state on every
-// GET /api/transfers/:id until it completes.
+// Send to host: three hub hosts (one unavailable), plans that list the
+// session files and where they land on the destination (the path ending in
+// /taken already holds the session), and one operation that advances a state
+// on every GET /api/transfers/:id until it completes.
 const transferDestinations = [
   {
     hostId: "buildbox-host",
@@ -315,13 +315,12 @@ const transferSequence = [
 ] as const;
 const transferPlans = new Map<
   string,
-  { digest: string; mode: string; path: string; edited: boolean }
+  { digest: string; path: string; edited: boolean }
 >();
 let transferPlanSeq = 0;
 let transfer: {
   id: string;
   destination: string;
-  projectMode: string;
   planDigest: string;
   startedAt: number;
   // Index into transferSequence; -1 until the first poll.
@@ -356,11 +355,14 @@ function transferView() {
         .map((step, i) => ({ state: step, at: at(i + 1) })),
     ],
     planDigest: current.planDigest,
-    projectMode: current.projectMode,
     progress:
       state === "completed"
         ? undefined
-        : { message: "Copying project", bytesDone: 512, bytesTotal: 1024 },
+        : {
+            message: "Copying session files",
+            bytesDone: 512,
+            bytesTotal: 1024,
+          },
     workerStarted: true,
     createdAt: at(0),
     updatedAt: at(current.index + 1),
@@ -391,7 +393,6 @@ async function transferApi(
     const body = (await request.json()) as {
       destination: string;
       destinationPath?: string;
-      projectMode?: string;
     };
     const destination = transferDestinations.find(
       (d) => d.available && d.hostId === body.destination,
@@ -405,67 +406,74 @@ async function transferApi(
         { error: `${path} is not an absolute path` },
         { status: 400 },
       );
-    // Only the default path holds an existing project.
-    const exists = path === defaultPath;
-    const mode = exists ? (body.projectMode ?? "session-only") : "create";
+    // Only the "taken" path already holds this session's files.
+    const taken = path.endsWith("/taken");
+    const projectExists = path === defaultPath;
+    // Only the "refs" path has files the session refers to.
+    const refs = path.endsWith("/refs")
+      ? Array.from({ length: 7 }, (_, i) => `/home/dev/old/${i}.jsonl`)
+      : [];
     const seq = ++transferPlanSeq;
     const planId = `plan-${seq}`;
     const digest = `digest-${seq}`;
     transferPlans.set(planId, {
       digest,
-      mode,
       path,
       edited: body.destinationPath !== undefined,
     });
+    const file = "2026-01-01T00-00-00-000Z_sess-fixture-1";
+    const dir = `${destination.home}/.omp/agent/sessions/${path.replace(/[/~]/g, "-")}`;
+    const journal = `${dir}/${file}.jsonl`;
     return json({
       planId,
       digest,
       destinationPath: path,
       destinationHome: destination.home,
-      plan: {
-        mode,
-        entries:
-          mode === "update"
-            ? [
-                { path: "src/new.ts", action: "add", kind: "file", bytes: 512 },
-                {
-                  path: "src/more.ts",
-                  action: "add",
-                  kind: "file",
-                  bytes: 512,
-                },
-                {
-                  path: "package.json",
-                  action: "replace",
-                  kind: "file",
-                  bytes: 512,
-                },
-              ]
-            : [],
-        unchanged: 40,
-        destinationOnly: 3,
-        totalBytes: mode === "update" ? 1536 : 0,
-        conflicts: [],
-        warnings: [],
-      },
       preflight: {
-        destinationExists: exists,
-        sourceProject: "/work/writer",
-        destinationProject: path,
         sessionId: "sess-fixture-1",
         title: "Writable room",
         launcherName: "writer",
+        sourceProject: "/work/writer",
+        destinationProject: path,
+        destinationHostId: destination.hostId,
+        destinationHome: destination.home,
+        projectExists,
+        live: false,
         children: 0,
         archiveBytes: 2_097_152,
+        archiveEstimated: false,
+        files: [
+          {
+            kind: "journal",
+            name: `${file}.jsonl`,
+            bytes: 1_048_576,
+            count: 1,
+          },
+          { kind: "artifacts", name: file, bytes: 524_288, count: 4 },
+          { kind: "images", name: "blobs", bytes: 524_288, count: 2 },
+        ],
+        landing: {
+          journal,
+          artifacts: `${dir}/${file}`,
+          blobs: `${destination.home}/.omp/agent/blobs`,
+        },
+        existing: taken ? [journal] : [],
         missingBlobs: [],
-        externalReferences: [],
+        externalReferences: refs,
         skippedSymlinks: [],
-        gitDirty: false,
-        knownUsers: [],
-        warnings: [],
-        blockers: [],
+        acceptIncompleteRequired: false,
+        warnings: ["The original stays where it is."],
+        notes: projectExists
+          ? []
+          : [
+              "The project folder does not exist there yet. It will be created empty.",
+            ],
+        blockers: taken
+          ? ["This session already exists on the destination."]
+          : [],
         runtimeVersion: "omp 1.2.3",
         runtimeCompatible: true,
+        freeBytes: 10_737_418_240,
       },
     });
   }
@@ -475,7 +483,6 @@ async function transferApi(
       destinationPath?: string;
       planId: string;
       planDigest: string;
-      projectMode: string;
     };
     const plan = transferPlans.get(body.planId);
     // A path is committed only when the user edited it.
@@ -485,7 +492,6 @@ async function transferApi(
       ) ||
       !plan ||
       plan.digest !== body.planDigest ||
-      plan.mode !== body.projectMode ||
       (plan.edited
         ? body.destinationPath !== plan.path
         : "destinationPath" in body)
@@ -502,7 +508,6 @@ async function transferApi(
     transfer = {
       id: "transfer-1",
       destination: body.destination,
-      projectMode: body.projectMode,
       planDigest: body.planDigest,
       startedAt: Date.now(),
       index: -1,

@@ -349,11 +349,37 @@ export function incompleteReasons(plan: TransferPlanView): string[] {
 /** Paths listed in the external references warning before "and N more". */
 export const EXTERNAL_REFERENCES_SHOWN = 5;
 
-/** The warning line for files the session mentions that are not copied; empty when none. */
+/** The line above the paths of files the session refers to but does not copy. */
+export const EXTERNAL_REFERENCES_EXPLANATION =
+  "These are other files the conversation mentions, for example the session it was forked from. The session still resumes without them.";
+
+/** The warning line for files the session refers to that are not copied; empty when none. */
 export function externalReferenceSummary(plan: TransferPlanView): string {
   const count = plan.externalReferences.length;
   if (count === 0) return "";
-  return `${plural(count, "file")} the session mentions ${count === 1 ? "is" : "are"} not copied.`;
+  return `The session refers to ${plural(count, "file")} that ${count === 1 ? "is" : "are"} not copied.`;
+}
+
+export interface PlanNotice {
+  kind: "error" | "warning" | "info";
+  text: string;
+}
+
+/** The extension's blockers, warnings and notes as shown in the plan view, in order. */
+export function planNotices(plan: TransferPlanView): PlanNotice[] {
+  return [
+    ...plan.blockers.map((text): PlanNotice => ({ kind: "error", text })),
+    ...(plan.runtimeCompatible === false
+      ? [
+          {
+            kind: "error" as const,
+            text: "The destination runtime is not compatible with this session.",
+          },
+        ]
+      : []),
+    ...plan.warnings.map((text): PlanNotice => ({ kind: "warning", text })),
+    ...plan.notes.map((text): PlanNotice => ({ kind: "info", text })),
+  ];
 }
 
 export function requiresIncompleteAcceptance(plan: TransferPlanView): boolean {
@@ -1663,17 +1689,8 @@ export class TransferDialog {
     this.#body.append(facts);
 
     this.#renderFiles(plan);
-    for (const blocker of plan.blockers)
-      this.#body.append(notice("error", blocker));
-    if (plan.runtimeCompatible === false)
-      this.#body.append(
-        notice(
-          "error",
-          "The destination runtime is not compatible with this session.",
-        ),
-      );
-    for (const warning of plan.warnings)
-      this.#body.append(notice("warning", warning));
+    for (const { kind, text } of planNotices(plan))
+      this.#body.append(notice(kind, text));
     this.#renderExternalReferences(plan);
     this.#renderIncomplete(plan);
 
@@ -1755,6 +1772,7 @@ export class TransferDialog {
     const details = el("details", { className: "transfer-note warning" });
     details.append(
       el("summary", { text: summary }),
+      el("p", { text: EXTERNAL_REFERENCES_EXPLANATION }),
       listLines(plan.externalReferences, EXTERNAL_REFERENCES_SHOWN),
     );
     this.#body.append(details);
