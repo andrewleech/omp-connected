@@ -981,16 +981,29 @@ describe("plan", () => {
 		expect(existsSync(env.destProject)).toBe(false);
 	});
 
-	test("a missing blob and a parent session outside the packed tree are reported and require acceptance", async () => {
-		const env = await setup({ blob: "missing", parentSession: "/outside/parent.jsonl" });
+	test("a missing blob is reported and requires acceptance", async () => {
+		const env = await setup({ blob: "missing" });
 		const planned = await planFor(env);
 		expect(planned.preflight.missingBlobs).toEqual([ABSENT_BLOB_HASH]);
-		expect(planned.preflight.externalReferences).toEqual(["/outside/parent.jsonl"]);
+		expect(planned.preflight.externalReferences).toEqual([]);
 		expect(planned.preflight.acceptIncompleteRequired).toBe(true);
 		expect(planned.preflight.blockers).toEqual([]);
 		expect(planned.preflight.warnings.join(" ")).toContain("1 image(s) are missing and will not be copied.");
-		expect(planned.preflight.warnings.join(" ")).toContain("1 path(s) in the session point outside the copied files.");
 	});
+
+	test("a parent session outside the copied files is listed, with no warning, blocker or acceptance needed", async () => {
+		const env = await setup({ parentSession: "/outside/parent.jsonl" });
+		const planned = await planFor(env);
+		expect(planned.preflight.externalReferences).toEqual(["/outside/parent.jsonl"]);
+		expect(planned.preflight.missingBlobs).toEqual([]);
+		expect(planned.preflight.acceptIncompleteRequired).toBe(false);
+		expect(planned.preflight.blockers).toEqual([]);
+		expect(planned.preflight.warnings).toEqual(["The original stays where it is."]);
+		const operationId = await commit(env, planned, { acceptIncomplete: false });
+		expect((await run(operationId, env.ctx())).state).toBe("completed");
+		const file = await destinationSession(env);
+		expect(JSON.parse(readFileSync(file, "utf8").split("\n")[1] as string)).toMatchObject({ parentSession: "/outside/parent.jsonl" });
+	}, 90_000);
 
 	test("an artifact symlink is reported as skipped", async () => {
 		const env = await setup();

@@ -229,6 +229,41 @@ describe("inspectSession and packSession", () => {
 		expect((await inspectSession(fixture.sessionFile, src)).externalReferences).toEqual([]);
 	});
 
+	test("nested journals that name the session's own journal and sibling child journals as parent are not external", async () => {
+		const project = join(srcHome, "p");
+		const fixture = await makeSession(src, project);
+		const sibling = join(fixture.artifactsDir, "0-Child.jsonl");
+		await writeFile(
+			join(fixture.artifactsDir, "1-Child.jsonl"),
+			`${JSON.stringify({ type: "session", version: 3, id: "child-2", timestamp: TS, cwd: project, parentSession: fixture.sessionFile })}\n`,
+		);
+		await writeFile(
+			join(fixture.artifactsDir, "2-Child.jsonl"),
+			`${JSON.stringify({ type: "session", version: 3, id: "child-3", timestamp: TS, cwd: project, parentSession: sibling })}\n`,
+		);
+		expect((await inspectSession(fixture.sessionFile, src)).externalReferences).toEqual([]);
+	});
+
+	test("a forked session's nested journals pointing at the ancestor's files add no references; the session's own parent is listed once", async () => {
+		const project = join(srcHome, "p");
+		const fixture = await makeSession(src, project, { extra: { parentSession: "/elsewhere/ancestor.jsonl" } });
+		await writeFile(
+			join(fixture.artifactsDir, "1-Child.jsonl"),
+			`${JSON.stringify({ type: "session", version: 3, id: "child-2", timestamp: TS, cwd: project, parentSession: "/elsewhere/ancestor/Child.jsonl" })}\n`,
+		);
+		expect((await inspectSession(fixture.sessionFile, src)).externalReferences).toEqual(["/elsewhere/ancestor.jsonl"]);
+	});
+
+	test("a nested journal's own previous files and extra directories elsewhere are still listed", async () => {
+		const project = join(srcHome, "p");
+		const fixture = await makeSession(src, project);
+		await writeFile(
+			join(fixture.artifactsDir, "1-Child.jsonl"),
+			`${JSON.stringify({ type: "session", version: 3, id: "child-2", timestamp: TS, cwd: project, previousSessionFiles: ["/elsewhere/old.jsonl"], additionalDirectories: ["/elsewhere/dir"] })}\n`,
+		);
+		expect((await inspectSession(fixture.sessionFile, src)).externalReferences).toEqual(["/elsewhere/dir", "/elsewhere/old.jsonl"]);
+	});
+
 	test("packs the journal, artifacts and blob; the symlink is left out", async () => {
 		const fixture = await makeSession(src, join(srcHome, "p"));
 		await symlink("/etc/hostname", join(fixture.artifactsDir, "link"));

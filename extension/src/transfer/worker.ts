@@ -106,7 +106,7 @@ export interface Preflight {
 	missingBlobs: string[];
 	externalReferences: string[];
 	skippedSymlinks: string[];
-	/** Commit needs `acceptIncomplete` when true. */
+	/** Commit needs `acceptIncomplete` when true: referenced images are missing and will not be copied. */
 	acceptIncompleteRequired: boolean;
 	warnings: string[];
 	/** Non-empty disables commit. */
@@ -796,7 +796,6 @@ export async function plan(request: PlanRequest, ctx: WorkerContext = {}): Promi
 	if (live) warnings.push("The session is running. Its files are checked again after it stops.");
 	warnings.push("The original stays where it is.");
 	if (archive.missingBlobs.length > 0) warnings.push(`${archive.missingBlobs.length} image(s) are missing and will not be copied.`);
-	if (archive.externalReferences.length > 0) warnings.push(`${archive.externalReferences.length} path(s) in the session point outside the copied files.`);
 	if (archive.skippedSymlinks.length > 0) warnings.push(`${archive.skippedSymlinks.length} symlink(s) in the session are not copied.`);
 
 	const needed = Math.ceil(archive.bytes * 1.1) + 64 * 1024 * 1024;
@@ -844,7 +843,7 @@ export async function plan(request: PlanRequest, ctx: WorkerContext = {}): Promi
 		missingBlobs: archive.missingBlobs,
 		externalReferences: archive.externalReferences,
 		skippedSymlinks: archive.skippedSymlinks,
-		acceptIncompleteRequired: archive.missingBlobs.length > 0 || archive.externalReferences.length > 0,
+		acceptIncompleteRequired: archive.missingBlobs.length > 0,
 		warnings,
 		blockers,
 		runtimeVersion: hello.ompVersion,
@@ -1332,10 +1331,10 @@ class TransferRun {
 			});
 		}
 		const archive = this.#progress.archive;
-		if (archive && (archive.missingBlobs.length > 0 || archive.externalReferences.length > 0) && !this.#request.acceptIncomplete) {
+		if (archive && archive.missingBlobs.length > 0 && !this.#request.acceptIncomplete) {
 			throw new WorkerError(
 				"incomplete-archive",
-				`the archive lacks ${archive.missingBlobs.length} blob(s) and references ${archive.externalReferences.length} outside path(s); it was not accepted as incomplete`,
+				`the archive lacks ${archive.missingBlobs.length} image(s); it was not accepted as incomplete`,
 			);
 		}
 

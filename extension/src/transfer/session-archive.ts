@@ -260,12 +260,13 @@ function collectBlobHashes(text: string, into: Set<string>): void {
 	for (const match of text.matchAll(BLOB_REF_RE)) into.add(match[1] as string);
 }
 
-function headerReferences(header: Record<string, unknown>): string[] {
+/** Absolute paths a header names. `parentSession` of a nested journal is fork lineage, which resuming never reads, so it is skipped there. */
+function headerReferences(header: Record<string, unknown>, includeParent: boolean): string[] {
 	const refs: string[] = [];
 	const add = (value: unknown): void => {
 		if (typeof value === "string" && path.isAbsolute(value)) refs.push(path.resolve(value));
 	};
-	add(header.parentSession);
+	if (includeParent) add(header.parentSession);
 	for (const list of [header.previousSessionFiles, header.additionalDirectories]) {
 		if (Array.isArray(list)) for (const item of list) add(item);
 	}
@@ -327,7 +328,7 @@ async function scanSession(sessionFile: string, layout: Layout): Promise<Scanned
 		candidate === source ||
 		candidate === realSource ||
 		(artifactsDir !== undefined && (candidate === artifactsDir || candidate.startsWith(`${artifactsDir}${path.sep}`)));
-	const references = new Set<string>(headerReferences(located.header));
+	const references = new Set<string>(headerReferences(located.header, true));
 	const skippedSymlinks: string[] = [];
 	let children = 0;
 	let artifactCount = 0;
@@ -346,7 +347,7 @@ async function scanSession(sessionFile: string, layout: Layout): Promise<Scanned
 			const child = findHeader(content.subarray(0, HEADER_PREFIX_BYTES), content.length <= HEADER_PREFIX_BYTES);
 			if (!child) continue;
 			children++;
-			for (const reference of headerReferences(child.header)) references.add(reference);
+			for (const reference of headerReferences(child.header, false)) references.add(reference);
 		}
 	}
 	const blobRoot = blobsDir(layout);
