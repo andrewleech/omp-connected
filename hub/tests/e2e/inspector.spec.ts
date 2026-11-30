@@ -361,6 +361,7 @@ test("a text file opens in a viewer with rendered and raw views and a download l
 
   await list.locator('[data-name="README.md"] a.file-name').click();
   await expect(viewer).toBeVisible();
+  await expect(viewer.getByRole("group", { name: "PDF zoom" })).toBeHidden();
   await expect(
     viewer.getByRole("heading", { name: "README.md" }),
   ).toBeVisible();
@@ -420,7 +421,60 @@ test("PDF files render in the shared viewer and keep the original download", asy
   const viewer = page.locator("[data-file-viewer]");
   await list.locator('[data-name="preview.pdf"] a.file-name').click();
   await expect(viewer).toBeVisible();
-  await expect(viewer.locator(".file-viewer-pdf-page")).toHaveCount(1);
+  await expect(viewer.getByRole("group", { name: "PDF zoom" })).toBeVisible();
+  const canvas = viewer.locator(".file-viewer-pdf-canvas");
+  const initialSize = await canvas.evaluate((node) => {
+    const canvas = node as HTMLCanvasElement;
+    return {
+      width: canvas.width,
+      cssWidth: canvas.getBoundingClientRect().width,
+      outputScale: Math.min(window.devicePixelRatio || 1, 2),
+    };
+  });
+  expect(initialSize.width).toBeGreaterThanOrEqual(initialSize.cssWidth);
+  expect(initialSize.width / initialSize.cssWidth).toBeCloseTo(
+    initialSize.outputScale,
+    1,
+  );
+  await viewer.getByRole("button", { name: "Zoom in" }).click();
+  await expect
+    .poll(() => canvas.evaluate((node) => node.getBoundingClientRect().width))
+    .toBeGreaterThan(initialSize.cssWidth);
+  await expect
+    .poll(() => canvas.evaluate((node) => (node as HTMLCanvasElement).width))
+    .toBeGreaterThan(initialSize.width);
+  await viewer.getByRole("button", { name: "Fit width" }).click();
+  await expect
+    .poll(() => canvas.evaluate((node) => node.getBoundingClientRect().width))
+    .toBeCloseTo(initialSize.cssWidth, 0);
+  const pdf = viewer.locator(".file-viewer-pdf");
+  await pdf.dispatchEvent("pointerdown", {
+    pointerType: "touch",
+    pointerId: 1,
+    clientX: 100,
+    clientY: 100,
+  });
+  await pdf.dispatchEvent("pointerdown", {
+    pointerType: "touch",
+    pointerId: 2,
+    clientX: 200,
+    clientY: 100,
+  });
+  await pdf.dispatchEvent("pointermove", {
+    pointerType: "touch",
+    pointerId: 2,
+    clientX: 250,
+    clientY: 100,
+  });
+  await expect
+    .poll(() => canvas.evaluate((node) => node.getBoundingClientRect().width))
+    .toBeGreaterThan(initialSize.cssWidth);
+  expect(await pdf.evaluate((node) => getComputedStyle(node).touchAction)).toBe(
+    "pan-x pan-y",
+  );
+  await pdf.dispatchEvent("pointerup", { pointerType: "touch", pointerId: 2 });
+  await pdf.dispatchEvent("pointerup", { pointerType: "touch", pointerId: 1 });
+  await expect(viewer.locator(".textLayer")).toContainText("PDF preview works");
   const selection = await viewer.locator(".textLayer").evaluate((layer) => {
     const range = document.createRange();
     range.selectNodeContents(layer);
@@ -443,7 +497,22 @@ test("PDF files render in the shared viewer and keep the original download", asy
     .click();
   const popup = await popupPromise;
   const standalone = popup.locator("[data-file-viewer]");
-  await expect(standalone.locator(".file-viewer-pdf-page")).toHaveCount(1);
+  await expect(
+    standalone.getByRole("group", { name: "PDF zoom" }),
+  ).toBeVisible();
+  const standaloneCanvas = standalone.locator(".file-viewer-pdf-canvas");
+  const standaloneWidth = await standaloneCanvas.evaluate(
+    (node) => node.getBoundingClientRect().width,
+  );
+  await standalone.getByRole("button", { name: "Zoom in" }).click();
+  await expect
+    .poll(() =>
+      standaloneCanvas.evaluate((node) => node.getBoundingClientRect().width),
+    )
+    .toBeGreaterThan(standaloneWidth);
+  await expect(standalone.locator(".textLayer")).toContainText(
+    "PDF preview works",
+  );
   const standaloneSelection = await standalone
     .locator(".textLayer")
     .evaluate((layer) => {
