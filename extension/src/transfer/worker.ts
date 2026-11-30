@@ -91,7 +91,7 @@ export interface Preflight {
 	destinationProject: string;
 	destinationHostId: string;
 	destinationHome: string;
-	/** The project folder exists on the destination; the session cannot be resumed there without it. */
+	/** The project folder exists on the destination; when it is missing, launch creates it empty. */
 	projectExists: boolean;
 	/** The session process is running, so commit needs the stop handshake. */
 	live: boolean;
@@ -109,6 +109,8 @@ export interface Preflight {
 	/** Commit needs `acceptIncomplete` when true: referenced images are missing and will not be copied. */
 	acceptIncompleteRequired: boolean;
 	warnings: string[];
+	/** Plain facts that need no decision, for example that the project folder will be created. Usually empty. */
+	notes: string[];
 	/** Non-empty disables commit. */
 	blockers: string[];
 	runtimeVersion: string | null;
@@ -753,6 +755,7 @@ export async function plan(request: PlanRequest, ctx: WorkerContext = {}): Promi
 	const hello = await target.hello();
 	const blockers: string[] = [];
 	const warnings: string[] = [];
+	const notes: string[] = [];
 
 	if (hello.transferProtocol !== TRANSFER_PROTOCOL) blockers.push("The destination needs a newer omp-connected.");
 	if (hello.ompBin === null) blockers.push("OMP is not installed on the destination.");
@@ -790,9 +793,7 @@ export async function plan(request: PlanRequest, ctx: WorkerContext = {}): Promi
 
 	const inspected = await target.inspect(destinationProject, session.sessionId, archive.fileName);
 	if (inspected.existing.length > 0) blockers.push("This session already exists on the destination.");
-	if (!inspected.projectExists) {
-		warnings.push("The project folder does not exist on the destination; create it or the session cannot be resumed there.");
-	}
+	if (!inspected.projectExists) notes.push("The project folder does not exist there yet. It will be created empty.");
 	if (live) warnings.push("The session is running. Its files are checked again after it stops.");
 	warnings.push("The original stays where it is.");
 	if (archive.missingBlobs.length > 0) warnings.push(`${archive.missingBlobs.length} image(s) are missing and will not be copied.`);
@@ -845,6 +846,7 @@ export async function plan(request: PlanRequest, ctx: WorkerContext = {}): Promi
 		skippedSymlinks: archive.skippedSymlinks,
 		acceptIncompleteRequired: archive.missingBlobs.length > 0,
 		warnings,
+		notes,
 		blockers,
 		runtimeVersion: hello.ompVersion,
 		runtimeCompatible: hello.transferProtocol === TRANSFER_PROTOCOL && hello.ompBin !== null,
@@ -1798,6 +1800,7 @@ function summarise(result: PlanResult, destination: string): string {
 	];
 	for (const file of preflight.files) lines.push(`    ${file.kind}: ${file.name} (${file.count} file(s), ${file.bytes} bytes)`);
 	for (const warning of preflight.warnings) lines.push(`  warning: ${warning}`);
+	for (const note of preflight.notes) lines.push(`  note: ${note}`);
 	for (const blocker of preflight.blockers) lines.push(`  blocked: ${blocker}`);
 	return `${lines.join("\n")}\n`;
 }

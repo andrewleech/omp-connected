@@ -640,7 +640,7 @@ async function expectSessionArrived(env: Env): Promise<string> {
 	return file;
 }
 
-/** The session arrived and no project file was copied: the destination project folder is as it was. */
+/** The session arrived and no project file was copied: the destination project folder is empty. */
 async function expectArrived(env: Env): Promise<string> {
 	expect(await readdir(env.destProject)).toEqual([]);
 	return expectSessionArrived(env);
@@ -961,6 +961,7 @@ describe("plan", () => {
 		}
 		// The stopped source session is not moved or marked, so it stays resumable; the plan says so.
 		expect(planned.preflight.warnings).toEqual(["The original stays where it is."]);
+		expect(planned.preflight.notes).toEqual([]);
 		const stored = JSON.parse(await readFile(join(env.journalDir, "plans", `${planned.planId}.json`), "utf8"));
 		expect(stored.digest).toBe(planned.digest);
 		expect(stored.bound).toMatchObject({ fileName, projectExists: true, existing: [] });
@@ -972,12 +973,13 @@ describe("plan", () => {
 		await expectSourceUntouched(env);
 	});
 
-	test("a missing project folder is a warning, not a blocker", async () => {
+	test("a missing project folder is a note, not a warning or blocker", async () => {
 		const env = await setup({ destProject: "missing" });
 		const planned = await planFor(env);
 		expect(planned.preflight.projectExists).toBe(false);
 		expect(planned.preflight.blockers).toEqual([]);
-		expect(planned.preflight.warnings).toContain("The project folder does not exist on the destination; create it or the session cannot be resumed there.");
+		expect(planned.preflight.warnings).toEqual(["The original stays where it is."]);
+		expect(planned.preflight.notes).toEqual(["The project folder does not exist there yet. It will be created empty."]);
 		expect(existsSync(env.destProject)).toBe(false);
 	});
 
@@ -1737,21 +1739,33 @@ describe("launch failure and recovery", () => {
 		expect(outcome.error?.code).toBe("arrival-timeout");
 	}, 90_000);
 
-	test("a launch without the project folder fails as cwd-missing and works once the folder exists", async () => {
+	test("a launch creates the project folder, empty, when it is missing", async () => {
 		const env = await setup({ destProject: "missing" });
 		const planned = await planFor(env);
 		expect(planned.preflight.projectExists).toBe(false);
 		expect(planned.preflight.blockers).toEqual([]);
 		const operationId = await commit(env, planned);
+		expect((await run(operationId, env.ctx())).state).toBe("completed");
+		expect(existsSync(env.destProject)).toBe(true);
+		await expectArrived(env);
+		await expectSourceUntouched(env);
+	}, 90_000);
+
+	test("a project folder that cannot be created fails the launch as an ordinary launch failure and retry works once fixed", async () => {
+		const env = await setup({ destProject: "missing" });
+		// A regular file where the parent folder should be.
+		await writeFile(join(env.dstHome, "work"), "in the way\n");
+		const planned = await planFor(env);
+		const operationId = await commit(env, planned);
 		const outcome = await run(operationId, env.ctx());
 		expect(outcome.state).toBe("published");
-		expect(outcome.error).toMatchObject({ code: "cwd-missing", message: "The project folder does not exist." });
-		await expectSessionArrived(env);
+		expect(outcome.error).toMatchObject({ code: "cwd-create-failed", message: "Could not create the project folder." });
 		expect(existsSync(join(env.dstHome, "ompc-calls.jsonl"))).toBe(false);
 
-		await mkdir(env.destProject, { recursive: true });
+		await rm(join(env.dstHome, "work"));
 		const retried = await recover(operationId, "retry-launch", env.ctx());
 		expect(retried.state).toBe("completed");
+		expect(retried.error).toBeUndefined();
 		expect(helperOps(env).filter((op) => op === "launch")).toHaveLength(2);
 		await expectArrived(env);
 		await expectSourceUntouched(env);

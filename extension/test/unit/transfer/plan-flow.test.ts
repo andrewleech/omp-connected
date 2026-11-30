@@ -201,7 +201,7 @@ test("a hub-shaped transfer.plan reaches the worker's plan path and returns the 
 	expect(result.preflight).toMatchObject({ live: true, archiveEstimated: true, children: 1, blockers: [] });
 	const warnings = (result.preflight.warnings as string[]).join(" ");
 	expect(warnings).toContain("The original stays where it is.");
-	expect(warnings).toContain("The project folder does not exist on the destination");
+	expect(result.preflight.notes).toEqual(["The project folder does not exist there yet. It will be created empty."]);
 	const fileName = path.basename(sessionFile);
 	expect(result.preflight.files).toMatchObject([
 		{ kind: "journal", name: fileName, count: 1 },

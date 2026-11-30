@@ -858,7 +858,6 @@ describe("launch", () => {
 		await ok({ op: "import-session", operationId: op, sessionId: SID, cwd });
 
 		expect(fail(await call(launchRequest(op, join(placed(cwd).dir, "other.jsonl"), cwd))).code).toBe("session-mismatch");
-		expect(fail(await call(launchRequest(op, file, join(home, "missing")))).code).toBe("cwd-missing");
 		expect(fail(await call(launchRequest(op, file, join(journalDir, op)))).code).toBe("invalid-path");
 		expect(fail(await call(launchRequest(op, file, cwd, { name: "bad name" }))).code).toBe("invalid-request");
 		expect(fail(await call(launchRequest(op, file, cwd, { name: "-x" }))).code).toBe("invalid-request");
@@ -869,25 +868,44 @@ describe("launch", () => {
 		expect(spawns).toHaveLength(0);
 	});
 
-	test("a cwd that is not a directory fails with cwd-missing and leaves the operation as it was", async () => {
+	test("launch creates a missing project folder, empty, and spawns in it", async () => {
+		const op = newOp();
+		await prepare(op);
+		await stageArchive(op);
+		const cwd = join(home, "not", "yet");
+		const imported = await ok({ op: "import-session", operationId: op, sessionId: SID, cwd });
+		expect(await exists(cwd)).toBe(false);
+		const reply = await ok(launchRequest(op, imported.sessionFile as string, cwd));
+		expect(reply).toMatchObject({ launched: true, state: "destination-starting" });
+		expect((await lstat(cwd)).isDirectory()).toBe(true);
+		expect(await readdir(cwd)).toEqual([]);
+		expect(spawns).toHaveLength(1);
+		expect(spawns[0]?.cwd).toBe(cwd);
+	});
+
+	test("a project folder that cannot be created fails with cwd-create-failed and leaves the operation as it was", async () => {
 		const op = newOp();
 		await prepare(op);
 		await stageArchive(op);
 		const cwd = join(home, "not", "yet");
 		const imported = await ok({ op: "import-session", operationId: op, sessionId: SID, cwd });
 		const sessionFile = imported.sessionFile as string;
-		expect(fail(await call(launchRequest(op, sessionFile, cwd)))).toMatchObject({
-			code: "cwd-missing",
-			message: "The project folder does not exist.",
-		});
+		const expected = { code: "cwd-create-failed", message: "Could not create the project folder." };
+
+		await writeFile(join(home, "not"), "x");
+		expect(fail(await call(launchRequest(op, sessionFile, cwd)))).toMatchObject(expected);
 		await writeFile(join(home, "a-file"), "x");
-		expect(fail(await call(launchRequest(op, sessionFile, join(home, "a-file")))).code).toBe("cwd-missing");
+		expect(fail(await call(launchRequest(op, sessionFile, join(home, "a-file"))))).toMatchObject(expected);
 		const record = await journal().load(op);
 		expect(record?.state).toBe("publishing");
 		expect(record?.launch).toBeUndefined();
 		expect(spawns).toHaveLength(0);
-		await mkdir(cwd, { recursive: true });
+		expect((await lstat(join(home, "not"))).isFile()).toBe(true);
+
+		await rm(join(home, "not"));
 		expect(await ok(launchRequest(op, sessionFile, cwd))).toMatchObject({ launched: true, state: "destination-starting" });
+		expect((await lstat(cwd)).isDirectory()).toBe(true);
+		expect(spawns).toHaveLength(1);
 		expect(spawns[0]?.cwd).toBe(cwd);
 	});
 

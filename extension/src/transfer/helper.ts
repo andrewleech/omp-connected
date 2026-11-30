@@ -378,9 +378,9 @@ async function recordFailure(ctx: Ctx, id: string, error: unknown): Promise<void
 
 /**
  * Canonical path for a session working directory; a destination project recorded at prepare
- * time bounds it.
+ * time bounds it. With `create` the directory is made (empty) when it is missing.
  */
-async function checkCwd(ctx: Ctx, record: OperationRecord, raw: unknown, mustExist: boolean): Promise<string> {
+async function checkCwd(ctx: Ctx, record: OperationRecord, raw: unknown, create: boolean): Promise<string> {
 	const cwd = await validateDestinationPath(checkPath(raw, "cwd"), pathOptions(ctx.deps));
 	if (record.destinationProject !== undefined) {
 		const project = await validateDestinationPath(record.destinationProject, pathOptions(ctx.deps));
@@ -388,9 +388,12 @@ async function checkCwd(ctx: Ctx, record: OperationRecord, raw: unknown, mustExi
 			throw new HelperError("cwd-mismatch", "cwd is outside the operation's destination project");
 		}
 	}
-	if (mustExist) {
-		const stat = await fs.stat(cwd).catch(() => undefined);
-		if (!stat?.isDirectory()) throw new HelperError("cwd-missing", "The project folder does not exist.");
+	if (create) {
+		try {
+			await fs.mkdir(cwd, { recursive: true });
+		} catch {
+			throw new HelperError("cwd-create-failed", "Could not create the project folder.");
+		}
 	}
 	return cwd;
 }
