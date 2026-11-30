@@ -10,7 +10,6 @@ import { join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { RpcCode, RpcError, paramsRecord } from "../protocol.js";
-import { type TransferConfig, TransferConfigError, loadTransferConfig } from "./config.js";
 import {
 	OPERATION_ID_PATTERN,
 	OperationJournal,
@@ -120,12 +119,9 @@ export function defaultWorkerPath(): string {
 	return fileURLToPath(new URL("../../bin/ompc-send", import.meta.url));
 }
 
-/** True when transfer is enabled in config and the worker binary exists. */
-export async function isTransferAvailable(
-	options: { loadConfig?: () => Promise<TransferConfig>; workerPath?: string } = {},
-): Promise<boolean> {
-	const config = await (options.loadConfig ?? (() => loadTransferConfig()))();
-	return config.enabled && existsSync(options.workerPath ?? defaultWorkerPath());
+/** True when the worker binary exists; every host can send. */
+export function isTransferAvailable(options: { workerPath?: string } = {}): boolean {
+	return existsSync(options.workerPath ?? defaultWorkerPath());
 }
 
 /** The URL when `value` is a string holding an http(s) URL. */
@@ -163,7 +159,6 @@ export interface TransferRpcDeps {
 	 * credentials, in preference to the URL the hub puts in the commit request.
 	 */
 	hubUrl?: () => string | undefined;
-	loadConfig?: () => Promise<TransferConfig>;
 	journalDir?: string;
 	workerPath?: string;
 	spawner?: TransferSpawner;
@@ -298,9 +293,6 @@ export function createTransferRpc(deps: TransferRpcDeps): TransferRpc {
 	const journal = new OperationJournal(journalDir);
 	const spawner = deps.spawner ?? nodeSpawner;
 	const workerPath = deps.workerPath ?? defaultWorkerPath();
-	const loadConfig =
-		deps.loadConfig ??
-		(() => loadTransferConfig(undefined, { warn: (message) => deps.logger?.warn(message) }));
 	const pollIntervalMs = deps.pollIntervalMs ?? STOP_POLL_INTERVAL_MS;
 	const planTimeoutMs = deps.planTimeoutMs ?? PLAN_TIMEOUT_MS;
 	const plans = new Map<string, PlanMemo>();
@@ -314,18 +306,6 @@ export function createTransferRpc(deps: TransferRpcDeps): TransferRpc {
 		const ctx = deps.context();
 		if (!ctx) throw new Error("the session is not ready");
 		return ctx;
-	}
-
-	async function requireConfig(): Promise<TransferConfig> {
-		let config: TransferConfig;
-		try {
-			config = await loadConfig();
-		} catch (error) {
-			if (error instanceof TransferConfigError) throw new RpcError(RpcCode.Internal, error.message);
-			throw error;
-		}
-		if (!config.enabled) throw new RpcError(RpcCode.Forbidden, "transfer is not enabled on this host");
-		return config;
 	}
 
 	/** A destination host id as the hub registers it: plain, bounded, and never this host. */
@@ -409,7 +389,6 @@ export function createTransferRpc(deps: TransferRpcDeps): TransferRpc {
 
 	async function plan(params: unknown): Promise<unknown> {
 		const { destination, projectMode: mode, destinationPath, planCredential } = paramsRecord(params);
-		await requireConfig();
 		const name = destinationHost(destination);
 		const requestedMode = mode === undefined ? undefined : projectMode(mode);
 		const requestedPath = destinationPath === undefined ? undefined : checkedDestinationPath(destinationPath);
@@ -488,7 +467,6 @@ export function createTransferRpc(deps: TransferRpcDeps): TransferRpc {
 			destination: askedDestination,
 			destinationPath: askedPath,
 		} = paramsRecord(params);
-		await requireConfig();
 		const validPlanId = checkedId(planId, "planId");
 		if (typeof planDigest !== "string" || !DIGEST_PATTERN.test(planDigest)) {
 			throw new RpcError(RpcCode.Invalid, "planDigest is invalid");

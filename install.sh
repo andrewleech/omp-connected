@@ -43,8 +43,9 @@ fi
 ok "plugin omp-connected linked -> $repo/extension"
 
 # Launcher and send-to-host tools: symlinks, so updates to this checkout take
-# effect immediately. `ompc-transfer-helper` is the fixed command that a source
-# host runs over ssh, so every host that can receive a session needs it.
+# effect immediately. `ompc-transfer-helper` is the fixed command that the
+# destination extension runs for requests the hub relays, so every host that can
+# receive a session needs it.
 mkdir -p "$bin_dir"
 for tool in ompc ompc-send ompc-transfer-helper; do
 	ln -sfn "$repo/extension/bin/$tool" "$bin_dir/$tool"

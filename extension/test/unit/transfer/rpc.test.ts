@@ -4,7 +4,6 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { RpcCode } from "../../../src/protocol.js";
-import type { TransferConfig } from "../../../src/transfer/config.js";
 import { OperationJournal } from "../../../src/transfer/journal.js";
 import {
 	type RunResult,
@@ -26,10 +25,6 @@ const DEST = "user@worker-host";
 const PLAN_TOKEN = "plan-token-secret";
 /** What the hub sends with `transfer.plan`. */
 const PLAN_CREDENTIAL = { id: "plan-abc123", token: PLAN_TOKEN, expiresAt: 1_900_000_000_000, hubUrl: "http://hub-host:8787" };
-
-function config(enabled: boolean): TransferConfig {
-	return { enabled, acceptIncoming: false, allowedRoots: [], protectedPaths: [], maxTransferBytes: 8 * 1024 ** 3, timing: {} };
-}
 
 let journalDir: string;
 let rpcs: TransferRpc[];
@@ -87,7 +82,6 @@ interface ContextState {
 
 function harness(
 	options: {
-		enabled?: boolean;
 		extraBlockers?: () => string[];
 		shutdown?: () => void;
 		pollIntervalMs?: number;
@@ -106,7 +100,6 @@ function harness(
 			getCwd: () => "/home/user/project",
 		},
 	} as unknown as TransferContext;
-	const enabled = { value: options.enabled ?? true };
 	const shutdowns: number[] = [];
 	const deps: TransferRpcDeps = {
 		context: () => ctx,
@@ -121,7 +114,6 @@ function harness(
 			}),
 		extraBlockers: options.extraBlockers,
 		hubUrl: options.hubUrl,
-		loadConfig: async () => config(enabled.value),
 		journalDir,
 		workerPath: WORKER,
 		spawner,
@@ -135,7 +127,7 @@ function harness(
 		...base,
 		plan: (params) => base.plan({ planCredential: PLAN_CREDENTIAL, ...(params as Record<string, unknown>) }),
 	};
-	return { rpc, state, ctxState, enabled, shutdowns };
+	return { rpc, state, ctxState, shutdowns };
 }
 
 function commitParams(overrides: Record<string, unknown> = {}) {
@@ -233,16 +225,14 @@ test("plan writes the session facts to a private request file and returns the wo
 	expect(existsSync(argv[3])).toBe(false);
 });
 
-test("plan rejects bad input and a disabled config before spawning", async () => {
-	const { rpc, state, enabled } = harness();
+test("plan rejects bad input before spawning", async () => {
+	const { rpc, state } = harness();
 	expect(await rpcCode(rpc.plan({ destination: "has space" }))).toBe(RpcCode.Invalid);
 	expect(await rpcCode(rpc.plan({}))).toBe(RpcCode.Invalid);
 	expect(await rpcCode(rpc.plan({ destination: DEST, projectMode: "overwrite" }))).toBe(RpcCode.Invalid);
 	for (const destinationPath of ["", "relative/path", "~other/x", "/a/../b", "/tmp/a\nb", 5, `/${"a".repeat(4096)}`]) {
 		expect(await rpcCode(rpc.plan({ destination: DEST, destinationPath }))).toBe(RpcCode.Invalid);
 	}
-	enabled.value = false;
-	expect(await rpcCode(rpc.plan({ destination: DEST }))).toBe(RpcCode.Forbidden);
 	expect(state.runs).toHaveLength(0);
 });
 
@@ -297,15 +287,6 @@ test("commit writes request.json with mode 0600 and spawns the worker without se
 			instanceId: "instance-1",
 		},
 	});
-});
-
-test("commit refuses while transfer is disabled", async () => {
-	const { rpc, state, enabled } = harness();
-	await rpc.plan({ destination: DEST });
-	enabled.value = false;
-	expect(await rpcCode(rpc.commit(commitParams()))).toBe(RpcCode.Forbidden);
-	expect(state.detached).toHaveLength(0);
-	expect(existsSync(opDir())).toBe(false);
 });
 
 test("commit validates ids, digest, mode, credentials and plan identity before touching disk", async () => {
@@ -561,7 +542,6 @@ test("polling stops when the session context is gone", async () => {
 		shutdown: () => {
 			shutdowns += 1;
 		},
-		loadConfig: async () => config(true),
 		journalDir,
 		workerPath: WORKER,
 		spawner,
@@ -624,12 +604,11 @@ test("a missing label is recorded as null", async () => {
 	expect(JSON.parse(await fs.readFile(path.join(opDir(), "arrival.json"), "utf8")).label).toBeNull();
 });
 
-test("transfer is available only when enabled in config and the worker exists", async () => {
+test("transfer is available when the worker exists", async () => {
 	const worker = path.join(journalDir, "ompc-send");
-	expect(await isTransferAvailable({ loadConfig: async () => config(true), workerPath: worker })).toBe(false);
+	expect(isTransferAvailable({ workerPath: worker })).toBe(false);
 	await fs.writeFile(worker, "#!/bin/sh\n");
-	expect(await isTransferAvailable({ loadConfig: async () => config(true), workerPath: worker })).toBe(true);
-	expect(await isTransferAvailable({ loadConfig: async () => config(false), workerPath: worker })).toBe(false);
+	expect(isTransferAvailable({ workerPath: worker })).toBe(true);
 });
 
 test("a stop request withdrawn after the ok ack turns the ack into a nack and does not shut down", async () => {

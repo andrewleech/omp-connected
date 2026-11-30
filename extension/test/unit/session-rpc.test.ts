@@ -788,7 +788,7 @@ function transferHarness(access: CollabAccess, wired: { transfer?: boolean; dest
 		},
 		info: async (params) => {
 			calls.push({ method: "info", params });
-			return { home: "/home/other", hostId: "user@worker-host", acceptIncoming: true, allowedRoots: ["/home/other"], hasHelper: true };
+			return { home: "/home/other", hostId: "user@worker-host", allowedRoots: ["/home/other"], hasHelper: true };
 		},
 	};
 	const handle = createSessionRpc({

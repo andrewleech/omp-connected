@@ -27,7 +27,6 @@ import {
 	type SessionRequestHandler,
 } from "./session-rpc.js";
 import { TerminalService, TERMINAL_FEATURE, TERMINAL_SPLIT_FEATURE } from "./terminal.js";
-import { loadTransferConfig } from "./transfer/config.js";
 import { type DestService, createDestService, isDestAvailable } from "./transfer/dest-service.js";
 import {
 	type TransferRpc,
@@ -416,22 +415,8 @@ export function registerOmpConnected(pi: ExtensionAPI): void {
 		try {
 			const service = await FileService.open(process.cwd());
 			files = service;
-			let transferAvailable = false;
-			let destAvailable = false;
-			try {
-				const config = loadTransferConfig(undefined, {
-					warn: (message) => pi.logger.warn(`omp-connected: ${message}`),
-				});
-				const loadConfig = () => config;
-				[transferAvailable, destAvailable] = await Promise.all([
-					isTransferAvailable({ loadConfig }),
-					isDestAvailable({ loadConfig }),
-				]);
-			} catch (error) {
-				pi.logger.warn("omp-connected: could not read the transfer config; transfer disabled", {
-					err: error instanceof Error ? error.message : String(error),
-				});
-			}
+			const transferAvailable = isTransferAvailable();
+			const destAvailable = isDestAvailable();
 			const transferHostId = `${os.userInfo().username}@${os.hostname()}`;
 			if (transferAvailable) {
 				transfer = createTransferRpc({

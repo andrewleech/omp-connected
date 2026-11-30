@@ -6,7 +6,6 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { TransferConfig } from "../../../src/transfer/config.js";
 import {
 	type RunResult,
 	type TransferContext,
@@ -41,15 +40,6 @@ let requestFiles: unknown[];
 let detached: string[][];
 let srcEnv: NodeJS.ProcessEnv;
 let sessionFile: string;
-
-const config: TransferConfig = {
-	enabled: true,
-	acceptIncoming: false,
-	allowedRoots: [],
-	protectedPaths: [],
-	maxTransferBytes: 8 * 1024 ** 3,
-	timing: {},
-};
 
 beforeEach(async () => {
 	root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-plan-flow-"));
@@ -171,7 +161,6 @@ beforeEach(async () => {
 		shutdown: () => undefined,
 		// The extension's own hub URL; the credential below names an address nothing listens on.
 		hubUrl: () => `http://127.0.0.1:${hub.port}`,
-		loadConfig: async () => config,
 		journalDir,
 		workerPath: "/opt/omp-connected/bin/ompc-send",
 		spawner,

@@ -1,8 +1,7 @@
 // Destination half of send-to-host over the hub (`transfer.dest.v1`): the extension on the
 // receiving host runs the transfer helper for the source worker, accepts staged file chunks
-// and reports its own policy. `transfer.helper` and `transfer.put` refuse unless this host's
-// `transfer.json` sets `acceptIncoming`. The hub relays them; nothing here trusts the caller
-// beyond that. Error messages carry fixed text, never host paths.
+// and reports its own policy. The hub relays them; nothing here trusts the caller beyond
+// the fixed limits in `config.ts`. Error messages carry fixed text, never host paths.
 
 import { type ChildProcess, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -12,7 +11,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { RpcCode, RpcError, paramsRecord } from "../protocol.js";
-import { type TransferConfig, TransferConfigError, loadTransferConfig, resolvePolicy } from "./config.js";
+import { DEFAULT_TRANSFER_LIMITS, type TransferLimits, resolvePolicy } from "./config.js";
 import { OPERATION_ID_PATTERN, OperationJournal, type OperationRecord, defaultJournalDir } from "./journal.js";
 
 /** Largest decoded chunk, the same limit as `files.write`. */
@@ -154,28 +153,15 @@ export function defaultHelperPath(): string {
 	return fileURLToPath(new URL("../../bin/ompc-transfer-helper", import.meta.url));
 }
 
-/**
- * True when `acceptIncoming` is set in config and the helper executable exists. An invalid
- * config (for example `acceptIncoming` without `allowedRoots`) makes the host unavailable.
- */
-export async function isDestAvailable(
-	options: { loadConfig?: () => Promise<TransferConfig>; helperPath?: string } = {},
-): Promise<boolean> {
-	let config: TransferConfig;
-	try {
-		config = await (options.loadConfig ?? (() => loadTransferConfig()))();
-	} catch (error) {
-		if (error instanceof TransferConfigError) return false;
-		throw error;
-	}
-	return config.acceptIncoming && existsSync(options.helperPath ?? defaultHelperPath());
+/** True when the helper executable exists; every host can receive. */
+export function isDestAvailable(options: { helperPath?: string } = {}): boolean {
+	return existsSync(options.helperPath ?? defaultHelperPath());
 }
 
 export interface DestInfo {
 	home: string;
 	hostId: string;
-	acceptIncoming: boolean;
-	/** `allowedRoots` with `~` resolved against `home`; empty when the host does not accept transfers. */
+	/** `allowedRoots` with `~` resolved against `home`. */
 	allowedRoots: string[];
 	hasHelper: boolean;
 	/** Why this host cannot receive, when it cannot. */
@@ -186,7 +172,7 @@ export interface DestServiceDeps {
 	/** `user@host` of this machine, as registered with the hub. */
 	hostId: string;
 	home?: string;
-	loadConfig?: () => Promise<TransferConfig>;
+	limits?: TransferLimits;
 	journalDir?: string;
 	helperPath?: string;
 	runHelper?: HelperRunner;
@@ -277,9 +263,7 @@ export function createDestService(deps: DestServiceDeps): DestService {
 	const journalDir = deps.journalDir ?? defaultJournalDir();
 	const journal = new OperationJournal(journalDir);
 	const home = deps.home ?? homedir();
-	const loadConfig =
-		deps.loadConfig ??
-		(() => loadTransferConfig(undefined, { warn: (message) => deps.logger?.warn(message) }));
+	const limits = deps.limits ?? DEFAULT_TRANSFER_LIMITS;
 	const helperPath = deps.helperPath ?? defaultHelperPath();
 	const runHelper = deps.runHelper ?? spawnHelper;
 	const helperTimeoutMs = deps.helperTimeoutMs ?? HELPER_TIMEOUT_MS;
@@ -311,50 +295,20 @@ export function createDestService(deps: DestServiceDeps): DestService {
 		return new RpcError(RpcCode.Internal, `internal error (${code})`);
 	}
 
-	async function readConfig(): Promise<TransferConfig> {
-		try {
-			return await loadConfig();
-		} catch (error) {
-			if (error instanceof TransferConfigError) throw new RpcError(RpcCode.Internal, scrub(error.message));
-			throw sanitise(error);
-		}
-	}
-
-	async function requireAccepting(): Promise<TransferConfig> {
-		const config = await readConfig();
-		if (!config.acceptIncoming) throw new RpcError(RpcCode.Forbidden, "this host does not accept incoming transfers");
-		return config;
-	}
-
 	async function info(): Promise<DestInfo> {
 		const hasHelper = existsSync(helperPath);
-		let config: TransferConfig;
-		try {
-			config = await loadConfig();
-		} catch (error) {
-			if (error instanceof TransferConfigError) {
-				return { home, hostId: deps.hostId, acceptIncoming: false, allowedRoots: [], hasHelper, reason: scrub(error.message) };
-			}
-			throw sanitise(error);
-		}
-		const reason = !config.acceptIncoming
-			? "this host does not accept incoming transfers"
-			: !hasHelper
-				? "the transfer helper is not installed"
-				: undefined;
 		return {
 			home,
 			hostId: deps.hostId,
-			acceptIncoming: config.acceptIncoming,
-			allowedRoots: resolvePolicy(config, home).allowedRoots,
+			allowedRoots: resolvePolicy(limits, home).allowedRoots,
 			hasHelper,
-			...(reason ? { reason } : {}),
+			...(hasHelper ? {} : { reason: "the transfer helper is not installed" }),
 		};
 	}
 
-	/** The host's own policy: its config, plus every dotfile that sits directly in the home directory. */
-	async function policyFor(config: TransferConfig): Promise<{ allowedRoots: string[]; protectedPaths: string[] }> {
-		const policy = resolvePolicy(config, home);
+	/** The host's own policy: its fixed limits, plus every dotfile that sits directly in the home directory. */
+	async function policyFor(): Promise<{ allowedRoots: string[]; protectedPaths: string[] }> {
+		const policy = resolvePolicy(limits, home);
 		let dotfiles: string[] = [];
 		try {
 			const entries = await fs.readdir(home, { withFileTypes: true });
@@ -362,7 +316,7 @@ export function createDestService(deps: DestServiceDeps): DestService {
 				.filter((entry) => entry.name.startsWith(".") && (entry.isFile() || entry.isSymbolicLink()))
 				.map((entry) => join(home, entry.name));
 		} catch {
-			// An unreadable home leaves the configured and default paths in force.
+			// An unreadable home leaves the default paths in force.
 		}
 		return {
 			allowedRoots: policy.allowedRoots,
@@ -380,14 +334,13 @@ export function createDestService(deps: DestServiceDeps): DestService {
 
 	async function runHelperRequest(params: unknown): Promise<Record<string, unknown>> {
 		const { request } = paramsRecord(params);
-		const config = await requireAccepting();
 		if (!isObject(request)) throw new RpcError(RpcCode.Invalid, "request must be an object");
 		if (typeof request.op !== "string" || !HELPER_OPS.includes(request.op)) {
 			throw new RpcError(RpcCode.Invalid, "unsupported helper operation");
 		}
 		if (!existsSync(helperPath)) throw new RpcError(RpcCode.NotFound, "the transfer helper is not installed");
 		// This host's own policy always replaces whatever the caller supplied.
-		const policy = await policyFor(config);
+		const policy = await policyFor();
 		const body = JSON.stringify({ ...request, policy });
 		if (Buffer.byteLength(body) > MAX_HELPER_REQUEST_BYTES) {
 			throw new RpcError(RpcCode.Invalid, `request exceeds ${MAX_HELPER_REQUEST_BYTES} bytes`);
@@ -609,7 +562,6 @@ export function createDestService(deps: DestServiceDeps): DestService {
 
 	async function putChunk(params: unknown): Promise<{ ok: true; size: number }> {
 		const { operationId, stagePath, offset, data, final, sha256, mode } = paramsRecord(params);
-		const config = await requireAccepting();
 		if (
 			typeof operationId !== "string" ||
 			!OPERATION_ID_PATTERN.test(operationId) ||
@@ -637,19 +589,16 @@ export function createDestService(deps: DestServiceDeps): DestService {
 		}
 		sweepLedgers();
 		return serial(operationId, () =>
-			writeChunk(
-				{
-					operationId,
-					stagePath: parts.join("/"),
-					parts,
-					offset,
-					bytes,
-					final,
-					sha256: sha256 as string | undefined,
-					mode: mode as number | undefined,
-				},
-				config,
-			),
+			writeChunk({
+				operationId,
+				stagePath: parts.join("/"),
+				parts,
+				offset,
+				bytes,
+				final,
+				sha256: sha256 as string | undefined,
+				mode: mode as number | undefined,
+			}),
 		);
 	}
 
@@ -664,7 +613,7 @@ export function createDestService(deps: DestServiceDeps): DestService {
 		mode: number | undefined;
 	}
 
-	async function writeChunk(chunk: Chunk, config: TransferConfig): Promise<{ ok: true; size: number }> {
+	async function writeChunk(chunk: Chunk): Promise<{ ok: true; size: number }> {
 		const { operationId, parts } = chunk;
 		let record: OperationRecord | undefined;
 		try {
@@ -692,7 +641,7 @@ export function createDestService(deps: DestServiceDeps): DestService {
 			throw error;
 		}
 		const cap = await declaredTotal(operationDir);
-		if (cap > config.maxTransferBytes) {
+		if (cap > limits.maxTransferBytes) {
 			throw new RpcError(RpcCode.Forbidden, "the declared total exceeds this host's transfer size limit");
 		}
 

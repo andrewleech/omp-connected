@@ -36,9 +36,9 @@ export const SESSION_FORK_FEATURE = "session.fork.v1";
 export const AUTH_FEATURE = "session.auth.v1";
 /** Advertised by sessions that support uploads to the host temp directory. */
 export const FILES_TEMP_UPLOAD_FEATURE = "files.temp_upload.v1";
-/** Advertised only when transfer is enabled in config and the send worker is installed. */
+/** Advertised when the send worker is installed. */
 export const TRANSFER_FEATURE = "session.transfer.v1";
-/** Advertised by sessions of a host that accepts incoming transfers; they serve
+/** Advertised by sessions of a host that can receive transfers; they serve
  *  transfer.helper, transfer.put and transfer.dest.info. */
 export const TRANSFER_DEST_FEATURE = "transfer.dest.v1";
 
@@ -48,8 +48,8 @@ export function transferFeatures(available: { send: boolean; receive: boolean })
 }
 
 /** Host-level methods answered on behalf of the host, not the session. The hub only
- *  forwards them for an operation it authorised, and the host's own `acceptIncoming`
- *  setting decides whether they act, so the session's share level does not gate them. */
+ *  forwards them for an operation it authorised, and the host's fixed transfer limits
+ *  bound what they do, so the session's share level does not gate them. */
 const DEST_METHODS: readonly string[] = ["transfer.helper", "transfer.put", "transfer.dest.info"];
 /** Longest accepted answer to a login prompt, in UTF-16 code units. */
 export const MAX_LOGIN_INPUT = 100_000;

@@ -5,7 +5,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { RpcCode } from "../../../src/protocol.js";
-import { type TransferConfig, TransferConfigError } from "../../../src/transfer/config.js";
+import type { TransferLimits } from "../../../src/transfer/config.js";
 import {
 	type DestService,
 	type DestServiceDeps,
@@ -46,14 +46,11 @@ afterEach(async () => {
 	await fs.rm(root, { recursive: true, force: true });
 });
 
-function config(overrides: Partial<TransferConfig> = {}): TransferConfig {
+function limits(overrides: Partial<TransferLimits> = {}): TransferLimits {
 	return {
-		enabled: false,
-		acceptIncoming: true,
 		allowedRoots: ["~", "/srv/work"],
 		protectedPaths: ["~/secret", "~/.ssh", "~/.omp", "~/.config", "~/.local/state"],
 		maxTransferBytes: 8 * 1024 ** 3,
-		timing: {},
 		...overrides,
 	};
 }
@@ -64,7 +61,7 @@ interface HelperCall {
 	options: { timeoutMs: number; maxStdoutBytes: number };
 }
 
-function setup(options: { config?: Partial<TransferConfig>; reply?: Partial<HelperRunResult>; deps?: Partial<DestServiceDeps> } = {}) {
+function setup(options: { config?: Partial<TransferLimits>; reply?: Partial<HelperRunResult>; deps?: Partial<DestServiceDeps> } = {}) {
 	const calls: HelperCall[] = [];
 	let result: HelperRunResult = {
 		code: 0,
@@ -77,13 +74,13 @@ function setup(options: { config?: Partial<TransferConfig>; reply?: Partial<Help
 		calls.push({ argv, stdin, options: runOptions });
 		return result;
 	};
-	const current = { config: config(options.config) };
+	const current = { config: limits(options.config) };
 	const service: DestService = createDestService({
 		hostId: "user@worker-host",
 		home: HOME,
 		journalDir,
 		helperPath,
-		loadConfig: async () => current.config,
+		limits: current.config,
 		runHelper,
 		// The real disk is not under test unless a case says so.
 		freeBytes: async () => null,
@@ -135,31 +132,19 @@ function chunk(overrides: Record<string, unknown> = {}) {
 }
 
 describe("transfer.dest.info", () => {
-	test("reports the host's home, id, acceptance, resolved roots and helper presence", async () => {
+	test("reports the host's home, id, resolved roots and helper presence", async () => {
 		const { service } = setup();
 		expect(await service.info()).toEqual({
 			home: HOME,
 			hostId: "user@worker-host",
-			acceptIncoming: true,
 			allowedRoots: [HOME, "/srv/work"],
 			hasHelper: true,
 		});
 	});
 
-	test("still answers when this host does not accept incoming transfers or has no helper", async () => {
-		const { service } = setup({ config: { acceptIncoming: false }, deps: { helperPath: path.join(root, "missing") } });
-		expect(await service.info()).toMatchObject({ acceptIncoming: false, hasHelper: false });
-	});
-
-	test("an unreadable config is an internal error", async () => {
-		const service = createDestService({
-			hostId: "user@worker-host",
-			journalDir,
-			loadConfig: async () => {
-				throw new Error("Invalid transfer config");
-			},
-		});
-		expect(await code(service.info())).toBe(RpcCode.Internal);
+	test("still answers when the host has no helper", async () => {
+		const { service } = setup({ deps: { helperPath: path.join(root, "missing") } });
+		expect(await service.info()).toMatchObject({ hasHelper: false });
 	});
 });
 
@@ -209,10 +194,10 @@ describe("transfer.helper", () => {
 		expect(await service.helper({ request: { protocol: 1, op: "status" } })).toEqual(failure);
 	});
 
-	test("refuses while this host does not accept incoming transfers, without running the helper", async () => {
-		const { service, calls } = setup({ config: { acceptIncoming: false } });
-		expect(await code(service.helper({ request: { protocol: 1, op: "hello" } }))).toBe(RpcCode.Forbidden);
-		expect(calls).toHaveLength(0);
+	test("runs the helper without any acceptance setting", async () => {
+		const { service, calls } = setup();
+		expect((await service.helper({ request: { protocol: 1, op: "hello" } })).ok).toBe(true);
+		expect(calls).toHaveLength(1);
 	});
 
 	test("rejects a request that is not an object or is too large", async () => {
@@ -425,10 +410,10 @@ describe("transfer.put", () => {
 			for (const overrides of bad) expect(await code(service.put(chunk(overrides)))).toBe(RpcCode.Invalid);
 		});
 
-		test("this host must accept incoming transfers", async () => {
-			const { service } = setup({ config: { acceptIncoming: false } });
+		test("a put needs no acceptance setting", async () => {
+			const { service } = setup();
 			await stageOperation();
-			expect(await code(service.put(chunk()))).toBe(RpcCode.Forbidden);
+			expect(await service.put(chunk())).toMatchObject({ ok: true });
 		});
 	});
 
@@ -581,17 +566,9 @@ describe("transfer.put", () => {
 });
 
 describe("isDestAvailable", () => {
-	test("needs acceptIncoming and the helper executable", async () => {
-		const present = (acceptIncoming: boolean, file = helperPath) =>
-			isDestAvailable({ loadConfig: async () => config({ acceptIncoming }), helperPath: file });
-		expect(await present(true)).toBe(true);
-		expect(await present(false)).toBe(false);
-		expect(await present(true, path.join(root, "absent"))).toBe(false);
-	});
-
-	test("sending alone does not make a host a destination", async () => {
-		const loadConfig = async () => config({ enabled: true, acceptIncoming: false });
-		expect(await isDestAvailable({ loadConfig, helperPath })).toBe(false);
+	test("needs only the helper executable", () => {
+		expect(isDestAvailable({ helperPath })).toBe(true);
+		expect(isDestAvailable({ helperPath: path.join(root, "absent") })).toBe(false);
 	});
 });
 
@@ -612,48 +589,11 @@ describe("transfer.dest.info reasons", () => {
 		expect(await service.info()).not.toHaveProperty("reason");
 	});
 
-	test("a host that does not accept incoming transfers says so", async () => {
-		const { service } = setup({ config: { acceptIncoming: false, allowedRoots: [] } });
-		const info = await service.info();
-		expect(info).toMatchObject({ acceptIncoming: false, allowedRoots: [] });
-		expect(info.reason).toContain("does not accept");
-	});
-
-	test("a missing helper is the reason when the host would otherwise receive", async () => {
+	test("a missing helper is the reason", async () => {
 		const { service } = setup({ deps: { helperPath: path.join(root, "absent") } });
 		const info = await service.info();
-		expect(info).toMatchObject({ acceptIncoming: true, hasHelper: false });
+		expect(info).toMatchObject({ hasHelper: false });
 		expect(info.reason).toContain("helper");
-	});
-
-	test("an invalid config (acceptIncoming without allowedRoots) reports not accepting with the message", async () => {
-		const service = createDestService({
-			hostId: "user@worker-host",
-			home: HOME,
-			journalDir,
-			helperPath,
-			loadConfig: async () => {
-				throw new TransferConfigError(
-					"invalid",
-					`Invalid transfer config at ${HOME}/.config/omp-connected/transfer.json: config.allowedRoots: required when acceptIncoming is true`,
-				);
-			},
-		});
-		const info = await service.info();
-		expect(info).toMatchObject({ acceptIncoming: false, allowedRoots: [], hasHelper: true });
-		expect(info.reason).toContain("required when acceptIncoming is true");
-		expect(info.reason).not.toContain(HOME);
-	});
-
-	test("isDestAvailable is false for an invalid config instead of throwing", async () => {
-		const loadConfig = async (): Promise<TransferConfig> => {
-			throw new TransferConfigError("invalid", "Invalid transfer config");
-		};
-		expect(await isDestAvailable({ loadConfig, helperPath })).toBe(false);
-		const broken = async (): Promise<TransferConfig> => {
-			throw new Error("disk failure");
-		};
-		await expect(isDestAvailable({ loadConfig: broken, helperPath })).rejects.toThrow("disk failure");
 	});
 });
 
@@ -780,22 +720,6 @@ describe("transfer.helper limits and policy", () => {
 		const error = await rpcError(service.helper({ request: { protocol: 1, op: "hello" } }));
 		expect(error.code).toBe(RpcCode.Internal);
 		expect(error.message).toBe("internal error (EACCES)");
-	});
-
-	test("a config error message keeps no home path", async () => {
-		const service = createDestService({
-			hostId: "user@worker-host",
-			home: HOME,
-			journalDir,
-			helperPath,
-			loadConfig: async () => {
-				throw new TransferConfigError("invalid", `Invalid transfer config at ${HOME}/.config/x.json: not valid JSON`);
-			},
-		});
-		const error = await rpcError(service.helper({ request: { protocol: 1, op: "hello" } }));
-		expect(error.code).toBe(RpcCode.Internal);
-		expect(error.message).toContain("~/.config/x.json");
-		expect(error.message).not.toContain(HOME);
 	});
 });
 
