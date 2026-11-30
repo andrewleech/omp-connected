@@ -961,7 +961,7 @@ describe("plan", () => {
 		}
 		// The stopped source session is not moved or marked, so it stays resumable; the plan says so.
 		expect(planned.preflight.warnings).toEqual(["The original stays where it is."]);
-		expect(planned.preflight.notes).toEqual([]);
+		expect(planned.preflight.notes).toEqual(["The project folder already exists there."]);
 		const stored = JSON.parse(await readFile(join(env.journalDir, "plans", `${planned.planId}.json`), "utf8"));
 		expect(stored.digest).toBe(planned.digest);
 		expect(stored.bound).toMatchObject({ fileName, projectExists: true, existing: [] });
@@ -979,7 +979,7 @@ describe("plan", () => {
 		expect(planned.preflight.projectExists).toBe(false);
 		expect(planned.preflight.blockers).toEqual([]);
 		expect(planned.preflight.warnings).toEqual(["The original stays where it is."]);
-		expect(planned.preflight.notes).toEqual(["The project folder does not exist there yet. It will be created empty."]);
+		expect(planned.preflight.notes).toEqual([]);
 		expect(existsSync(env.destProject)).toBe(false);
 	});
 

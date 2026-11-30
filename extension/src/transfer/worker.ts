@@ -793,7 +793,7 @@ export async function plan(request: PlanRequest, ctx: WorkerContext = {}): Promi
 
 	const inspected = await target.inspect(destinationProject, session.sessionId, archive.fileName);
 	if (inspected.existing.length > 0) blockers.push("This session already exists on the destination.");
-	if (!inspected.projectExists) notes.push("The project folder does not exist there yet. It will be created empty.");
+	if (inspected.projectExists) notes.push("The project folder already exists there.");
 	if (live) warnings.push("The session is running. Its files are checked again after it stops.");
 	warnings.push("The original stays where it is.");
 	if (archive.missingBlobs.length > 0) warnings.push(`${archive.missingBlobs.length} image(s) are missing and will not be copied.`);
