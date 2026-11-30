@@ -1,6 +1,5 @@
-// Pure helpers behind the Files tab's text viewer: deciding which files open
-// in it, decoding them, and building the sandboxed documents shown for the
-// rendered view.
+// Pure helpers behind the Files tab's file viewer: deciding which files open
+// in it, decoding text, and building the sandboxed rendered documents.
 //
 // Markdown cannot run scripts. HTML runs scripts in an opaque-origin sandbox.
 
@@ -10,11 +9,11 @@ import { joinPath, normalisePath } from "./file-paths";
 /** Files larger than 10 MiB are offered as downloads only. */
 export const MAX_VIEW_BYTES = 10 * 1024 * 1024;
 
-export type ViewKind = "markdown" | "html" | "text";
+export type ViewKind = "markdown" | "html" | "text" | "pdf";
 
 const BINARY_EXTENSIONS = new Set(
   (
-    "png jpg jpeg gif webp ico bmp tif tiff heic avif pdf zip gz tgz bz2 xz zst 7z rar tar " +
+    "png jpg jpeg gif webp ico bmp tif tiff heic avif zip gz tgz bz2 xz zst 7z rar tar " +
     "bin elf exe dll so o a obj lib dylib class jar war wasm pyc pyd whl " +
     "mp3 mp4 m4a mov avi mkv webm ogg wav flac woff woff2 ttf otf eot " +
     "sqlite sqlite3 db iso img dmg apk deb rpm uf2 hex dfu"
@@ -26,18 +25,18 @@ function extension(name: string): string {
   return dot > 0 ? name.slice(dot + 1).toLowerCase() : "";
 }
 
-/** How a file is shown: Markdown and HTML have a rendered form, the rest is text. */
+/** How a file is shown: Markdown, HTML and PDF have rendered forms. */
 export function viewKind(name: string): ViewKind {
   const ext = extension(name);
   if (ext === "md" || ext === "markdown" || ext === "mdown") return "markdown";
   if (ext === "html" || ext === "htm") return "html";
+  if (ext === "pdf") return "pdf";
   return "text";
 }
 
 /**
- * Whether a click on `name` should try the viewer. Only the name and size are
- * known at this point, so this rules out the obviously binary and the large;
- * the viewer still falls back to a download if the bytes are not text.
+ * Whether a click on `name` should try the viewer. PDFs are previewable;
+ * other binary and large files remain downloads.
  */
 export function opensInViewer(name: string, size: number): boolean {
   if (size > MAX_VIEW_BYTES) return false;

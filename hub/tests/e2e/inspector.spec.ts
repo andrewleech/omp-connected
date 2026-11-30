@@ -375,7 +375,9 @@ test("a text file opens in a viewer with rendered and raw views and a download l
   await expect(rendered.locator('a[href="other.md"]')).toHaveCount(0);
   await expect(page).not.toHaveTitle("pwned");
   await expect(viewer.locator("iframe")).toHaveAttribute("sandbox", "");
-  await expect(viewer.getByRole("link", { name: "Download" })).toHaveAttribute(
+  await expect(
+    viewer.getByRole("link", { name: "Download", exact: true }),
+  ).toHaveAttribute(
     "href",
     /\/api\/hosts\/writer\/sessions\/writer-room\/files\/download\?path=README\.md$/,
   );
@@ -400,6 +402,45 @@ test("a text file opens in a viewer with rendered and raw views and a download l
   await list.locator('[data-name="blob.dat"] a.file-name').click();
   expect((await download).suggestedFilename()).toBe("blob.dat");
   await expect(viewer).toBeHidden();
+});
+
+test("PDF files render in the shared viewer and keep the original download", async ({
+  page,
+}) => {
+  await page.route("**/api/config", (route) =>
+    route.fulfill({
+      json: { publicOrigin: new URL(route.request().url()).origin },
+    }),
+  );
+  await page.goto("/");
+  await page.getByRole("button", { name: "Files", exact: true }).click();
+  const list = page
+    .locator("[data-files-pane]")
+    .getByRole("list", { name: "Files" });
+  const viewer = page.locator("[data-file-viewer]");
+  await list.locator('[data-name="preview.pdf"] a.file-name').click();
+  await expect(viewer).toBeVisible();
+  await expect(viewer.locator(".file-viewer-pdf-page")).toHaveCount(1);
+  await expect(
+    viewer.getByRole("link", { name: "Download", exact: true }),
+  ).toHaveAttribute(
+    "href",
+    /\/api\/hosts\/writer\/sessions\/writer-room\/files\/download\?path=preview\.pdf$/,
+  );
+
+  const popupPromise = page.waitForEvent("popup");
+  await viewer
+    .getByRole("link", { name: "Open file in a browser tab" })
+    .click();
+  const popup = await popupPromise;
+  const standalone = popup.locator("[data-file-viewer]");
+  await expect(standalone.locator(".file-viewer-pdf-page")).toHaveCount(1);
+  await expect(
+    standalone.getByRole("link", { name: "Download", exact: true }),
+  ).toHaveAttribute(
+    "href",
+    /\/api\/hosts\/writer\/sessions\/writer-room\/files\/download\?path=preview\.pdf$/,
+  );
 });
 
 test("opening a preview in a browser tab keeps the viewer controls", async ({

@@ -1,6 +1,7 @@
-// The file viewer shows rendered Markdown or HTML, or raw text, with a download.
-// Rendered documents use an opaque-origin sandbox, see file-view.ts.
+// The file viewer shows rendered Markdown, HTML or PDF, or raw text.
 
+import { GlobalWorkerOptions, getDocument } from "pdfjs-dist";
+import type { PDFDocumentLoadingTask } from "pdfjs-dist";
 import { button, el } from "./dom";
 import {
   type ViewKind,
@@ -84,6 +85,8 @@ export class FileViewer {
   readonly #status: HTMLElement;
   readonly #raw: HTMLElement;
   readonly #frame: HTMLIFrameElement;
+  readonly #pdf: HTMLElement;
+  #pdfTask: PDFDocumentLoadingTask | null = null;
   #abort: AbortController | null = null;
   #kind: ViewKind = "text";
 
@@ -153,17 +156,17 @@ export class FileViewer {
     // The sandbox never permits forms, popups or same-origin access.
     this.#frame.setAttribute("sandbox", "");
     this.#frame.allow = "clipboard-write *";
+    this.#pdf = el("div", { className: "file-viewer-pdf" });
+    this.#pdf.setAttribute("aria-label", "PDF pages");
+    this.#pdf.hidden = true;
     this.#body = el("div", { className: "file-viewer-body" });
-    this.#body.append(this.#status, this.#raw, this.#frame);
+    this.#body.append(this.#status, this.#raw, this.#frame, this.#pdf);
 
     this.#dialog.append(header, this.#body);
-    // A click on the backdrop lands on the dialog element itself.
-    this.#dialog.addEventListener("click", (event) => {
-      if (event.target === this.#dialog) this.#dialog.close();
-    });
     this.#dialog.addEventListener("close", () => {
       this.#abort?.abort();
       this.#abort = null;
+      this.#clearPdf();
       this.#clearRenderedDownload();
       this.#openInNewWindow.removeAttribute("href");
       this.#openInNewWindow.hidden = true;
@@ -173,9 +176,10 @@ export class FileViewer {
     document.body.append(this.#dialog);
   }
 
-  /** Opens the file; a file that turns out not to be text is downloaded instead. */
+  /** Opens the file and renders its supported view. */
   async open(target: ViewTarget): Promise<void> {
     this.#abort?.abort();
+    this.#clearPdf();
     const abort = new AbortController();
     this.#abort = abort;
     const downloadUrl = `${target.apiBase}/files/download?path=${encodeURIComponent(target.path)}`;
@@ -185,9 +189,10 @@ export class FileViewer {
     this.#download.download = target.name;
     this.#kind = viewKind(target.name);
     this.#clearRenderedDownload();
-    this.#modes.hidden = this.#kind === "text";
+    this.#modes.hidden = this.#kind === "text" || this.#kind === "pdf";
     this.#raw.textContent = "";
     this.#frame.removeAttribute("srcdoc");
+    this.#pdf.replaceChildren();
     this.#frame.setAttribute(
       "sandbox",
       this.#kind === "html" ? "allow-scripts" : "",
@@ -196,7 +201,7 @@ export class FileViewer {
     this.#rawButton.textContent = this.#kind === "html" ? "Source" : "Raw";
     if (!this.#dialog.open) this.#dialog.showModal();
 
-    let text: string | null;
+    let bytes: ArrayBuffer;
     try {
       const response = await fetch(downloadUrl, { signal: abort.signal });
       if (!response.ok) {
@@ -206,7 +211,7 @@ export class FileViewer {
           .catch(() => undefined);
         throw new Error(detail ?? `HTTP ${response.status}`);
       }
-      text = decodeText(await response.arrayBuffer());
+      bytes = await response.arrayBuffer();
     } catch (error) {
       if (abort.signal.aborted) return;
       this.#showStatus(
@@ -215,31 +220,36 @@ export class FileViewer {
       return;
     }
     if (abort.signal.aborted) return;
-    if (text === null) {
-      this.#dialog.close();
-      this.#startDownload(downloadUrl, target.name);
-      return;
-    }
+    if (this.#kind === "pdf") {
+      await this.#renderPdf(bytes, target.name, abort.signal);
+    } else {
+      const text = decodeText(bytes);
+      if (text === null) {
+        this.#dialog.close();
+        this.#startDownload(downloadUrl, target.name);
+        return;
+      }
 
-    this.#raw.textContent = text;
-    const dir = target.path.includes("/")
-      ? target.path.slice(0, target.path.lastIndexOf("/"))
-      : "";
-    if (this.#kind === "markdown") {
-      this.#frame.srcdoc = renderMarkdownDocument(text, target.name, {
-        apiBase: target.apiBase,
-        dir,
-      });
-    } else if (this.#kind === "html") {
-      this.#frame.srcdoc = renderHtmlDocument(
-        text,
-        target.apiBase,
-        target.path,
-        dir,
-      );
+      this.#raw.textContent = text;
+      const dir = target.path.includes("/")
+        ? target.path.slice(0, target.path.lastIndexOf("/"))
+        : "";
+      if (this.#kind === "markdown") {
+        this.#frame.srcdoc = renderMarkdownDocument(text, target.name, {
+          apiBase: target.apiBase,
+          dir,
+        });
+      } else if (this.#kind === "html") {
+        this.#frame.srcdoc = renderHtmlDocument(
+          text,
+          target.apiBase,
+          target.path,
+          dir,
+        );
+      }
+      this.#setRenderedDownload(target.name);
+      this.#setMode(this.#kind === "text" ? "raw" : "rendered");
     }
-    this.#setRenderedDownload(target.name);
-    this.#setMode(this.#kind === "text" ? "raw" : "rendered");
     const origin = await target.publicOrigin;
     if (abort.signal.aborted) return;
     if (!origin) return;
@@ -251,8 +261,55 @@ export class FileViewer {
     this.#openInNewWindow.hidden = false;
   }
 
+  async #renderPdf(
+    bytes: ArrayBuffer,
+    name: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    try {
+      GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
+      const task = getDocument({ data: new Uint8Array(bytes) });
+      this.#pdfTask = task;
+      const document = await task.promise;
+      if (signal.aborted) {
+        await task.destroy();
+        return;
+      }
+      this.#status.hidden = true;
+      this.#pdf.hidden = false;
+      for (let pageNumber = 1; pageNumber <= document.numPages; pageNumber++) {
+        const page = await document.getPage(pageNumber);
+        if (signal.aborted) return;
+        const viewport = page.getViewport({ scale: 1.25 });
+        const canvas = globalThis.document.createElement("canvas");
+        canvas.className = "file-viewer-pdf-page";
+        canvas.width = Math.ceil(viewport.width);
+        canvas.height = Math.ceil(viewport.height);
+        canvas.setAttribute("aria-label", `${name}, page ${pageNumber}`);
+        this.#pdf.append(canvas);
+        const canvasContext = canvas.getContext("2d");
+        if (!canvasContext) throw new Error("Canvas rendering is unavailable");
+        await page.render({ canvasContext, viewport }).promise;
+      }
+    } catch (error) {
+      if (signal.aborted) return;
+      this.#showStatus(`Could not render ${name}: ${(error as Error).message}`);
+      this.#clearPdf();
+    }
+  }
+
+  #clearPdf(): void {
+    const task = this.#pdfTask;
+    this.#pdfTask = null;
+    this.#pdf.replaceChildren();
+    this.#pdf.hidden = true;
+    if (task) void task.destroy();
+  }
+
   close(): void {
+    this.#abort?.abort();
     if (this.#dialog.open) this.#dialog.close();
+    else this.#clearPdf();
   }
 
   #setMode(mode: Mode): void {
@@ -276,6 +333,7 @@ export class FileViewer {
     this.#status.hidden = false;
     this.#raw.hidden = true;
     this.#frame.hidden = true;
+    this.#pdf.hidden = true;
   }
 
   #setRenderedDownload(name: string): void {

@@ -63,6 +63,9 @@ const shareHtml = (
   await Bun.file(`${root}src/webui/share.html`).text()
 ).replace('src="/share.js"', `src="/${shareName}"`);
 await Bun.write(`${dist}/share.html`, shareHtml);
+// PDF.js uses a module worker. Keep its URL stable so the bundled viewer can
+// load it from the same origin without a CDN.
+await $`cp ${root}node_modules/pdfjs-dist/build/pdf.worker.min.mjs ${dist}/pdf.worker.min.mjs`;
 // Copy static assets
 await $`cp ${root}src/webui/favicon.ico ${root}src/webui/favicon-32x32.png ${root}src/webui/favicon-180x180.png ${dist}/`;
 // PWA: manifest, icons (see render-icons.ts), offline page, service worker

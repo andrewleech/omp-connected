@@ -528,6 +528,29 @@ let writerExited = false;
 // The writer's agent registered as ompc session "writer"; POST /__forget-label
 // lists it without that name, as a restarted hub does until it re-registers.
 let writerOmpcLabelKnown = true;
+function pdfFixture(): Uint8Array {
+  const content = "BT /F1 24 Tf 20 50 Td (PDF preview works) Tj ET";
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 240 100] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    `<< /Length ${content.length} >>\nstream\n${content}\nendstream`,
+  ];
+  let source = "%PDF-1.4\n";
+  const offsets = [0];
+  for (const [index, object] of objects.entries()) {
+    offsets.push(source.length);
+    source += `${index + 1} 0 obj\n${object}\nendobj\n`;
+  }
+  const xref = source.length;
+  source += `xref\n0 ${offsets.length}\n0000000000 65535 f \n`;
+  for (const offset of offsets.slice(1))
+    source += `${String(offset).padStart(10, "0")} 00000 n \n`;
+  source += `trailer\n<< /Size ${offsets.length} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return new TextEncoder().encode(source);
+}
+
 function resetWriter(): void {
   writerExited = false;
   writerOmpcLabelKnown = true;
@@ -560,6 +583,7 @@ function resetWriter(): void {
     ),
   );
   files.set("run.sh", new TextEncoder().encode("#!/bin/sh\necho hi\n"));
+  files.set("preview.pdf", pdfFixture());
   files.set("blob.dat", new Uint8Array([1, 2, 0, 3, 255]));
 }
 resetWriter();
@@ -1075,6 +1099,10 @@ Bun.serve({
         headers: { "content-type": "text/html" },
       });
     }
+    if (url.pathname === "/pdf.worker.min.mjs")
+      return new Response(Bun.file(`${webui}/pdf.worker.min.mjs`), {
+        headers: { "content-type": "text/javascript" },
+      });
     if (url.pathname === `/${appName}`)
       return new Response(Bun.file(`${webui}/${appName}`), {
         headers: { "content-type": "text/javascript" },
