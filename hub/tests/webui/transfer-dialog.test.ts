@@ -26,6 +26,7 @@ import {
   downtimeNotice,
   dropHandoff,
   existingLines,
+  externalReferenceSummary,
   findActiveTransfer,
   findDestinationSession,
   formatBytes,
@@ -48,6 +49,7 @@ import {
   readHandoffs,
   recoverOptions,
   reduceDialog,
+  requiresIncompleteAcceptance,
   resolvePendingHandoff,
   sendToHostMenuState,
   shouldSelectDestination,
@@ -290,15 +292,9 @@ describe("commit enabling", () => {
     ]);
   });
 
-  test("an incomplete archive needs the explicit checkbox", () => {
-    const plan = makePlan({
-      missingBlobs: ["b1", "b2"],
-      skippedSymlinks: ["a"],
-    });
-    expect(incompleteReasons(plan)).toEqual([
-      "2 assets missing",
-      "1 symlink skipped",
-    ]);
+  test("missing images need the explicit checkbox", () => {
+    const plan = makePlan({ missingBlobs: ["b1", "b2"] });
+    expect(incompleteReasons(plan)).toEqual(["2 assets missing"]);
     expect(commitBlockers(planState(plan), false)).toEqual([
       "Accept the missing items to continue.",
     ]);
@@ -307,10 +303,26 @@ describe("commit enabling", () => {
     ).toEqual([]);
   });
 
-  test("references outside the session count as incomplete", () => {
+  test("files the session mentions are a warning only, not an incomplete reason", () => {
+    const plan = makePlan({
+      externalReferences: ["/home/user/a.txt", "/home/user/b.txt"],
+    });
+    expect(incompleteReasons(plan)).toEqual([]);
+    expect(requiresIncompleteAcceptance(plan)).toBe(false);
+    expect(commitBlockers(planState(plan), false)).toEqual([]);
+    const action = primaryAction(planState(plan), false);
+    expect(action.disabled).toBe(false);
+    expect(action.reasons).toEqual([]);
+  });
+
+  test("the references summary says how many files are not copied", () => {
+    expect(externalReferenceSummary(makePlan())).toBe("");
     expect(
-      incompleteReasons(makePlan({ externalReferences: ["/home/user/x"] })),
-    ).toEqual(["1 reference outside the session"]);
+      externalReferenceSummary(makePlan({ externalReferences: ["/a"] })),
+    ).toBe("1 file the session mentions is not copied.");
+    expect(
+      externalReferenceSummary(makePlan({ externalReferences: ["/a", "/b"] })),
+    ).toBe("2 files the session mentions are not copied.");
   });
 
   test("a busy agent blocks the commit with the reason", () => {

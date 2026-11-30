@@ -309,10 +309,7 @@ export function parsePlanResult(raw: unknown): TransferPlanView {
     acceptIncompleteRequired:
       typeof pre.acceptIncompleteRequired === "boolean"
         ? pre.acceptIncompleteRequired
-        : missingBlobs.length +
-            externalReferences.length +
-            skippedSymlinks.length >
-          0,
+        : missingBlobs.length > 0,
     warnings: strings(pre.warnings),
     blockers: strings(pre.blockers),
     runtimeVersion: str(pre.runtimeVersion),

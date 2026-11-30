@@ -174,11 +174,7 @@ function requestPlan(state: DialogState): DialogState {
 
 /** Changes in what an incomplete archive lacks invalidate a prior acceptance. */
 export function incompleteSignature(plan: TransferPlanView): string {
-  return JSON.stringify([
-    plan.missingBlobs,
-    plan.externalReferences,
-    plan.skippedSymlinks,
-  ]);
+  return JSON.stringify(plan.missingBlobs);
 }
 
 /**
@@ -343,18 +339,21 @@ export function reduceDialog(
   }
 }
 
-/** What an archive lacks; each entry needs the explicit incomplete acceptance. */
+/** What an archive lacks; only missing images need the explicit acceptance. */
 export function incompleteReasons(plan: TransferPlanView): string[] {
-  const reasons: string[] = [];
-  if (plan.missingBlobs.length > 0)
-    reasons.push(`${plural(plan.missingBlobs.length, "asset")} missing`);
-  if (plan.externalReferences.length > 0)
-    reasons.push(
-      `${plural(plan.externalReferences.length, "reference")} outside the session`,
-    );
-  if (plan.skippedSymlinks.length > 0)
-    reasons.push(`${plural(plan.skippedSymlinks.length, "symlink")} skipped`);
-  return reasons;
+  return plan.missingBlobs.length > 0
+    ? [`${plural(plan.missingBlobs.length, "asset")} missing`]
+    : [];
+}
+
+/** Paths listed in the external references warning before "and N more". */
+export const EXTERNAL_REFERENCES_SHOWN = 5;
+
+/** The warning line for files the session mentions that are not copied; empty when none. */
+export function externalReferenceSummary(plan: TransferPlanView): string {
+  const count = plan.externalReferences.length;
+  if (count === 0) return "";
+  return `${plural(count, "file")} the session mentions ${count === 1 ? "is" : "are"} not copied.`;
 }
 
 export function requiresIncompleteAcceptance(plan: TransferPlanView): boolean {
@@ -1675,6 +1674,7 @@ export class TransferDialog {
       );
     for (const warning of plan.warnings)
       this.#body.append(notice("warning", warning));
+    this.#renderExternalReferences(plan);
     this.#renderIncomplete(plan);
 
     const back = button("Back");
@@ -1711,14 +1711,11 @@ export class TransferDialog {
         `The session is incomplete: ${incompleteReasons(plan).join("; ")}.`,
       ),
     );
-    for (const [title, items] of [
-      ["Missing assets", plan.missingBlobs],
-      ["References outside the session", plan.externalReferences],
-      ["Skipped symlinks", plan.skippedSymlinks],
-    ] as const) {
-      if (items.length === 0) continue;
-      box.append(el("h4", { text: title }), listLines([...items]));
-    }
+    if (plan.missingBlobs.length > 0)
+      box.append(
+        el("h4", { text: "Missing assets" }),
+        listLines([...plan.missingBlobs]),
+      );
     const label = el("label", { className: "transfer-check" });
     const check = document.createElement("input");
     check.type = "checkbox";
@@ -1749,6 +1746,18 @@ export class TransferDialog {
     if (plan.existing.length > 0)
       section.append(listLines(existingLines(plan), plan.existing.length));
     this.#body.append(section);
+  }
+
+  /** Files the session mentions that are not copied: a warning, never a blocker. */
+  #renderExternalReferences(plan: TransferPlanView): void {
+    const summary = externalReferenceSummary(plan);
+    if (!summary) return;
+    const details = el("details", { className: "transfer-note warning" });
+    details.append(
+      el("summary", { text: summary }),
+      listLines(plan.externalReferences, EXTERNAL_REFERENCES_SHOWN),
+    );
+    this.#body.append(details);
   }
 
   #renderProgress(): void {

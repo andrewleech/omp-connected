@@ -148,7 +148,7 @@ describe("parsePlanResult", () => {
     expect(bare.destinationHome).toBe("");
   });
 
-  test("incomplete acceptance falls back to the missing items", () => {
+  test("incomplete acceptance falls back to the missing images only", () => {
     const base = { planId: "p", digest: "d" };
     expect(
       parsePlanResult({ ...base, preflight: { missingBlobs: ["b"] } })
@@ -156,6 +156,12 @@ describe("parsePlanResult", () => {
     ).toBe(true);
     expect(
       parsePlanResult({ ...base, preflight: {} }).acceptIncompleteRequired,
+    ).toBe(false);
+    expect(
+      parsePlanResult({
+        ...base,
+        preflight: { externalReferences: ["/x"], skippedSymlinks: ["a"] },
+      }).acceptIncompleteRequired,
     ).toBe(false);
   });
 
