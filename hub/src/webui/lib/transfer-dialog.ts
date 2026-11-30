@@ -1698,10 +1698,12 @@ export class TransferDialog {
     back.disabled = committing;
     back.onclick = () => this.#dispatch({ type: "back" });
     this.#footer.append(back);
-    const again = button("Plan again");
-    again.disabled = committing || state.pendingPlan !== null;
-    again.onclick = () => this.#dispatch({ type: "replan" });
-    this.#footer.append(again);
+    if (plan.blockers.length > 0 || plan.existing.length > 0) {
+      const again = button("Plan again");
+      again.disabled = committing || state.pendingPlan !== null;
+      again.onclick = () => this.#dispatch({ type: "replan" });
+      this.#footer.append(again);
+    }
     const primary = primaryAction(state, busy);
     if (primary.kind !== "none") {
       const go = button(committing ? "Starting…" : primary.label);
