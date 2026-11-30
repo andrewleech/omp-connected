@@ -2,20 +2,14 @@
 // one operation through the commit protocol on the source host (reserve, stop,
 // pack, stage, publish, depart, launch, verify) with every step recorded in the
 // source journal first and mirrored to the hub; `recover` performs the explicit
-// recovery actions. The destination is reached only through `ssh.ts`.
+// recovery actions. The destination is reached only through the hub relay (`relay.ts`).
 
 import { createHash, randomBytes } from "node:crypto";
 import { appendFileSync, type Dirent, existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import { homedir } from "node:os";
 import * as path from "node:path";
-import {
-	type DestinationConfig,
-	getDestination,
-	loadTransferConfig,
-	resolveDestinationPolicy,
-} from "./config.js";
-import { createHubClient, createNoopHubClient, type HubCommand, type HubTransferClient, isRecord } from "./hub-client.js";
+import { createHubClient, type HubCommand, type HubTransferClient, isRecord } from "./hub-client.js";
 import {
 	defaultJournalDir,
 	isTerminalState,
@@ -36,7 +30,7 @@ import {
 	sha256File,
 	type TreeManifest,
 } from "./project-sync.js";
-import { callHelper, rsyncFiles, SshError, TRANSFER_PROTOCOL } from "./ssh.js";
+import { createRelay, RelayError, type Relay, TRANSFER_PROTOCOL } from "./relay.js";
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -53,23 +47,33 @@ export interface SessionFacts {
 	instanceId?: string;
 }
 
+/** Short-lived credential the hub issues for a plan: it allows the helper ops `hello` and `inspect` only. */
+export interface PlanCredential {
+	hubUrl: string;
+	id: string;
+	token: string;
+}
+
 export interface PlanRequest {
+	/** Hub host id of the destination. */
 	destination: string;
 	projectMode?: ProjectMode;
+	/** Absolute, or `~/` relative to the destination home. */
 	destinationPath?: string;
+	planCredential: PlanCredential;
 	session: SessionFacts;
 }
 
 export interface RunRequest {
 	operationId: string;
-	/** Absent for a local CLI run, which has no hub. */
-	hubUrl?: string;
-	token?: string;
-	renewalSecret?: string;
+	hubUrl: string;
+	token: string;
+	renewalSecret: string;
 	planId: string;
 	planDigest: string;
 	projectMode: ProjectMode;
 	acceptIncomplete: boolean;
+	/** Hub host id of the destination. */
 	destination: string;
 	session: SessionFacts;
 }
@@ -113,6 +117,9 @@ export interface PlanResult {
 	digest: string;
 	plan: ProjectPlan;
 	preflight: Preflight;
+	/** The destination project path: the default mapping or the validated custom one. */
+	destinationPath: string;
+	destinationHome: string;
 }
 
 export interface WorkerTiming {
@@ -131,13 +138,14 @@ export interface WorkerTiming {
 	helperRetries: number;
 	helperBackoffMs: number;
 	helperTimeoutMs: number;
-	/** Limit for ops that hash or move large trees (import, publish, restore, inspect, cleanup) and for each rsync attempt. */
+	/** Limit for ops that hash or move large trees (import, publish, restore, inspect, cleanup). */
 	helperLongTimeoutMs: number;
 	/** How long to wait while the destination answers `op-busy` for an operation. */
 	opBusyWaitMs: number;
 	opBusyPollMs: number;
-	rsyncRetries: number;
-	rsyncBackoffMs: number;
+	/** Whole-file retries for an upload; each restarts the file at offset 0. */
+	putRetries: number;
+	putBackoffMs: number;
 }
 
 export const DEFAULT_TIMING: Readonly<WorkerTiming> = {
@@ -155,8 +163,8 @@ export const DEFAULT_TIMING: Readonly<WorkerTiming> = {
 	helperLongTimeoutMs: 30 * 60_000,
 	opBusyWaitMs: 30 * 60_000,
 	opBusyPollMs: 2000,
-	rsyncRetries: 3,
-	rsyncBackoffMs: 2000,
+	putRetries: 3,
+	putBackoffMs: 1000,
 };
 
 export interface WorkerContext {
@@ -164,7 +172,6 @@ export interface WorkerContext {
 	/** Source home directory; defaults to `$HOME`. */
 	home?: string;
 	journalDir?: string;
-	configPath?: string;
 	timing?: Partial<WorkerTiming>;
 	/** Overrides the client built from the request (tests). */
 	hub?: HubTransferClient;
@@ -235,7 +242,6 @@ interface Runtime {
 	env: NodeJS.ProcessEnv;
 	home: string;
 	journalDir: string;
-	configPath: string | undefined;
 	journal: OperationJournal;
 	timing: WorkerTiming;
 	log: (line: string) => void;
@@ -248,6 +254,9 @@ const MAX_PLAN_AGE_MS = 24 * 60 * 60 * 1000;
 const RECOVER_DIR = "recover-requests";
 /** Helper ops that hash or move large trees get the long timeout. */
 const LONG_HELPER_OPS: ReadonlySet<string> = new Set(["inspect", "import-session", "publish-project", "restore-project", "cleanup"]);
+/** Where uploads land, relative to the operation's stage directory on the destination. */
+const ARCHIVE_STAGE_PATH = "archive/session.tar";
+const PROJECT_STAGE_DIR = "project";
 
 /** True while a live process holds the worker lock; reads the lock file without taking it. */
 async function workerLockActive(journalDir: string, operationId: string): Promise<boolean> {
@@ -280,7 +289,6 @@ function createRuntime(ctx: WorkerContext = {}): Runtime {
 		env,
 		home,
 		journalDir,
-		configPath: ctx.configPath,
 		journal: new OperationJournal(journalDir),
 		timing: { ...DEFAULT_TIMING, ...ctx.timing },
 		log: ctx.log ?? ((line) => void process.stderr.write(`ompc-send: ${line}\n`)),
@@ -379,33 +387,44 @@ function parseProjectMode(value: unknown): ProjectMode {
 	return value as ProjectMode;
 }
 
+/** A hub host id such as `user@hostname`; it is only ever sent as JSON, never interpreted by a shell. */
+const HOST_ID = /^[A-Za-z0-9][A-Za-z0-9._@:+\-[\]]{0,255}$/;
+
+function parseHubUrl(value: unknown, label: string): string {
+	const url = str(value, label);
+	if (!/^https?:\/\//.test(url)) throw new WorkerError("invalid-request", `${label} must be http or https`);
+	return url;
+}
+
 export function parsePlanRequest(raw: unknown): PlanRequest {
 	if (!isRecord(raw)) throw new WorkerError("invalid-request", "request must be a JSON object");
+	if (!isRecord(raw.planCredential)) throw new WorkerError("invalid-request", "the plan credential is missing");
 	return {
-		destination: str(raw.destination, "destination", /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/),
+		destination: str(raw.destination, "destination", HOST_ID),
 		...(raw.projectMode !== undefined && { projectMode: parseProjectMode(raw.projectMode) }),
 		...(raw.destinationPath !== undefined && { destinationPath: str(raw.destinationPath, "destinationPath") }),
+		planCredential: {
+			hubUrl: parseHubUrl(raw.planCredential.hubUrl, "planCredential.hubUrl"),
+			id: str(raw.planCredential.id, "planCredential.id", OPERATION_ID_PATTERN),
+			token: str(raw.planCredential.token, "planCredential.token"),
+		},
 		session: parseSession(raw.session),
 	};
 }
 
 export function parseRunRequest(raw: unknown): RunRequest {
 	if (!isRecord(raw)) throw new WorkerError("invalid-request", "request must be a JSON object");
-	const hubUrl = raw.hubUrl === undefined || raw.hubUrl === null ? undefined : str(raw.hubUrl, "hubUrl");
-	if (hubUrl !== undefined && !/^https?:\/\//.test(hubUrl)) throw new WorkerError("invalid-request", "hubUrl must be http or https");
 	if (typeof raw.acceptIncomplete !== "boolean") throw new WorkerError("invalid-request", "acceptIncomplete must be a boolean");
 	return {
 		operationId: str(raw.operationId, "operationId", OPERATION_ID_PATTERN),
-		...(hubUrl !== undefined && {
-			hubUrl,
-			token: str(raw.token, "token"),
-			renewalSecret: str(raw.renewalSecret, "renewalSecret"),
-		}),
+		hubUrl: parseHubUrl(raw.hubUrl, "hubUrl"),
+		token: str(raw.token, "token"),
+		renewalSecret: str(raw.renewalSecret, "renewalSecret"),
 		planId: str(raw.planId, "planId", OPERATION_ID_PATTERN),
 		planDigest: str(raw.planDigest, "planDigest", /^[A-Za-z0-9:_.-]{1,256}$/),
 		projectMode: parseProjectMode(raw.projectMode),
 		acceptIncomplete: raw.acceptIncomplete,
-		destination: str(raw.destination, "destination", /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/),
+		destination: str(raw.destination, "destination", HOST_ID),
 		session: parseSession(raw.session),
 	};
 }
@@ -537,10 +556,6 @@ interface StagingPaths {
 	undoDir: string;
 }
 
-function within(root: string, candidate: string): boolean {
-	return candidate === root || candidate.startsWith(`${root.replace(/\/+$/, "")}/`);
-}
-
 function replyString(reply: Record<string, unknown>, key: string): string {
 	const value = reply[key];
 	if (typeof value !== "string") throw new HelperFailure("bad-reply", `helper reply lacks ${key}`);
@@ -568,7 +583,6 @@ interface HelperHello {
 	ompBin: string | null;
 	ompVersion: string | null;
 	ompc: string | null;
-	rsync: boolean;
 	freeBytes: number | null;
 	transferProtocol: number;
 }
@@ -585,12 +599,13 @@ interface HelperInspect {
 	stagingSameFilesystem: boolean | null;
 }
 
-/** One destination, reached through the configured ssh helper command. */
+/** One destination host, reached through the hub relay. The destination applies its own path policy to every helper request. */
 class Target {
 	constructor(
 		readonly rt: Runtime,
-		readonly name: string,
-		readonly config: DestinationConfig,
+		readonly relay: Relay,
+		/** Hub host id of the destination. */
+		readonly hostId: string,
 	) {}
 
 	/**
@@ -608,7 +623,7 @@ class Target {
 		const busyDeadline = Date.now() + timing.opBusyWaitMs;
 		for (let attempt = 1; ; attempt++) {
 			try {
-				const reply = await callHelper(this.config, { op, ...fields }, { env: this.rt.env, timeoutMs, signal: options.signal });
+				const reply = await this.relay.callHelper({ op, ...fields }, { timeoutMs, signal: options.signal });
 				if (!reply.ok) {
 					if (reply.code === "op-busy") {
 						// The destination is still running an earlier invocation of this operation; wait for it, never race it.
@@ -621,10 +636,10 @@ class Target {
 				}
 				return reply;
 			} catch (error) {
-				if (!(error instanceof SshError)) throw error;
+				if (!(error instanceof RelayError)) throw error;
 				if (error.code === "aborted") throw new CancelledError(`helper ${op}`);
-				if (error.code === "invalid-config") throw new WorkerError("invalid-config", error.message);
-				if (error.code === "bad-reply") throw new HelperFailure("bad-reply", error.message);
+				if (error.code === "bad-reply" || error.code === "unauthorised") throw new HelperFailure(error.code, error.message);
+				if (error.code === "rejected") throw new HelperFailure(error.remoteCode ?? "rejected", error.message);
 				if (error.retryable && attempt < attempts) {
 					await sleep(timing.helperBackoffMs * attempt);
 					// A mutating op may still be running on the destination: look at its status first, and
@@ -634,8 +649,7 @@ class Target {
 					}
 					continue;
 				}
-				if (error.retryable || error.code === "spawn-failed") throw new TargetUnreachable(error.message);
-				throw new HelperFailure("helper-failed", error.message);
+				throw new TargetUnreachable(error.message);
 			}
 		}
 	}
@@ -658,15 +672,13 @@ class Target {
 			ompBin: nullableString("ompBin"),
 			ompVersion: nullableString("ompVersion"),
 			ompc: nullableString("ompc"),
-			rsync: replyBool(reply, "rsync"),
 			freeBytes,
 			transferProtocol: reply.transferProtocol,
 		};
 	}
 
-	async inspect(projectPath: string, home: string, sessionId: string): Promise<HelperInspect> {
-		const policy = resolveDestinationPolicy(this.config, home);
-		const reply = await this.call("inspect", { projectPath, policy, exclude: DEFAULT_EXCLUDES, sessionId }, { retry: true });
+	async inspect(projectPath: string, sessionId: string): Promise<HelperInspect> {
+		const reply = await this.call("inspect", { projectPath, exclude: DEFAULT_EXCLUDES, sessionId }, { retry: true });
 		const exists = replyBool(reply, "exists");
 		const isDirectory = replyBool(reply, "isDirectory");
 		const session = reply.session;
@@ -696,16 +708,17 @@ class Target {
 		};
 	}
 
-	async stageDir(operationId: string): Promise<StagingPaths> {
-		const reply = await this.call("stage-dir", { operationId }, { retry: true });
+	/** Creates the staging directories. `totalBytes` is the declared size of everything that will be uploaded (the destination's byte cap). */
+	async stageDir(operationId: string, totalBytes?: number): Promise<StagingPaths> {
+		const reply = await this.call("stage-dir", { operationId, ...(totalBytes !== undefined && { totalBytes }) }, { retry: true });
 		const stagingRoot = replyAbsolutePath(reply, "stagingRoot");
 		const archivePath = replyAbsolutePath(reply, "archivePath");
 		const projectStaging = replyAbsolutePath(reply, "projectStaging");
 		const undoDir = replyAbsolutePath(reply, "undoDir");
-		for (const candidate of [archivePath, projectStaging]) {
-			if (!within(stagingRoot, candidate) || candidate === stagingRoot) throw new HelperFailure("bad-reply", "helper staging paths are outside the staging root");
+		// Uploads address files relative to the stage directory, so the layout is part of the protocol.
+		if (path.relative(stagingRoot, archivePath) !== ARCHIVE_STAGE_PATH || path.relative(stagingRoot, projectStaging) !== PROJECT_STAGE_DIR) {
+			throw new HelperFailure("bad-reply", "the helper staging layout is not archive/session.tar and project/");
 		}
-		if (!/^[A-Za-z0-9._-]{1,128}$/.test(path.basename(archivePath))) throw new HelperFailure("bad-reply", "helper archive name is not safe");
 		return { stagingRoot, archivePath, projectStaging, undoDir };
 	}
 }
@@ -775,9 +788,16 @@ async function pruneOldPlans(rt: Runtime): Promise<void> {
 	}
 }
 
-async function loadDestination(rt: Runtime, name: string): Promise<Target> {
-	const config = await loadTransferConfig(rt.configPath, { home: rt.home, env: rt.env });
-	return new Target(rt, name, getDestination(config, name));
+/** Target for a plan: the hub's short-lived plan credential (hello and inspect only) cannot be renewed. */
+function planTarget(rt: Runtime, request: PlanRequest): Target {
+	const client = createHubClient({
+		hubUrl: request.planCredential.hubUrl,
+		operationId: request.planCredential.id,
+		token: request.planCredential.token,
+		fetch: rt.ctx.fetch,
+		log: rt.log,
+	});
+	return new Target(rt, createRelay(client), request.destination);
 }
 
 /** Maps the session project below the source home to the same relative path below the destination home. */
@@ -875,6 +895,23 @@ function parsePackResult(result: Record<string, unknown>, sessionId: string, req
 
 const warningText = (warning: { kind: string; path: string }): string => `${warning.kind}: ${warning.path}`;
 
+/** Paths the file-only upload cannot reproduce on the destination; they block the plan instead of failing after the source stopped. */
+function unsupportedUploads(projectPlan: ProjectPlan, mode: ProjectMode): string[] {
+	if (mode === "session-only") return [];
+	const sent = projectPlan.entries.filter((entry) => entry.action !== "mode-change");
+	const problems: string[] = [];
+	const symlinks = sent.filter((entry) => entry.kind === "symlink");
+	if (symlinks.length > 0) {
+		problems.push(`${symlinks.length} symlink(s) cannot be sent through the hub (first: ${symlinks[0]?.path}); only regular files are uploaded`);
+	}
+	if (mode === "create") {
+		const occupied = sent.filter((entry) => entry.kind !== "dir").map((entry) => entry.path);
+		const empty = sent.filter((entry) => entry.kind === "dir" && !occupied.some((file) => file.startsWith(`${entry.path}/`)));
+		if (empty.length > 0) problems.push(`${empty.length} empty director${empty.length === 1 ? "y" : "ies"} cannot be sent through the hub (first: ${empty[0]?.path})`);
+	}
+	return problems;
+}
+
 /**
  * Read-only preflight: maps and inspects the destination project, previews the project change,
  * reports archive completeness, and stores a plan bound to the facts it saw.
@@ -882,7 +919,7 @@ const warningText = (warning: { kind: string; path: string }): string => `${warn
 export async function plan(request: PlanRequest, ctx: WorkerContext = {}): Promise<PlanResult> {
 	const rt = createRuntime(ctx);
 	const { session } = request;
-	const target = await loadDestination(rt, request.destination);
+	const target = planTarget(rt, request);
 	const hello = await target.hello();
 	const blockers: string[] = [];
 	const warnings: string[] = [];
@@ -890,14 +927,12 @@ export async function plan(request: PlanRequest, ctx: WorkerContext = {}): Promi
 	if (hello.transferProtocol !== TRANSFER_PROTOCOL) blockers.push(`destination helper speaks protocol ${hello.transferProtocol}; this worker needs ${TRANSFER_PROTOCOL}`);
 	if (hello.ompBin === null) blockers.push("OMP is not installed on the destination");
 	if (hello.ompc === null) blockers.push("ompc is not installed on the destination");
-	if (!hello.rsync) blockers.push("rsync is not installed on the destination");
-	if (!Bun.which("rsync", { PATH: rt.env.PATH ?? "" })) blockers.push("rsync is not installed on this host");
 
 	const sessionStat = await fs.stat(session.sessionFile).catch(() => undefined);
 	if (!sessionStat?.isFile()) throw new WorkerError("session-missing", "the session journal does not exist");
 
 	const { sourceProject, destinationProject } = await mapProject(rt, session.cwd, hello.home, request.destinationPath);
-	const inspected = await target.inspect(destinationProject, hello.home, session.sessionId);
+	const inspected = await target.inspect(destinationProject, session.sessionId);
 	const projectDirectory = await fs.stat(sourceProject).catch(() => undefined);
 	if (!projectDirectory?.isDirectory()) throw new WorkerError("project-missing", "the source project directory does not exist");
 
@@ -923,6 +958,7 @@ export async function plan(request: PlanRequest, ctx: WorkerContext = {}): Promi
 		}
 	}
 	if (projectPlan.conflicts.length > 0) blockers.push(`${projectPlan.conflicts.length} project path(s) conflict with the destination; resolve them and plan again`);
+	blockers.push(...unsupportedUploads(projectPlan, mode));
 	for (const warning of projectPlan.warnings) warnings.push(warningText(warning));
 	if (mode === "update" && inspected.knownUsers.length > 0) blockers.push(`other processes use the destination project: ${inspected.knownUsers.join(", ")}`);
 	if (mode === "update" && inspected.gitDirty) warnings.push("the destination working tree has uncommitted changes");
@@ -1023,7 +1059,7 @@ export async function plan(request: PlanRequest, ctx: WorkerContext = {}): Promi
 	const stored: StoredPlan = { version: 1, planId, digest, createdAt: new Date().toISOString(), bound, plan: projectPlan, preflight };
 	await writePrivateJson(path.join(plansDir(rt), `${planId}.json`), stored);
 	await pruneOldPlans(rt);
-	return { planId, digest, plan: projectPlan, preflight };
+	return { planId, digest, plan: projectPlan, preflight, destinationPath: inspected.resolvedProject, destinationHome: hello.home };
 }
 
 // ---------------------------------------------------------------------------
@@ -1083,17 +1119,15 @@ async function loadOperation(rt: Runtime, operationId: string): Promise<Operatio
 	}
 	const hub =
 		rt.ctx.hub ??
-		(request.hubUrl && request.token && request.renewalSecret
-			? createHubClient({
-					hubUrl: request.hubUrl,
-					operationId,
-					token: request.token,
-					renewalSecret: request.renewalSecret,
-					fetch: rt.ctx.fetch,
-					log: rt.log,
-				})
-			: createNoopHubClient());
-	return { rt, request, opDir, stored, planError, target: await loadDestination(rt, request.destination), hub };
+		createHubClient({
+			hubUrl: request.hubUrl,
+			operationId,
+			token: request.token,
+			renewalSecret: request.renewalSecret,
+			fetch: rt.ctx.fetch,
+			log: rt.log,
+		});
+	return { rt, request, opDir, stored, planError, target: new Target(rt, createRelay(hub), request.destination), hub };
 }
 
 const BEFORE_DEPARTURE: readonly TransferState[] = ["prepared", "source-stopping", "source-stopped", "staged", "publishing"];
@@ -1390,15 +1424,13 @@ class TransferRun {
 				planDigest: request.planDigest,
 				projectMode: bound.projectMode,
 				destinationProject: bound.destinationProject,
-				policy: resolveDestinationPolicy(this.#target.config, bound.destinationHome),
 				destinationName: request.destination,
 				...(safeTitle !== undefined && { sessionName: safeTitle }),
 			},
 			{ retry: true },
 		);
-		const staging = this.#progress.staging ?? (await this.#target.stageDir(this.#id));
 		const live = await sessionIsLive(this.#rt, request.session);
-		await this.#saveProgress({ staging, live });
+		await this.#saveProgress({ live });
 		await this.#transition("source-stopping", live ? "stopping the running session" : "session not running");
 	}
 
@@ -1408,7 +1440,7 @@ class TransferRun {
 		if (hello.hostId !== bound.destinationHostId || hello.home !== bound.destinationHome || hello.transferProtocol !== TRANSFER_PROTOCOL) {
 			throw new WorkerError("destination-changed", "the destination host identity changed since the plan");
 		}
-		const inspected = await this.#target.inspect(bound.destinationProject, hello.home, bound.sessionId);
+		const inspected = await this.#target.inspect(bound.destinationProject, bound.sessionId);
 		const held = inspected.session.reservation;
 		const ours = isRecord(held) && held.operationId === this.#id;
 		if (
@@ -1509,11 +1541,41 @@ class TransferRun {
 
 	// ----- source-stopped: pack and stage
 
-	#projectFiles(): string[] {
+	/** Regular files the plan sends: every file of a new project, added or replaced files of an update. Unchanged files are never sent. */
+	#projectUploads(): { path: string; bytes: number; sha256: string | undefined; mode: number | undefined }[] {
 		const { plan } = this.#plan();
-		if (plan.mode === "create") return plan.entries.map((entry) => entry.path);
-		if (plan.mode === "update") return plan.entries.filter((entry) => entry.action !== "mode-change" && entry.kind !== "dir").map((entry) => entry.path);
-		return [];
+		if (plan.mode === "session-only") return [];
+		return plan.entries
+			.filter((entry) => entry.kind === "file" && entry.action !== "mode-change")
+			.map((entry) => ({ path: entry.path, bytes: entry.bytes, sha256: entry.sha256, mode: entry.mode }));
+	}
+
+	/** Uploads one file; a failure that outlasts the retries, or a file that changed, becomes a step error. */
+	async #upload(
+		file: string,
+		stagePath: string,
+		expectedSha256: string | undefined,
+		mode: number | undefined,
+		signal: AbortSignal,
+		onProgress?: (sent: number) => void,
+	): Promise<void> {
+		try {
+			await this.#target.relay.putFile({
+				file,
+				stagePath,
+				expectedSha256,
+				mode,
+				signal,
+				retries: this.#rt.timing.putRetries,
+				backoffMs: this.#rt.timing.putBackoffMs,
+				timeoutMs: this.#rt.timing.helperTimeoutMs,
+				onProgress,
+			});
+		} catch (error) {
+			if (!(error instanceof RelayError) || error.code === "aborted") throw error;
+			if (error.code === "changed") throw new WorkerError("source-changed", error.message);
+			throw new WorkerError("put-failed", `${stagePath}: ${error.message}`);
+		}
 	}
 
 	async #stage(): Promise<void> {
@@ -1521,18 +1583,13 @@ class TransferRun {
 		const { session } = this.#request;
 		await this.#boundary("before staging");
 		await this.#reserveSource();
-		// Always asked again: the helper keeps this idempotent, and a cancel or cleanup may have removed the directories.
-		const staging = await this.#target.stageDir(this.#id);
-		await this.#saveProgress({ staging });
 		if (this.#progress.live && bound.projectMode !== "session-only") {
-			const hello = await this.#target.hello();
-			await this.#verifyProject(bound, await this.#target.inspect(bound.destinationProject, hello.home, bound.sessionId));
+			await this.#verifyProject(bound, await this.#target.inspect(bound.destinationProject, bound.sessionId));
 		}
 
 		const outDir = path.join(this.#op.opDir, "out");
 		await fs.mkdir(outDir, { recursive: true, mode: 0o700 });
-		const archiveName = path.basename(staging.archivePath);
-		const localArchive = path.join(outDir, archiveName);
+		const localArchive = path.join(outDir, path.basename(ARCHIVE_STAGE_PATH));
 		if (!this.#progress.archive || !existsSync(localArchive)) {
 			await this.#phase("packing");
 			let packed: Record<string, unknown> | undefined;
@@ -1564,29 +1621,34 @@ class TransferRun {
 			);
 		}
 
-		const rsyncBase = {
-			ssh: this.#target.config.ssh,
-			env: this.#rt.env,
-			retries: this.#rt.timing.rsyncRetries,
-			// A retry after a timeout resumes from the partial files.
-			timeoutMs: this.#rt.timing.helperLongTimeoutMs,
-			backoffMs: this.#rt.timing.rsyncBackoffMs,
-		};
-		await this.#phase("transferring-archive", { bytes: archive?.bytes ?? 0 });
-		const archiveList = path.join(this.#op.opDir, "archive.list");
-		await fs.writeFile(archiveList, `${archiveName}\0`, { mode: 0o600 });
-		await this.#interruptible("archive transfer", (signal) =>
-			rsyncFiles({ ...rsyncBase, src: outDir, filesFrom: archiveList, dest: path.dirname(staging.archivePath), signal }),
-		);
+		const uploads = this.#projectUploads();
+		const archiveBytes = (await fs.stat(localArchive)).size;
+		const projectBytes = uploads.reduce((sum, file) => sum + file.bytes, 0);
+		// Always asked again: the helper keeps this idempotent, a cancel or cleanup may have removed the directories,
+		// and the declared total is the destination's byte cap for this operation.
+		const staging = await this.#target.stageDir(this.#id, archiveBytes + projectBytes);
+		await this.#saveProgress({ staging });
 
-		const files = this.#projectFiles();
-		if (files.length > 0) {
-			await this.#phase("transferring-project", { files: files.length });
-			const projectList = path.join(this.#op.opDir, "project.list");
-			await fs.writeFile(projectList, `${files.join("\0")}\0`, { mode: 0o600 });
-			await this.#interruptible("project transfer", (signal) =>
-				rsyncFiles({ ...rsyncBase, src: bound.sourceProject, filesFrom: projectList, dest: staging.projectStaging, signal }),
-			);
+		await this.#phase("transferring-archive", { bytes: archiveBytes });
+		await this.#interruptible("archive transfer", (signal) => this.#upload(localArchive, ARCHIVE_STAGE_PATH, undefined, undefined, signal));
+
+		if (uploads.length > 0) {
+			await this.#phase("transferring-project", { files: uploads.length, bytes: projectBytes });
+			await this.#interruptible("project transfer", async (signal) => {
+				let done = 0;
+				let doneBytes = 0;
+				let reported = Date.now();
+				for (const file of uploads) {
+					await this.#upload(path.join(bound.sourceProject, ...file.path.split("/")), `${PROJECT_STAGE_DIR}/${file.path}`, file.sha256, file.mode, signal);
+					done++;
+					doneBytes += file.bytes;
+					// One event per second at most; a project can have thousands of files.
+					if (Date.now() - reported >= 1000) {
+						reported = Date.now();
+						await this.#hub.event({ state: this.#state, progress: { phase: "transferring-project", files: uploads.length, filesDone: done, bytes: projectBytes, bytesDone: doneBytes } });
+					}
+				}
+			});
 		}
 		await this.#transition("staged", "archive and project data staged");
 	}
@@ -1611,7 +1673,7 @@ class TransferRun {
 		}
 		await this.#boundary("before departure marker");
 		if (!(await hasDepartureMarker(session.sessionFile, this.#id))) {
-			await runOmp(this.#rt, ["session", "moved", session.sessionFile, "--label", this.#target.config.hostId, "--operation", this.#id, "--json"]);
+			await runOmp(this.#rt, ["session", "moved", session.sessionFile, "--label", this.#target.hostId, "--operation", this.#id, "--json"]);
 		}
 		if (!(await hasDepartureMarker(session.sessionFile, this.#id))) {
 			throw new WorkerError("departure-unverified", "the departure marker was not found after recording it; the destination stays blocked");
@@ -1628,7 +1690,6 @@ class TransferRun {
 				operationId: this.#id,
 				mode: bound.projectMode,
 				destRoot: bound.destinationProject,
-				policy: resolveDestinationPolicy(this.#target.config, bound.destinationHome),
 				planDigest: this.#request.planDigest,
 				...(bound.projectMode !== "session-only" && { plan: this.#plan().plan }),
 			},
@@ -1725,7 +1786,7 @@ class TransferRun {
 			if (reply.arrived === true) {
 				// The host that registered must be the destination this plan named (hello identity or its configured label).
 				const claimed = typeof reply.hostId === "string" ? reply.hostId : null;
-				if (claimed === bound.destinationHostId || claimed === this.#target.config.hostId) arrival = reply;
+				if (claimed === bound.destinationHostId || claimed === this.#target.hostId) arrival = reply;
 				else reason = "host-mismatch";
 			} else {
 				reason = typeof reply.reason === "string" ? reply.reason : "";
@@ -2101,8 +2162,6 @@ export async function status(operationId: string, ctx: WorkerContext = {}, optio
 export interface CliIo {
 	out(text: string): void;
 	err(text: string): void;
-	/** Asks a yes/no question; undefined when there is no terminal to ask on. */
-	confirm?: (question: string) => Promise<boolean>;
 }
 
 interface ParsedArgs {
@@ -2135,24 +2194,8 @@ const USAGE = [
 	"       ompc-send run --operation <id>",
 	"       ompc-send recover --operation <id> --action <resume|retry-launch|rollback-source|restore-project|cleanup>",
 	"       ompc-send status --operation <id> [--remote]",
-	"       ompc-send send-to-host <sessionId> <destination> [--update-project|--session-only] [--destination-path <path>] [--accept-incomplete] [--yes]",
+	"       ompc-send send-to-host   (moved to the dashboard)",
 ].join("\n");
-
-async function readSessionHeader(file: string): Promise<Record<string, unknown>> {
-	const handle = await fs.open(file, "r");
-	try {
-		const buffer = Buffer.alloc(64 * 1024);
-		const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-		const firstLine = buffer.subarray(0, bytesRead).toString("utf8").split("\n", 1)[0] ?? "";
-		const header: unknown = JSON.parse(firstLine);
-		if (!isRecord(header)) throw new Error("not an object");
-		return header;
-	} catch {
-		throw new WorkerError("session-missing", "the session journal has no readable header");
-	} finally {
-		await handle.close();
-	}
-}
 
 function summarise(result: PlanResult, destination: string): string {
 	const { preflight, plan: projectPlan } = result;
@@ -2172,94 +2215,11 @@ function summarise(result: PlanResult, destination: string): string {
 	return `${lines.join("\n")}\n`;
 }
 
-/** `ompc send-to-host`: an inactive session only; a live owner is refused. */
-export async function sendToHost(args: string[], ctx: WorkerContext, io: CliIo): Promise<number> {
-	const parsed = parseArgs(args, ["destination-path"], ["update-project", "session-only", "accept-incomplete", "yes"]);
-	const [sessionId, destination, extra] = parsed.positionals;
-	if (!sessionId || !destination || extra !== undefined) throw new WorkerError("usage", "send-to-host needs <sessionId> <destination>");
-	if (!SESSION_ID.test(sessionId)) throw new WorkerError("usage", "invalid session id");
-	if (parsed.flags.has("update-project") && parsed.flags.has("session-only")) {
-		throw new WorkerError("usage", "--update-project and --session-only cannot be combined");
-	}
-	const rt = createRuntime(ctx);
-	const located = await runOmp(rt, ["session", "locate", "--cwd", process.cwd(), "--json", "--", sessionId]);
-	if (typeof located.sessionFile !== "string") throw new WorkerError("session-missing", `session ${sessionId} was not found`);
-	const sessionFile = located.sessionFile;
-	if (await leaseHeld(rt, sessionId)) {
-		io.err(`ompc: session ${sessionId} is running. Use Send to host in the dashboard to move a running session, or exit it first.\n`);
-		return 75;
-	}
-	const header = await readSessionHeader(sessionFile);
-	if (typeof header.cwd !== "string") throw new WorkerError("session-missing", "the session header has no working directory");
-	const session: SessionFacts = {
-		sessionId,
-		sessionFile,
-		cwd: absolutePath(header.cwd, "session cwd"),
-		...(typeof header.title === "string" && header.title !== "" && { title: clip(header.title, 256) }),
-	};
-	const requestedMode: ProjectMode | undefined = parsed.flags.has("update-project") ? "update" : parsed.flags.has("session-only") ? "session-only" : undefined;
-	const planned = await plan(
-		{
-			destination,
-			...(requestedMode !== undefined && { projectMode: requestedMode }),
-			...(parsed.values["destination-path"] !== undefined && { destinationPath: parsed.values["destination-path"] }),
-			session,
-		},
-		ctx,
-	);
-	io.out(summarise(planned, destination));
-	if (planned.preflight.blockers.length > 0) return 1;
-	if (planned.preflight.acceptIncompleteRequired && !parsed.flags.has("accept-incomplete")) {
-		io.err("ompc: the archive is incomplete (missing blobs or outside references). Repeat with --accept-incomplete to send it anyway.\n");
-		return 1;
-	}
-	if (!parsed.flags.has("yes")) {
-		if (!io.confirm) {
-			io.err("ompc: no terminal to confirm on; repeat with --yes\n");
-			return 1;
-		}
-		if (!(await io.confirm("Send this session now?"))) {
-			io.err("ompc: cancelled; nothing was changed\n");
-			return 1;
-		}
-	}
-	const operationId = `cli-${Date.now().toString(36)}-${randomBytes(4).toString("hex")}`;
-	const request: RunRequest = {
-		operationId,
-		planId: planned.planId,
-		planDigest: planned.digest,
-		projectMode: planned.preflight.projectMode,
-		acceptIncomplete: parsed.flags.has("accept-incomplete"),
-		destination,
-		session,
-	};
-	await writePrivateJson(path.join(rt.journalDir, operationId, "request.json"), request);
-	const outcome = await run(operationId, { ...ctx, awaitRecovery: false, log: (line) => io.err(`ompc: ${line}\n`) });
-	if (outcome.state === "completed") {
-		io.out(`Sent. Operation ${operationId} completed.\n`);
-		return 0;
-	}
-	io.err(
-		`ompc: operation ${operationId} ended in state ${outcome.state}${outcome.error ? ` (${outcome.error.code}: ${outcome.error.message})` : ""}.\n` +
-			`ompc: inspect it with: ompc-send status --operation ${operationId}\n` +
-			`ompc: recover with: ompc-send recover --operation ${operationId} --action <resume|retry-launch|rollback-source|restore-project|cleanup>\n`,
-	);
-	return 1;
-}
-
 /** The `ompc-send` entry point; returns the process exit code. */
 export async function main(argv: string[], ctx: WorkerContext = {}, io?: CliIo): Promise<number> {
 	const stdio: CliIo = io ?? {
 		out: (text) => void process.stdout.write(text),
 		err: (text) => void process.stderr.write(text),
-		confirm:
-			process.stdin.isTTY && process.stderr.isTTY
-				? async (question) => {
-						process.stderr.write(`${question} [y/N] `);
-						for await (const line of console) return /^y(es)?$/i.test(line.trim());
-						return false;
-					}
-				: undefined,
 	};
 	const [command, ...rest] = argv;
 	let json = false;
@@ -2296,7 +2256,9 @@ export async function main(argv: string[], ctx: WorkerContext = {}, io?: CliIo):
 				return 0;
 			}
 			case "send-to-host":
-				return await sendToHost(rest, ctx, stdio);
+				// Operation credentials come from the hub; a command-line send has none.
+				stdio.err("ompc: send-to-host runs through the hub. Use Send to host in the dashboard on the session to move.\n");
+				return 69;
 			default:
 				stdio.err(`${USAGE}\n`);
 				return 64;

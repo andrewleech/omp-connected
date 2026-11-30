@@ -1,16 +1,16 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-	DEFAULT_HELPER_PATH,
+	assertEnabled,
+	DEFAULT_MAX_TRANSFER_BYTES,
 	DEFAULT_PROTECTED_PATHS,
 	defaultTransferConfigPath,
 	expandHome,
-	getDestination,
 	loadTransferConfig,
 	parseTransferConfig,
-	resolveDestinationPolicy,
+	resolvePolicy,
 	TransferConfigError,
 } from "../../../src/transfer/config.js";
 
@@ -25,10 +25,6 @@ afterEach(async () => {
 	await rm(root, { recursive: true, force: true });
 });
 
-function destination(overrides: Record<string, unknown> = {}) {
-	return { hostId: "user@worker-host", ssh: { target: "user@worker-host" }, ...overrides };
-}
-
 function codeOf(fn: () => unknown): string | undefined {
 	try {
 		fn();
@@ -38,10 +34,10 @@ function codeOf(fn: () => unknown): string | undefined {
 	return undefined;
 }
 
-async function load(value: unknown, options: { home?: string } = {}) {
+async function load(value: unknown, options: { warn?: (message: string) => void } = {}) {
 	const file = join(root, "transfer.json");
 	await writeFile(file, typeof value === "string" ? value : JSON.stringify(value));
-	return loadTransferConfig(file, { home: HOME, ...options });
+	return loadTransferConfig(file, { home: HOME, warn: () => undefined, ...options });
 }
 
 async function rejects(value: unknown) {
@@ -54,22 +50,25 @@ async function rejects(value: unknown) {
 	return error as TransferConfigError;
 }
 
+const NOT_ACCEPTING = {
+	enabled: false,
+	acceptIncoming: false,
+	allowedRoots: [],
+	protectedPaths: [...DEFAULT_PROTECTED_PATHS],
+	maxTransferBytes: DEFAULT_MAX_TRANSFER_BYTES,
+	timing: {},
+};
+
 describe("loadTransferConfig defaults", () => {
-	test("a missing file yields a disabled config with no destinations", async () => {
-		expect(await loadTransferConfig(join(root, "absent.json"), { home: HOME })).toEqual({
-			enabled: false,
-			destinations: {},
-		});
+	test("a missing file yields both directions off, no roots and the default byte limit", async () => {
+		expect(await loadTransferConfig(join(root, "absent.json"), { home: HOME })).toEqual(NOT_ACCEPTING);
+		expect(DEFAULT_MAX_TRANSFER_BYTES).toBe(8 * 1024 * 1024 * 1024);
 	});
 
-	test("an empty object is disabled", async () => {
-		expect(await load({})).toEqual({ enabled: false, destinations: {} });
-	});
-
-	test("destinations without enabled stay disabled", async () => {
-		const config = await load({ destinations: { box: destination() } });
-		expect(config.enabled).toBe(false);
-		expect(codeOf(() => getDestination(config, "box"))).toBe("disabled");
+	test("an empty object is the same default", async () => {
+		const config = await load({});
+		expect(config).toEqual(NOT_ACCEPTING);
+		expect(codeOf(() => assertEnabled(config))).toBe("disabled");
 	});
 
 	test("the default path honours an absolute XDG_CONFIG_HOME and falls back to ~/.config", () => {
@@ -82,252 +81,212 @@ describe("loadTransferConfig defaults", () => {
 		);
 	});
 
-	test("loads from the default path when none is given", async () => {
+	test("loading without a path reads the default location", async () => {
 		const dir = join(root, "xdg", "omp-connected");
-		await Bun.write(join(dir, "transfer.json"), JSON.stringify({ enabled: true, destinations: { box: destination() } }));
+		await mkdir(dir, { recursive: true });
+		await writeFile(
+			join(dir, "transfer.json"),
+			JSON.stringify({ enabled: true, acceptIncoming: true, allowedRoots: ["~/work"] }),
+		);
 		const config = await loadTransferConfig(undefined, { home: HOME, env: { XDG_CONFIG_HOME: join(root, "xdg") } });
 		expect(config.enabled).toBe(true);
-		expect(Object.keys(config.destinations)).toEqual(["box"]);
+		expect(config.acceptIncoming).toBe(true);
+		expect(config.allowedRoots).toEqual(["~/work"]);
+	});
+});
+
+describe("protected paths", () => {
+	test("the defaults cover credentials, tool state and shell start-up files", () => {
+		for (const entry of [
+			"~/.ssh",
+			"~/.omp",
+			"~/.claude",
+			"~/.config",
+			"~/.local/state",
+			"~/.local/bin",
+			"~/.local/share",
+			"~/.aws",
+			"~/.gnupg",
+			"~/.kube",
+			"~/.docker",
+			"~/.bashrc",
+			"~/.profile",
+			"~/.zshrc",
+		]) {
+			expect(DEFAULT_PROTECTED_PATHS).toContain(entry);
+		}
 	});
 
-	test("destination defaults apply", async () => {
-		const config = await load({ enabled: true, destinations: { box: destination() } });
-		expect(config.destinations.box).toEqual({
-			hostId: "user@worker-host",
-			ssh: { target: "user@worker-host" },
-			helperPath: DEFAULT_HELPER_PATH,
-			allowedRoots: ["~"],
-			protectedPaths: [...DEFAULT_PROTECTED_PATHS],
-		});
+	test("configured protected paths are added to the defaults without duplicates", async () => {
+		const config = await load({ protectedPaths: ["~/.ssh", "~/extra"] });
+		expect(config.protectedPaths).toEqual([...new Set(["~/.ssh", "~/extra", ...DEFAULT_PROTECTED_PATHS])]);
 	});
 });
 
 describe("loadTransferConfig valid input", () => {
-	test("full example from the contract", async () => {
+	test("the full example", async () => {
 		const config = await load({
 			enabled: true,
-			destinations: {
-				"worker.1": destination({
-					ssh: { target: "user@worker-host", port: 2222, identityFile: "~/.ssh/id" },
-					helperPath: ".local/bin/ompc-transfer-helper",
-					allowedRoots: ["~", "/srv/projects/"],
-					protectedPaths: ["~/.ssh", "~/extra"],
-				}),
-			},
+			acceptIncoming: true,
+			allowedRoots: ["~", "/srv/work/"],
+			protectedPaths: ["~/secrets", "/etc"],
+			maxTransferBytes: 1024,
+			timing: { stopAckTimeoutMs: 120000, pollMs: 250 },
 		});
-		const worker = config.destinations["worker.1"];
-		expect(worker.ssh).toEqual({ target: "user@worker-host", port: 2222, identityFile: "/home/user/.ssh/id" });
-		expect(worker.allowedRoots).toEqual(["~", "/srv/projects"]);
-		expect(worker.protectedPaths).toEqual(["~/.ssh", "~/extra", "~/.omp", "~/.config", "~/.local/state"]);
+		expect(config).toEqual({
+			enabled: true,
+			acceptIncoming: true,
+			allowedRoots: ["~", "/srv/work"],
+			protectedPaths: ["~/secrets", "/etc", ...DEFAULT_PROTECTED_PATHS],
+			maxTransferBytes: 1024,
+			timing: { stopAckTimeoutMs: 120000, pollMs: 250 },
+		});
 	});
 
-	test("identityFile expands against the injected home, not the process home", async () => {
-		const config = await load(
-			{ enabled: true, destinations: { box: destination({ ssh: { target: "worker-host", identityFile: "~/k" } }) } },
-			{ home: "/elsewhere/me" },
-		);
-		expect(config.destinations.box.ssh.identityFile).toBe("/elsewhere/me/k");
+	test("enabled and acceptIncoming are independent", async () => {
+		expect(await load({ enabled: true })).toMatchObject({ enabled: true, acceptIncoming: false });
+		expect(await load({ acceptIncoming: true, allowedRoots: ["~/work"] })).toMatchObject({
+			enabled: false,
+			acceptIncoming: true,
+		});
 	});
 
-	test("destination-side paths are left unexpanded", async () => {
-		const config = await load({ enabled: true, destinations: { box: destination({ allowedRoots: ["~/work"] }) } });
-		expect(config.destinations.box.allowedRoots).toEqual(["~/work"]);
+	test("a host that does not accept incoming transfers may leave allowedRoots out or set it", async () => {
+		expect((await load({ enabled: true })).allowedRoots).toEqual([]);
+		expect((await load({ enabled: true, allowedRoots: ["~/work"] })).allowedRoots).toEqual(["~/work"]);
 	});
 
-	test("accepts hostnames, ssh aliases, IPv4 and bracketed IPv6 targets", () => {
-		for (const target of ["worker-host", "user@worker-host", "u.s_er@host.example.org", "10.0.0.5", "user@[fe80::1]"]) {
-			const config = parseTransferConfig({ enabled: true, destinations: { box: destination({ ssh: { target } }) } }, HOME);
-			expect(config.destinations.box.ssh.target).toBe(target);
-		}
+	test("a legacy destinations key is ignored and reported once per file", async () => {
+		const warnings: string[] = [];
+		const legacy = { enabled: true, destinations: { box: { hostId: "user@worker-host", ssh: { target: "x" } } } };
+		const config = await load(legacy, { warn: (message) => warnings.push(message) });
+		expect(config).toEqual({ ...NOT_ACCEPTING, enabled: true });
+		expect(warnings).toHaveLength(1);
+		expect(warnings[0]).toContain("destinations");
+		expect(warnings[0]).toContain("transfer.json");
+
+		await load(legacy, { warn: (message) => warnings.push(message) });
+		expect(warnings).toHaveLength(1);
 	});
 
-	test("accepts destination names at the length boundary", () => {
-		const name = `a${"b".repeat(63)}`;
-		const config = parseTransferConfig({ enabled: true, destinations: { [name]: destination() } }, HOME);
-		expect(Object.keys(config.destinations)).toEqual([name]);
+	test("parseTransferConfig reports the legacy key through its callback", () => {
+		const warnings: string[] = [];
+		parseTransferConfig({ destinations: {} }, (message) => warnings.push(message));
+		expect(warnings).toHaveLength(1);
 	});
 });
 
 describe("loadTransferConfig rejections", () => {
-	test("invalid JSON", async () => {
-		expect((await rejects("{ nope")).message).toContain("not valid JSON");
+	test("unreadable JSON", async () => {
+		const error = await rejects("{ not json");
+		expect(error.message).toContain("not valid JSON");
 	});
 
-	test("non-object root and unknown top-level keys", async () => {
+	test("a non-object root", async () => {
 		await rejects([]);
 		await rejects("null");
-		expect((await rejects({ enabled: true, extra: 1 })).message).toContain("config.extra");
+		await rejects("5");
 	});
 
-	test("enabled must be a boolean", async () => {
-		await rejects({ enabled: "yes" });
-		await rejects({ enabled: 1 });
+	test("unknown top-level fields", async () => {
+		const error = await rejects({ enabled: true, hostId: "user@worker-host" });
+		expect(error.message).toContain("config.hostId");
 	});
 
-	test("destinations must be an object", async () => {
-		await rejects({ destinations: [] });
-		await rejects({ destinations: null });
-		await rejects({ destinations: "box" });
+	test("ssh and helper options are no longer accepted", async () => {
+		await rejects({ ssh: { target: "user@worker-host" } });
+		await rejects({ helperPath: ".local/bin/ompc-transfer-helper" });
 	});
 
-	test.each(["-box", ".box", "_box", "a b", "a/b", "", "a".repeat(65), "__proto__", "bo\u00e9x"])(
-		"destination name %j is rejected",
-		async (name) => {
-			await rejects(`{"enabled":true,"destinations":{${JSON.stringify(name)}:${JSON.stringify(destination())}}}`);
-		},
-	);
-
-	test("hostId and ssh are required and typed", async () => {
-		await rejects({ destinations: { box: { ssh: { target: "worker-host" } } } });
-		await rejects({ destinations: { box: { hostId: "x" } } });
-		await rejects({ destinations: { box: destination({ hostId: "" }) } });
-		await rejects({ destinations: { box: destination({ hostId: 5 }) } });
-		await rejects({ destinations: { box: destination({ hostId: "a\nb" }) } });
-		await rejects({ destinations: { box: destination({ ssh: "worker-host" }) } });
-		await rejects({ destinations: { box: "worker-host" } });
+	test("non-boolean switches", async () => {
+		await rejects({ enabled: "true" });
+		await rejects({ acceptIncoming: 1 });
 	});
 
-	test("unknown destination fields are rejected", async () => {
-		await rejects({ destinations: { box: destination({ env: {} }) } });
+	test("accepting incoming transfers needs allowedRoots, with a message that says so", async () => {
+		const error = await rejects({ acceptIncoming: true });
+		expect(error.message).toContain("config.allowedRoots");
+		expect(error.message).toContain("required when acceptIncoming is true");
+		await rejects({ enabled: true, acceptIncoming: true, timing: {} });
+		expect(codeOf(() => parseTransferConfig({ acceptIncoming: true }))).toBe("invalid");
 	});
 
-	test.each([
-		"ProxyCommand",
-		"proxyCommand",
-		"ProxyJump",
-		"Options",
-		"options",
-		"args",
-		"extraArgs",
-		"LocalCommand",
-		"PermitLocalCommand",
-		"StrictHostKeyChecking",
-		"User",
-		"Hostname",
-		"ForwardAgent",
-	])("ssh field %s that could smuggle an option is rejected", async (field) => {
-		const error = await rejects({
-			destinations: { box: destination({ ssh: { target: "worker-host", [field]: "x" } }) },
-		});
-		expect(error.message).toContain(field);
+	test("allowedRoots must be a non-empty list of absolute or ~ paths", async () => {
+		await rejects({ allowedRoots: "~" });
+		await rejects({ allowedRoots: [] });
+		await rejects({ allowedRoots: ["relative/path"] });
+		await rejects({ allowedRoots: ["~user/x"] });
+		await rejects({ allowedRoots: [5] });
+		await rejects({ allowedRoots: [""] });
+		await rejects({ acceptIncoming: true, allowedRoots: [] });
 	});
 
-	test.each([
-		"-oProxyCommand=touch /tmp/x",
-		"-F/etc/passwd",
-		"-worker",
-		"user@-host",
-		"user@host extra",
-		"user@host;id",
-		"host`id`",
-		"$(id)@host",
-		"user@host&",
-		"user@@host",
-		"@host",
-		"user@",
-		"ssh://user@host",
-		"user@[::1",
-		"host\nProxyCommand=x",
-		"",
-	])("ssh target %j is rejected", async (target) => {
-		await rejects({ destinations: { box: destination({ ssh: { target } }) } });
+	test("allowedRoots must not hold the filesystem root", async () => {
+		await rejects({ allowedRoots: ["/"] });
+		await rejects({ allowedRoots: ["~", "//"] });
 	});
 
-	test("ssh target must be a string", async () => {
-		await rejects({ destinations: { box: destination({ ssh: { target: ["worker-host"] } }) } });
-		await rejects({ destinations: { box: destination({ ssh: {} }) } });
+	test("paths reject '..' segments and control characters", async () => {
+		await rejects({ allowedRoots: ["~/a/../b"] });
+		await rejects({ protectedPaths: ["/etc/../x"] });
+		await rejects({ protectedPaths: ["/tmp/a\nb"] });
+		await rejects({ protectedPaths: ["/tmp/a\u0000b"] });
 	});
 
-	test.each([0, -1, 65536, 1.5, "22", null, true])("ssh port %j is rejected", async (port) => {
-		await rejects({ destinations: { box: destination({ ssh: { target: "worker-host", port } }) } });
+	test("overlong paths", async () => {
+		await rejects({ protectedPaths: [`/${"a".repeat(4096)}`] });
 	});
 
-	test.each(["-oIdentityAgent=x", "-i", "relative/key", "~other/key", "", "~/a\0b"])(
-		"identityFile %j is rejected",
-		async (identityFile) => {
-			await rejects({ destinations: { box: destination({ ssh: { target: "worker-host", identityFile } }) } });
-		},
-	);
-
-	test.each(["bin/helper;id", "-helper", "../helper", "bin/../helper", "bin/", "bin helper", "$HOME/helper", "~/helper", "", 5])(
-		"helperPath %j is rejected",
-		async (helperPath) => {
-			await rejects({ destinations: { box: destination({ helperPath }) } });
-		},
-	);
-
-	test("helperPath may be absolute", () => {
-		const config = parseTransferConfig({ enabled: true, destinations: { box: destination({ helperPath: "/opt/omp/helper" }) } }, HOME);
-		expect(config.destinations.box.helperPath).toBe("/opt/omp/helper");
-	});
-
-	test.each([
-		[[]],
-		[["/"]],
-		[["//"]],
-		[["relative"]],
-		[["~other"]],
-		[["~/../etc"]],
-		[["/srv/../etc"]],
-		[[""]],
-		[[5]],
-		["~"],
-	])("allowedRoots %j is rejected", async (allowedRoots) => {
-		await rejects({ destinations: { box: destination({ allowedRoots }) } });
-	});
-
-	test("protectedPaths must be an array of destination paths", async () => {
-		await rejects({ destinations: { box: destination({ protectedPaths: "~/.ssh" }) } });
-		await rejects({ destinations: { box: destination({ protectedPaths: ["relative"] }) } });
-		await rejects({ destinations: { box: destination({ protectedPaths: ["~/../x"] }) } });
-	});
-
-	test("a failing destination fails the whole file even when others are valid", async () => {
-		await rejects({
-			enabled: true,
-			destinations: { good: destination(), bad: destination({ ssh: { target: "-x" } }) },
-		});
-	});
-});
-
-describe("getDestination", () => {
-	const config = parseTransferConfig({ enabled: true, destinations: { box: destination() } }, HOME);
-
-	test("returns the configured destination", () => {
-		expect(getDestination(config, "box")).toBe(config.destinations.box);
-	});
-
-	test("unknown, malformed and inherited names are refused", () => {
-		for (const name of ["other", "constructor", "toString", "__proto__", "-x", "", "a b"]) {
-			expect(codeOf(() => getDestination(config, name))).toBe("unknown-destination");
+	test("maxTransferBytes must be a positive integer", async () => {
+		for (const maxTransferBytes of [0, -1, 1.5, "8G", null, Number.MAX_SAFE_INTEGER + 1]) {
+			await rejects({ maxTransferBytes });
 		}
 	});
 
-	test("a disabled config refuses every name", () => {
-		expect(codeOf(() => getDestination({ ...config, enabled: false }, "box"))).toBe("disabled");
+	test("timing must be an object of positive finite numbers with plain names", async () => {
+		await rejects({ timing: [] });
+		await rejects({ timing: { pollMs: 0 } });
+		await rejects({ timing: { pollMs: -5 } });
+		await rejects({ timing: { pollMs: "500" } });
+		await rejects({ timing: { pollMs: Number.MAX_VALUE } });
+		await rejects({ timing: { "bad name": 5 } });
+		await rejects({ timing: { "../x": 5 } });
+	});
+
+	test("a config with too many timing entries", async () => {
+		const timing: Record<string, number> = {};
+		for (let index = 0; index < 65; index++) timing[`key${index}`] = 1;
+		await rejects({ timing });
 	});
 });
 
-describe("expandHome and resolveDestinationPolicy", () => {
-	test("expandHome", () => {
-		expect(expandHome("~", HOME)).toBe("/home/user");
-		expect(expandHome("~/a/b", HOME)).toBe("/home/user/a/b");
-		expect(expandHome("~/a", "/home/user/")).toBe("/home/user/a");
-		expect(expandHome("/abs/~", HOME)).toBe("/abs/~");
-		expect(expandHome("~other/a", HOME)).toBe("~other/a");
-		expect(expandHome("rel/a", HOME)).toBe("rel/a");
+describe("assertEnabled", () => {
+	test("passes when enabled and throws disabled otherwise", () => {
+		expect(() => assertEnabled(parseTransferConfig({ enabled: true }))).not.toThrow();
+		expect(codeOf(() => assertEnabled(parseTransferConfig({ acceptIncoming: true, allowedRoots: ["~/w"] })))).toBe(
+			"disabled",
+		);
+	});
+});
+
+describe("expandHome and resolvePolicy", () => {
+	test("expands ~ and ~/ only", () => {
+		expect(expandHome("~", HOME)).toBe(HOME);
+		expect(expandHome("~/work", HOME)).toBe("/home/user/work");
+		expect(expandHome("~other/work", HOME)).toBe("~other/work");
+		expect(expandHome("/abs", HOME)).toBe("/abs");
 	});
 
-	test("policy resolves against the destination home", async () => {
-		const config = await load({ enabled: true, destinations: { box: destination({ allowedRoots: ["~", "/srv"] }) } });
-		const policy = resolveDestinationPolicy(config.destinations.box, "/home/worker");
-		expect(policy.home).toBe("/home/worker");
-		expect(policy.allowedRoots).toEqual(["/home/worker", "/srv"]);
+	test("resolvePolicy expands roots and protected paths against the given home", () => {
+		const config = parseTransferConfig({ allowedRoots: ["~/work", "/srv"], protectedPaths: ["~/secret"] });
+		const policy = resolvePolicy(config, "/home/other");
+		expect(policy.home).toBe("/home/other");
+		expect(policy.allowedRoots).toEqual(["/home/other/work", "/srv"]);
 		expect(policy.protectedPaths).toEqual([
-			"/home/worker/.ssh",
-			"/home/worker/.omp",
-			"/home/worker/.config",
-			"/home/worker/.local/state",
+			"/home/other/secret",
+			...DEFAULT_PROTECTED_PATHS.map((entry) => entry.replace("~", "/home/other")),
 		]);
+		expect(policy.protectedPaths).toContain("/home/other/.aws");
+		expect(policy.protectedPaths).toContain("/home/other/.bashrc");
 	});
 });

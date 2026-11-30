@@ -21,12 +21,14 @@ import {
 	SCHEDULE_FEATURE,
 	SESSION_FEATURE,
 	SESSION_FORK_FEATURE,
-	TRANSFER_FEATURE,
 	USAGE_FEATURE,
 	supportsModelRoles,
+	transferFeatures,
 	type SessionRequestHandler,
 } from "./session-rpc.js";
 import { TerminalService, TERMINAL_FEATURE, TERMINAL_SPLIT_FEATURE } from "./terminal.js";
+import { loadTransferConfig } from "./transfer/config.js";
+import { type DestService, createDestService, isDestAvailable } from "./transfer/dest-service.js";
 import {
 	type TransferRpc,
 	clearArrivalEnv,
@@ -114,6 +116,7 @@ export function registerOmpConnected(pi: ExtensionAPI): void {
 	let terminal: TerminalService | undefined;
 	let logins: LoginManager | undefined;
 	let transfer: TransferRpc | undefined;
+	let dest: DestService | undefined;
 	const hostSessions = new HostSessions({
 		listHistory: async () => {
 			const { SessionManager } = await import("@oh-my-pi/pi-coding-agent");
@@ -279,7 +282,7 @@ export function registerOmpConnected(pi: ExtensionAPI): void {
 							HOST_FOLDERS_FEATURE,
 							USAGE_FEATURE,
 							AUTH_FEATURE,
-							...(transfer ? [TRANSFER_FEATURE] : []),
+							...transferFeatures({ send: transfer !== undefined, receive: dest !== undefined }),
 							...(terminal ? [TERMINAL_FEATURE, TERMINAL_SPLIT_FEATURE] : []),
 							...(supportsModelRoles(ownerContext) ? [MODEL_ROLES_FEATURE, AGENT_ROLES_FEATURE] : []),
 						],
@@ -376,6 +379,7 @@ export function registerOmpConnected(pi: ExtensionAPI): void {
 		sessionRpc = undefined;
 		transfer?.dispose();
 		transfer = undefined;
+		dest = undefined;
 		logins?.clear();
 		logins = new LoginManager({
 			onAfterSuccessError: (error) => {
@@ -413,18 +417,27 @@ export function registerOmpConnected(pi: ExtensionAPI): void {
 			const service = await FileService.open(process.cwd());
 			files = service;
 			let transferAvailable = false;
+			let destAvailable = false;
 			try {
-				transferAvailable = await isTransferAvailable();
+				const config = loadTransferConfig(undefined, {
+					warn: (message) => pi.logger.warn(`omp-connected: ${message}`),
+				});
+				const loadConfig = () => config;
+				[transferAvailable, destAvailable] = await Promise.all([
+					isTransferAvailable({ loadConfig }),
+					isDestAvailable({ loadConfig }),
+				]);
 			} catch (error) {
 				pi.logger.warn("omp-connected: could not read the transfer config; transfer disabled", {
 					err: error instanceof Error ? error.message : String(error),
 				});
 			}
+			const transferHostId = `${os.userInfo().username}@${os.hostname()}`;
 			if (transferAvailable) {
 				transfer = createTransferRpc({
 					context: () => ownerContext,
 					sessionName: () => pi.getSessionName() ?? undefined,
-					hostId: `${os.userInfo().username}@${os.hostname()}`,
+					hostId: transferHostId,
 					instanceId: () => hub.instanceId,
 					launcherName: ompcSession,
 					shutdown: () => ownerContext?.shutdown(),
@@ -436,6 +449,7 @@ export function registerOmpConnected(pi: ExtensionAPI): void {
 					logger: pi.logger,
 				});
 			}
+			if (destAvailable) dest = createDestService({ hostId: transferHostId, logger: pi.logger });
 			sessionRpc = createSessionRpc({
 				pi,
 				context: () => ownerContext,
@@ -446,6 +460,7 @@ export function registerOmpConnected(pi: ExtensionAPI): void {
 				forkCurrentSession: (params) => hostSessions.forkCurrent(params),
 				compacting: () => compacting,
 				transfer,
+				dest,
 			});
 		} catch (error) {
 			pi.logger.warn("omp-connected: could not resolve the session directory; session controls disabled", {
@@ -526,6 +541,7 @@ export function registerOmpConnected(pi: ExtensionAPI): void {
 		hub.shuttingDown = true;
 		transfer?.dispose();
 		transfer = undefined;
+		dest = undefined;
 		terminal?.close();
 		terminal = undefined;
 		hub.transport?.close();

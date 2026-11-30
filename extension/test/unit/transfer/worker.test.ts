@@ -1,12 +1,14 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import type { Subprocess } from "bun";
 import { createHubClient, createNoopHubClient } from "../../../src/transfer/hub-client.js";
+import { runHelper } from "../../../src/transfer/helper.js";
 import { OperationJournal, type OperationRecord, type TransferState } from "../../../src/transfer/journal.js";
-import { buildHelperArgv, buildRsyncArgv, SSH_FIXED_OPTIONS, SshError } from "../../../src/transfer/ssh.js";
+import { createRelay } from "../../../src/transfer/relay.js";
 import {
 	DEFAULT_TIMING,
 	main,
@@ -22,7 +24,6 @@ import {
 	type WorkerTiming,
 } from "../../../src/transfer/worker.js";
 
-const HELPER_MODULE = resolve(import.meta.dir, "../../../src/transfer/helper.ts");
 const OMPC_LAUNCHER = resolve(import.meta.dir, "../../../bin/ompc");
 const BUN = process.execPath;
 const SESSION_ID = "11111111-aaaa-bbbb-cccc-222222222222";
@@ -45,7 +46,7 @@ const FAST: Partial<WorkerTiming> = {
 	stopAckTimeoutMs: 4000,
 	pidExitTimeoutMs: 4000,
 	helperBackoffMs: 10,
-	rsyncBackoffMs: 10,
+	putBackoffMs: 10,
 	recoveryPollMs: 40,
 	recoveryWaitMs: 8000,
 	helperTimeoutMs: 40_000,
@@ -54,7 +55,6 @@ const FAST: Partial<WorkerTiming> = {
 // ---------------------------------------------------------------------------
 // Fake executables. The omp stub keeps its state under $HOME/.fake-omp so the
 // source and the destination (a different HOME) never share anything.
-
 const FAKE_OMP = `#!${BUN}
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -164,73 +164,10 @@ appendFileSync(join(home, "spawned.pids"), child.pid + "\\n");
 process.exit(0);
 `;
 
-/** Stands in for ssh: runs the real helper in-process under an isolated destination HOME. */
-const FAKE_SSH = `#!${BUN}
-import { spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-const argv = process.argv.slice(2);
-const log = (entry) => appendFileSync(process.env.FAKE_SSH_LOG, JSON.stringify(entry) + "\\n");
-const faultsFile = process.env.FAKE_FAULTS;
-const faults = faultsFile && existsSync(faultsFile) ? JSON.parse(readFileSync(faultsFile, "utf8")) : {};
-const take = (key, times) => {
-	if (!times) return false;
-	const file = faultsFile + ".counters";
-	const counters = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {};
-	if ((counters[key] ?? 0) >= times) return false;
-	counters[key] = (counters[key] ?? 0) + 1;
-	writeFileSync(file, JSON.stringify(counters));
-	return true;
-};
-let i = 0;
-while (i < argv.length) {
-	const a = argv[i];
-	if (a === "--") { i++; break; }
-	if (a === "-o" || a === "-p" || a === "-i" || a === "-l") { i += 2; continue; }
-	if (a.startsWith("-")) { console.error("fake-ssh: unexpected option " + a); process.exit(250); }
-	break;
-}
-const remote = argv.slice(i + 1);
-log({ ssh: argv, remote });
-if (faults.sshDown) process.exit(255);
-const dstHome = process.env.FAKE_DST_HOME;
-const env = { ...process.env, HOME: dstHome, PATH: join(dstHome, "bin") + ":" + process.env.PATH, OMP_BIN: join(dstHome, "bin", "omp") };
-delete env.XDG_STATE_HOME;
-delete env.XDG_CONFIG_HOME;
-if (remote[0] === "rsync") {
-	if (take("rsyncDrop", faults.rsyncDrop)) process.exit(255);
-	if (faults.rsyncDelayMs) await new Promise((resolve) => setTimeout(resolve, faults.rsyncDelayMs));
-	process.exit(spawnSync(remote[0], remote.slice(1), { stdio: "inherit", env }).status ?? 255);
-}
-const request = JSON.parse(readFileSync(0, "utf8"));
-const { plan: _plan, ...loggable } = request;
-const source = process.env.FAKE_SRC_SESSION_FILE;
-log({ helper: request.op, request: loggable, srcDeparted: Boolean(source && readFileSync(source, "utf8").includes('"departed"')) });
-if (faults.sshDrop && faults.sshDrop.op === request.op && take("sshDrop", faults.sshDrop.times)) process.exit(255);
-if (faults.busy && faults.busy.op === request.op && take("busy", faults.busy.times)) {
-	process.stdout.write(JSON.stringify({ ok: false, code: "op-busy", message: "the operation is busy" }) + "\\n");
-	process.exit(0);
-}
-if (faults.override && faults.override[request.op]) {
-	process.stdout.write(JSON.stringify(faults.override[request.op]) + "\\n");
-	process.exit(0);
-}
-const { runHelper } = await import(${JSON.stringify(HELPER_MODULE)});
-const reply = await runHelper(request, {
-	env,
-	home: dstHome,
-	hostname: () => "worker-host",
-	user: () => "user",
-	knownUsers: async () => [],
-	gitDirty: async () => null,
-	log: () => {},
-});
-process.stdout.write(JSON.stringify(reply) + "\\n");
-process.exit(0);
-`;
-
 // ---------------------------------------------------------------------------
-// Fake hub
+// Fake hub. It implements the worker routes the way the real hub will: helper requests go to the real
+// helper (in this process, under an isolated destination HOME) and chunks are written into the
+// operation's stage directory the way `transfer.put` does.
 
 interface FakeCommand {
 	seq: number;
@@ -258,14 +195,24 @@ interface FakeHub {
 	renewals: number;
 	renewalRevoked: boolean;
 	onEvent?: (event: HubEvent) => void;
+	/** Handles `/worker/helper` and `/worker/put`; absent for a hub used only for events and commands. */
+	relay?: (route: "helper" | "put", request: Request, url: URL) => Promise<Response>;
 	addCommand(type: "cancel" | "recover", payload?: Record<string, unknown>): void;
 	rotateToken(): void;
 	stop(): void;
 }
 
 const hubs: FakeHub[] = [];
+/** The hub of the environment `setup()` built for the running test. */
+let envHub: FakeHub | undefined;
 
-function startHub(port = 0): FakeHub {
+/** Inside a test that called `setup()`, the hub is that environment's relay; hub-client unit tests get their own. */
+function startHub(port?: number): FakeHub {
+	if (port === undefined && envHub) return envHub;
+	return createHub(port ?? 0);
+}
+
+function createHub(port = 0): FakeHub {
 	const hub: FakeHub = {
 		url: "",
 		port: 0,
@@ -302,6 +249,7 @@ function startHub(port = 0): FakeHub {
 				return json(200, { token: hub.token, expiresAt: Date.now() + 600_000 });
 			}
 			if (auth !== `Bearer ${hub.token}`) return json(401, { error: "token expired", code: "token-expired" });
+			if (rest === "helper" || rest === "put") return hub.relay ? hub.relay(rest, request, url) : json(404, { error: "no relay" });
 			if (rest === "events") {
 				const event = (await request.json()) as HubEvent;
 				hub.events.push(event);
@@ -338,6 +286,118 @@ function startHub(port = 0): FakeHub {
 	return hub;
 }
 
+interface RelayBackend {
+	dstHome: string;
+	dstJournalDir: string;
+	relayLog: string;
+	faultsFile: string;
+	/** The source journal, to record whether the departure marker existed when a helper op arrived. */
+	sourceSession: string;
+}
+
+function readFaults(file: string): Record<string, any> {
+	return existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {};
+}
+
+/** True for the first `times` calls with this key; counters reset whenever `setFaults` runs. */
+function takeFault(file: string, key: string, times: number | undefined): boolean {
+	if (!times) return false;
+	const counterFile = `${file}.counters`;
+	const counters: Record<string, number> = existsSync(counterFile) ? JSON.parse(readFileSync(counterFile, "utf8")) : {};
+	if ((counters[key] ?? 0) >= times) return false;
+	counters[key] = (counters[key] ?? 0) + 1;
+	writeFileSync(counterFile, JSON.stringify(counters));
+	return true;
+}
+
+const offline = (): Response => Response.json({ error: "no live agent on the destination host", code: "destination-offline" }, { status: 503 });
+
+function relayHandler(backend: RelayBackend): NonNullable<FakeHub["relay"]> {
+	const destEnv: NodeJS.ProcessEnv = {
+		...process.env,
+		HOME: backend.dstHome,
+		PATH: `${join(backend.dstHome, "bin")}:${process.env.PATH}`,
+		OMP_BIN: join(backend.dstHome, "bin", "omp"),
+		FAKE_DST_HOME: backend.dstHome,
+		FAKE_FAULTS: backend.faultsFile,
+	};
+	delete destEnv.XDG_STATE_HOME;
+	delete destEnv.XDG_CONFIG_HOME;
+	const log = (entry: unknown): void => appendFileSync(backend.relayLog, `${JSON.stringify(entry)}\n`);
+	const destJournal = new OperationJournal(backend.dstJournalDir);
+
+	async function helper(request: Request): Promise<Response> {
+		const faults = readFaults(backend.faultsFile);
+		const { request: helperRequest } = (await request.json()) as { request: { op: string; [key: string]: unknown } };
+		const { plan: _plan, ...loggable } = helperRequest;
+		const departed = existsSync(backend.sourceSession) && readFileSync(backend.sourceSession, "utf8").includes('"departed"');
+		log({ helper: helperRequest.op, request: loggable, srcDeparted: departed });
+		if (faults.sshDown) return offline();
+		if (faults.sshDrop?.op === helperRequest.op && takeFault(backend.faultsFile, "sshDrop", faults.sshDrop.times)) return offline();
+		if (faults.busy?.op === helperRequest.op && takeFault(backend.faultsFile, "busy", faults.busy.times)) {
+			return Response.json({ reply: { ok: false, code: "op-busy", message: "the operation is busy" } });
+		}
+		if (faults.override?.[helperRequest.op] !== undefined) return Response.json({ reply: faults.override[helperRequest.op] });
+		const reply = await runHelper(helperRequest, {
+			env: destEnv,
+			home: backend.dstHome,
+			hostname: () => "worker-host",
+			user: () => "user",
+			knownUsers: async () => [],
+			gitDirty: async () => null,
+			log: () => {},
+		});
+		return Response.json({ reply });
+	}
+
+	/** Writes one chunk into `<journalDir>/<op>/stage/<stagePath>` like `transfer.put`: temp file, rename on the final chunk. */
+	async function put(request: Request, url: URL): Promise<Response> {
+		const faults = readFaults(backend.faultsFile);
+		const operationId = /\/transfers\/([^/]+)\/worker\/put$/.exec(url.pathname)?.[1] ?? "";
+		const stagePath = url.searchParams.get("stagePath") ?? "";
+		const offset = Number(url.searchParams.get("offset"));
+		const final = url.searchParams.get("final") === "1";
+		const sha256 = url.searchParams.get("sha256") ?? undefined;
+		const modeParam = url.searchParams.get("mode");
+		const mode = modeParam === null ? undefined : Number(modeParam);
+		const bytes = new Uint8Array(await request.arrayBuffer());
+		log({ put: { stagePath, offset, final, bytes: bytes.length } });
+		if (faults.sshDown) return offline();
+		if (takeFault(backend.faultsFile, "putDrop", faults.putDrop)) return offline();
+		if (faults.putDelayMs) {
+			await Bun.sleep(faults.putDelayMs);
+			// The worker gave up on this request; do not write after it.
+			if (request.signal.aborted) return new Response(null, { status: 499 });
+		}
+		// biome-ignore lint/suspicious/noControlCharactersInRegex: rejecting control characters is the point
+		if (!/^(archive|project)\/[^/]/.test(stagePath) || stagePath.split("/").includes("..") || /[\x00-\x1f]/.test(stagePath)) {
+			return Response.json({ error: "bad stage path", code: "invalid-path" }, { status: 400 });
+		}
+		const record = await destJournal.load(operationId);
+		if (!record) return Response.json({ error: "unknown operation", code: "operation-not-found" }, { status: 404 });
+		if (record.state !== "prepared" && record.state !== "staged") return Response.json({ error: `operation is ${record.state}`, code: "bad-state" }, { status: 409 });
+		const file = join(backend.dstJournalDir, operationId, "stage", stagePath);
+		const temp = `${file}.part`;
+		await mkdir(dirname(file), { recursive: true, mode: 0o700 });
+		const handle = await open(temp, offset === 0 ? "w" : "r+");
+		try {
+			await handle.write(bytes, 0, bytes.length, offset);
+		} finally {
+			await handle.close();
+		}
+		if (mode !== undefined) await chmod(temp, (mode & 0o777) | 0o600);
+		if (final) {
+			if (sha256 !== undefined && createHash("sha256").update(await readFile(temp)).digest("hex") !== sha256) {
+				return Response.json({ error: "sha256 mismatch", code: "sha-mismatch" }, { status: 422 });
+			}
+			await rename(temp, file);
+		}
+		return Response.json({ ok: true, size: (await stat(final ? file : temp)).size });
+	}
+
+	return (route, request, url) => (route === "helper" ? helper(request) : put(request, url));
+}
+
 // ---------------------------------------------------------------------------
 // Test environment
 
@@ -347,7 +407,8 @@ interface Env {
 	dstHome: string;
 	journalDir: string;
 	dstJournalDir: string;
-	sshLog: string;
+	relayLog: string;
+	hub: FakeHub;
 	faultsFile: string;
 	sessionFile: string;
 	project: string;
@@ -375,15 +436,14 @@ async function setup(options: { projectName?: string; title?: string } = {}): Pr
 	const projectName = options.projectName ?? "proj";
 	const project = join(srcHome, "work", projectName);
 	const sessionFile = join(srcHome, ".fake-omp", "store", `${SESSION_ID}.jsonl`);
-	const sshLog = join(root, "ssh-log.jsonl");
+	const relayLog = join(root, "relay-log.jsonl");
 	const faultsFile = join(root, "faults.json");
 
 	await script(join(srcHome, "bin", "omp"), FAKE_OMP);
 	await script(join(dstHome, "bin", "omp"), FAKE_OMP);
 	await script(join(dstHome, "bin", "ompc"), FAKE_OMPC);
-	await script(join(root, "fake-ssh"), FAKE_SSH);
 	await writeFile(faultsFile, "{}");
-	await writeFile(sshLog, "");
+	await writeFile(relayLog, "");
 
 	await mkdir(join(project, "sub"), { recursive: true });
 	await writeFile(join(project, "a.txt"), "alpha from source\n");
@@ -395,53 +455,42 @@ async function setup(options: { projectName?: string; title?: string } = {}): Pr
 	await writeFile(join(srcHome, ".fake-omp", "sessions", SESSION_ID), sessionFile);
 	await mkdir(join(dstHome, ".fake-omp"), { recursive: true });
 
-	await mkdir(join(srcHome, ".config", "omp-connected"), { recursive: true });
-	await writeFile(
-		join(srcHome, ".config", "omp-connected", "transfer.json"),
-		JSON.stringify({
-			enabled: true,
-			destinations: {
-				"worker-host": {
-					hostId: "user@worker-host",
-					ssh: { target: "user@worker-host" },
-					helperPath: ".local/bin/ompc-transfer-helper",
-					allowedRoots: ["~"],
-				},
-			},
-		}),
-	);
-
 	const env: NodeJS.ProcessEnv = {
 		...process.env,
 		HOME: srcHome,
 		OMP_BIN: join(srcHome, "bin", "omp"),
-		OMPC_TRANSFER_SSH: join(root, "fake-ssh"),
 		FAKE_DST_HOME: dstHome,
-		FAKE_SSH_LOG: sshLog,
 		FAKE_FAULTS: faultsFile,
-		FAKE_SRC_SESSION_FILE: sessionFile,
 	};
 	delete env.XDG_STATE_HOME;
 	delete env.XDG_CONFIG_HOME;
+
+	const dstJournalDir = join(dstHome, ".local", "state", "omp-connected", "transfers");
+	const hub = createHub();
+	envHub = hub;
+	hub.relay = relayHandler({ dstHome, dstJournalDir, relayLog, faultsFile, sourceSession: sessionFile });
 
 	return {
 		root,
 		srcHome,
 		dstHome,
 		journalDir: join(srcHome, ".local", "state", "omp-connected", "transfers"),
-		dstJournalDir: join(dstHome, ".local", "state", "omp-connected", "transfers"),
-		sshLog,
+		dstJournalDir,
+		relayLog,
 		faultsFile,
 		sessionFile,
 		project,
 		destProject: join(dstHome, "work", projectName),
 		title: options.title ?? "My chat",
+		hub,
 		env,
 		ctx: (extra = {}) => ({ env, home: srcHome, timing: FAST, awaitRecovery: false, ...extra }),
 	};
 }
 
 afterEach(async () => {
+	envHub = undefined;
+	for (const server of relayServers.splice(0)) server.stop(true);
 	for (const hub of hubs.splice(0)) hub.stop();
 	for (const proc of processes.splice(0)) {
 		try {
@@ -493,40 +542,58 @@ interface CommitOptions {
 
 async function commit(env: Env, planned: PlanResult, options: CommitOptions = {}): Promise<string> {
 	const operationId = `op-${process.pid}-${++opCounter}`;
+	const hub = options.hub ?? env.hub;
 	const dir = join(env.journalDir, operationId);
 	await mkdir(dir, { recursive: true, mode: 0o700 });
 	await writeFile(
 		join(dir, "request.json"),
 		JSON.stringify({
 			operationId,
-			...(options.hub && { hubUrl: options.hub.url, token: options.hub.token, renewalSecret: options.hub.renewalSecret }),
+			hubUrl: hub.url,
+			token: hub.token,
+			renewalSecret: hub.renewalSecret,
 			planId: planned.planId,
 			planDigest: options.digest ?? planned.digest,
 			projectMode: options.mode ?? planned.preflight.projectMode,
 			acceptIncomplete: options.acceptIncomplete ?? false,
-			destination: "worker-host",
+			destination: "user@worker-host",
 			session: facts(env, options.pid),
 		}),
 	);
 	return operationId;
 }
 
-async function planFor(env: Env, extra: { projectMode?: "create" | "session-only" | "update"; pid?: number } = {}): Promise<PlanResult> {
+/** The short-lived plan credential the hub would issue. */
+function relayCredential(env: Env): { hubUrl: string; id: string; token: string } {
+	return { hubUrl: env.hub.url, id: "plan-relay", token: env.hub.token };
+}
+
+async function planFor(
+	env: Env,
+	extra: { projectMode?: "create" | "session-only" | "update"; pid?: number; destinationPath?: string } = {},
+): Promise<PlanResult> {
 	return plan(
-		{ destination: "worker-host", ...(extra.projectMode && { projectMode: extra.projectMode }), session: facts(env, extra.pid) },
+		{
+			destination: "user@worker-host",
+			...(extra.projectMode && { projectMode: extra.projectMode }),
+			...(extra.destinationPath !== undefined && { destinationPath: extra.destinationPath }),
+			planCredential: relayCredential(env),
+			session: facts(env, extra.pid),
+		},
 		env.ctx(),
 	);
 }
 
-function sshLogEntries(env: Env): Record<string, any>[] {
-	return readFileSync(env.sshLog, "utf8")
+function relayLogEntries(env: Env): Record<string, any>[] {
+	return readFileSync(env.relayLog, "utf8")
 		.split("\n")
 		.filter(Boolean)
 		.map((line) => JSON.parse(line));
 }
 
-const helperOps = (env: Env): string[] => sshLogEntries(env).flatMap((entry) => (entry.helper ? [entry.helper as string] : []));
-const rsyncCalls = (env: Env): Record<string, any>[] => sshLogEntries(env).filter((entry) => entry.remote?.[0] === "rsync");
+const helperOps = (env: Env): string[] => relayLogEntries(env).flatMap((entry) => (entry.helper ? [entry.helper as string] : []));
+/** Every `transfer.put` chunk the destination received, in order. */
+const putCalls = (env: Env): Record<string, any>[] => relayLogEntries(env).filter((entry) => entry.put);
 const reservationFile = (home: string): string => join(home, ".fake-omp", "reservations", `${SESSION_ID}.json`);
 
 async function sourceRecord(env: Env, operationId: string): Promise<OperationRecord> {
@@ -567,100 +634,165 @@ async function startOwner(env: Env): Promise<Subprocess> {
 }
 
 // ---------------------------------------------------------------------------
-// argv construction
+// relay: chunked uploads and helper calls against a recording server
 
-describe("ssh and rsync argv", () => {
-	const ssh = { target: "user@worker-host" };
-	const helper = ".local/bin/ompc-transfer-helper";
+interface PutRecord {
+	stagePath: string;
+	offset: number;
+	final: boolean;
+	sha256?: string;
+	mode?: number;
+	bytes: number;
+}
 
-	test("helper call uses the fixed options and the validated helper path as the only remote command", () => {
-		expect(buildHelperArgv({ ssh, helperPath: helper }, {})).toEqual(["ssh", ...SSH_FIXED_OPTIONS, "--", "user@worker-host", helper]);
-		expect(SSH_FIXED_OPTIONS).toEqual([
-			"-o",
-			"BatchMode=yes",
-			"-o",
-			"StrictHostKeyChecking=yes",
-			"-o",
-			"ForwardAgent=no",
-			"-o",
-			"ClearAllForwardings=yes",
+const relayServers: { stop(force?: boolean): unknown }[] = [];
+
+function startRelayServer(
+	behaviour: { put?: (record: PutRecord, count: number) => Response | undefined; helper?: (body: unknown) => Response } = {},
+	token = "relay-token",
+) {
+	const puts: PutRecord[] = [];
+	const server = Bun.serve({
+		port: 0,
+		hostname: "127.0.0.1",
+		async fetch(request) {
+			const url = new URL(request.url);
+			if (request.headers.get("authorization") !== "Bearer relay-token") return Response.json({ error: "rejected", code: "token-invalid" }, { status: 401 });
+			if (url.pathname.endsWith("/worker/put")) {
+				const body = new Uint8Array(await request.arrayBuffer());
+				const record: PutRecord = {
+					stagePath: url.searchParams.get("stagePath") ?? "",
+					offset: Number(url.searchParams.get("offset")),
+					final: url.searchParams.get("final") === "1",
+					...(url.searchParams.get("sha256") !== null && { sha256: url.searchParams.get("sha256") as string }),
+					bytes: body.length,
+					...(url.searchParams.get("mode") !== null && { mode: Number(url.searchParams.get("mode")) }),
+				};
+				puts.push(record);
+				return behaviour.put?.(record, puts.length) ?? Response.json({ ok: true, size: record.offset + record.bytes });
+			}
+			if (url.pathname.endsWith("/worker/helper")) {
+				return behaviour.helper ? behaviour.helper(await request.json()) : Response.json({ reply: { ok: true } });
+			}
+			return Response.json({ error: "not found" }, { status: 404 });
+		},
+	});
+	relayServers.push(server);
+	const client = createHubClient({ hubUrl: `http://127.0.0.1:${server.port}`, operationId: "op-relay", token, retries: 0, backoffMs: 1 });
+	return { puts, relay: createRelay(client, { sleep: async () => undefined }) };
+}
+
+async function tempFile(bytes: Uint8Array): Promise<string> {
+	const dir = await mkdtemp(join(tmpdir(), "ompc-relay-"));
+	roots.push(dir);
+	const file = join(dir, "payload");
+	await writeFile(file, bytes);
+	return file;
+}
+
+const sha256Of = (bytes: Uint8Array): string => new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
+
+describe("relay", () => {
+	const payload = Uint8Array.from({ length: 600 * 1024 }, (_, index) => (index * 31 + 7) % 251);
+
+	test("a file is sent in 256 KiB chunks with the sha256 on the final chunk only", async () => {
+		const { puts, relay } = startRelayServer();
+		const file = await tempFile(payload);
+		const result = await relay.putFile({ file, stagePath: "archive/session.tar" });
+		expect(result).toMatchObject({ bytes: payload.length, sha256: sha256Of(payload), attempts: 1 });
+		expect(puts.map((put) => [put.offset, put.bytes, put.final])).toEqual([
+			[0, 262144, false],
+			[262144, 262144, false],
+			[524288, 90112, true],
 		]);
+		expect(puts.every((put) => put.stagePath === "archive/session.tar")).toBe(true);
+		expect(puts.filter((put) => put.sha256 !== undefined)).toEqual([puts[2] as PutRecord]);
+		expect(puts[2]?.sha256).toBe(sha256Of(payload));
 	});
 
-	test("-p and -i appear only when configured, and OMPC_TRANSFER_SSH replaces the executable", () => {
-		const bare = buildHelperArgv({ ssh, helperPath: helper }, {});
-		expect(bare).not.toContain("-p");
-		expect(bare).not.toContain("-i");
-		const full = buildHelperArgv(
-			{ ssh: { target: "user@worker-host", port: 2222, identityFile: "/home/user/.ssh/id_test" }, helperPath: helper },
-			{ OMPC_TRANSFER_SSH: "/opt/fake/ssh" },
-		);
-		expect(full[0]).toBe("/opt/fake/ssh");
-		expect(full.slice(full.indexOf("-p"), full.indexOf("-p") + 2)).toEqual(["-p", "2222"]);
-		expect(full.slice(full.indexOf("-i"), full.indexOf("-i") + 2)).toEqual(["-i", "/home/user/.ssh/id_test"]);
+	test("an empty file is one final empty chunk", async () => {
+		const { puts, relay } = startRelayServer();
+		await relay.putFile({ file: await tempFile(new Uint8Array()), stagePath: "project/empty" });
+		expect(puts).toEqual([{ stagePath: "project/empty", offset: 0, final: true, sha256: sha256Of(new Uint8Array()), bytes: 0 }]);
 	});
 
-	test("no forbidden ssh option is ever produced", () => {
-		const rsync = buildRsyncArgv({ ssh: { target: "user@worker-host", port: 22 }, src: "/tmp/src", filesFrom: "/tmp/list", dest: "/tmp/dest" });
-		// rsync's own flags (-t keeps times) are not ssh options; only the ssh command line is checked.
-		const sshTokens = [
-			...buildHelperArgv({ ssh: { target: "user@worker-host", port: 22, identityFile: "/home/user/.ssh/id" }, helperPath: helper }, {}),
-			...(rsync[rsync.indexOf("-e") + 1] as string).split(" "),
-		];
-		const text = sshTokens.join("\n");
-		for (const forbidden of ["StrictHostKeyChecking=no", "StrictHostKeyChecking=accept-new", "UserKnownHostsFile", "ForwardAgent=yes", "ProxyCommand", "LocalCommand", "BatchMode=no"]) {
-			expect(text).not.toContain(forbidden);
-		}
-		for (const forbidden of ["-A", "-t", "-tt", "-T", "-X", "-Y", "-g", "-F"]) expect(sshTokens).not.toContain(forbidden);
-		expect(rsync.some((arg) => arg.startsWith("--delete"))).toBe(false);
+	test("the file mode is sent as masked permission bits on every chunk", async () => {
+		const { puts, relay } = startRelayServer();
+		await relay.putFile({ file: await tempFile(payload), stagePath: "project/run.sh", mode: 0o100755 });
+		expect(puts.map((put) => put.mode)).toEqual([493, 493, 493]);
+		const plain = startRelayServer();
+		await plain.relay.putFile({ file: await tempFile(new Uint8Array([1])), stagePath: "archive/session.tar" });
+		expect(plain.puts[0]?.mode).toBeUndefined();
 	});
 
-	test("hostile configuration values are rejected before anything is spawned", () => {
-		const build = (override: Record<string, unknown>, helperPath = helper) =>
-			buildHelperArgv({ ssh: { ...ssh, ...override } as never, helperPath }, {});
-		expect(() => build({ target: "-oProxyCommand=touch /tmp/pwn" })).toThrow(SshError);
-		expect(() => build({ target: "host;touch pwn" })).toThrow(SshError);
-		expect(() => build({ target: "user@host name" })).toThrow(SshError);
-		expect(() => build({ port: 0 })).toThrow(SshError);
-		expect(() => build({ port: 70000 })).toThrow(SshError);
-		expect(() => build({ port: "22; id" })).toThrow(SshError);
-		expect(() => build({ identityFile: "relative/key" })).toThrow(SshError);
-		expect(() => build({ identityFile: "/home/user/key\nProxyCommand=x" })).toThrow(SshError);
-		expect(() => build({}, "helper; touch pwn")).toThrow(SshError);
-		expect(() => build({}, "../escape")).toThrow(SshError);
-		expect(() => build({}, "-oProxyCommand=x")).toThrow(SshError);
-		expect(() => build({}, "")).toThrow(SshError);
-	});
-
-	test("rsync argv: files-from, no delete, no owner or group, user paths only after the separator", () => {
-		const userPath = "/home/user/my proj; touch pwn";
-		const argv = buildRsyncArgv({
-			ssh: { target: "user@worker-host", port: 2222, identityFile: "/home/user/.ssh/id" },
-			src: userPath,
-			filesFrom: "/home/user/.local/state/list",
-			dest: "/home/dst user/stage",
-			env: { OMPC_TRANSFER_SSH: "/opt/fake/ssh" },
+	test("a retry restarts the file at offset 0", async () => {
+		const { puts, relay } = startRelayServer({
+			put: (_record, count) => (count === 2 ? Response.json({ error: "gone", code: "destination-offline" }, { status: 503 }) : undefined),
 		});
-		expect(argv[0]).toBe("rsync");
-		expect(argv).toContain("--from0");
-		expect(argv).toContain("--files-from=/home/user/.local/state/list");
-		expect(argv).toContain("--no-owner");
-		expect(argv).toContain("--no-group");
-		expect(argv).toContain("-s");
-		expect(argv.some((arg) => arg.startsWith("--delete"))).toBe(false);
-		const separator = argv.indexOf("--");
-		expect(argv.slice(separator + 1)).toEqual([`${userPath}/`, "user@worker-host:/home/dst user/stage/"]);
-		expect(argv.slice(0, separator).join(" ")).not.toContain("my proj");
-		const shell = argv[argv.indexOf("-e") + 1] as string;
-		expect(shell.startsWith("/opt/fake/ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ForwardAgent=no -o ClearAllForwardings=yes -p 2222 -i /home/user/.ssh/id")).toBe(true);
-		expect(shell).not.toContain("user@worker-host");
+		const result = await relay.putFile({ file: await tempFile(payload), stagePath: "archive/session.tar", retries: 2 });
+		expect(result.attempts).toBe(2);
+		expect(puts.map((put) => put.offset)).toEqual([0, 262144, 0, 262144, 524288]);
 	});
 
-	test("rsync refuses relative or multi-line destinations", () => {
-		const base = { ssh, src: "/tmp/src", filesFrom: "/tmp/list" };
-		expect(() => buildRsyncArgv({ ...base, dest: "relative/dir" })).toThrow(SshError);
-		expect(() => buildRsyncArgv({ ...base, dest: "/tmp/a\n/etc" })).toThrow(SshError);
-		expect(() => buildRsyncArgv({ ...base, dest: "/tmp/a", src: "relative" })).toThrow(SshError);
+	test("retries run out with a retryable offline error", async () => {
+		const { puts, relay } = startRelayServer({ put: () => Response.json({ error: "gone" }, { status: 503 }) });
+		await expect(relay.putFile({ file: await tempFile(payload), stagePath: "x", retries: 1 })).rejects.toMatchObject({ code: "offline", retryable: true });
+		expect(puts).toHaveLength(2);
+	});
+
+	test("a refusal is not retried and keeps the remote code", async () => {
+		const { puts, relay } = startRelayServer({ put: () => Response.json({ error: "wrong state", code: "bad-state" }, { status: 409 }) });
+		await expect(relay.putFile({ file: await tempFile(payload), stagePath: "x", retries: 3 })).rejects.toMatchObject({ code: "rejected", retryable: false, remoteCode: "bad-state" });
+		expect(puts).toHaveLength(1);
+	});
+
+	test("a file that no longer matches its planned hash is never finalised", async () => {
+		const { puts, relay } = startRelayServer();
+		const small = new TextEncoder().encode("changed content");
+		await expect(relay.putFile({ file: await tempFile(small), stagePath: "project/a.txt", expectedSha256: "0".repeat(64) })).rejects.toMatchObject({ code: "changed" });
+		expect(puts.some((put) => put.final)).toBe(false);
+	});
+
+	test("an aborted upload stops", async () => {
+		const { puts, relay } = startRelayServer();
+		const controller = new AbortController();
+		controller.abort();
+		await expect(relay.putFile({ file: await tempFile(payload), stagePath: "x", signal: controller.signal })).rejects.toMatchObject({ code: "aborted" });
+		expect(puts).toHaveLength(0);
+	});
+
+	test("rejected credentials are not retried", async () => {
+		const { puts, relay } = startRelayServer({}, "someone-elses-token");
+		await expect(relay.putFile({ file: await tempFile(payload), stagePath: "x" })).rejects.toMatchObject({ code: "unauthorised", retryable: false });
+		expect(puts).toHaveLength(0);
+	});
+
+	test("helper calls carry the protocol version and return the helper's reply, including failures", async () => {
+		const seen: unknown[] = [];
+		const { relay } = startRelayServer({
+			helper: (body) => {
+				seen.push(body);
+				const op = (body as { request: { op: string } }).request.op;
+				return Response.json({ reply: op === "fail" ? { ok: false, code: "nope", message: "refused" } : { ok: true, value: 1 } });
+			},
+		});
+		expect(await relay.callHelper({ op: "hello" })).toEqual({ ok: true, value: 1 });
+		expect(await relay.callHelper({ op: "fail" })).toEqual({ ok: false, code: "nope", message: "refused" });
+		expect(seen[0]).toEqual({ request: { op: "hello", protocol: 1 } });
+	});
+
+	test("helper calls map hub failures and malformed answers", async () => {
+		let answer: () => Response = () => Response.json({ error: "no agent", code: "destination-offline" }, { status: 503 });
+		const { relay } = startRelayServer({ helper: () => answer() });
+		await expect(relay.callHelper({ op: "hello" })).rejects.toMatchObject({ code: "offline", retryable: true });
+		answer = () => Response.json({ error: "slow" }, { status: 504 });
+		await expect(relay.callHelper({ op: "hello" })).rejects.toMatchObject({ code: "timeout", retryable: true });
+		answer = () => Response.json({ error: "wrong host", code: "destination-mismatch" }, { status: 403 });
+		await expect(relay.callHelper({ op: "hello" })).rejects.toMatchObject({ code: "rejected", retryable: false, remoteCode: "destination-mismatch" });
+		answer = () => Response.json({ nothing: true });
+		await expect(relay.callHelper({ op: "hello" })).rejects.toMatchObject({ code: "bad-reply" });
+		answer = () => Response.json({ reply: { ok: "maybe" } });
+		await expect(relay.callHelper({ op: "hello" })).rejects.toMatchObject({ code: "bad-reply" });
 	});
 });
 
@@ -810,7 +942,7 @@ describe("plan", () => {
 		const env = await setup();
 		await setFaults(env, {
 			override: {
-				hello: { ok: true, home: "relative/home", hostId: "user@worker-host", ompBin: null, ompVersion: null, ompc: null, rsync: true, freeBytes: null, transferProtocol: 1 },
+				hello: { ok: true, home: "relative/home", hostId: "user@worker-host", ompBin: null, ompVersion: null, ompc: null, freeBytes: null, transferProtocol: 1 },
 			},
 		});
 		await expect(planFor(env)).rejects.toMatchObject({ code: "bad-reply" });
@@ -823,17 +955,32 @@ describe("plan", () => {
 	test("the plan command prints one JSON object", async () => {
 		const env = await setup();
 		const requestFile = join(env.root, "plan-request.json");
-		await writeFile(requestFile, JSON.stringify({ destination: "worker-host", session: facts(env) }));
+		await writeFile(requestFile, JSON.stringify({ destination: "user@worker-host", planCredential: relayCredential(env), session: facts(env) }));
 		let stdout = "";
 		const code = await main(["plan", "--request", requestFile, "--json"], env.ctx(), { out: (text) => void (stdout += text), err: () => undefined });
 		expect(code).toBe(0);
 		const parsed = JSON.parse(stdout);
-		expect(Object.keys(parsed).sort()).toEqual(["digest", "plan", "planId", "preflight"]);
+		expect(Object.keys(parsed).sort()).toEqual(["destinationHome", "destinationPath", "digest", "plan", "planId", "preflight"]);
+		expect(parsed.destinationPath).toBe(env.destProject);
+		expect(parsed.destinationHome).toBe(env.dstHome);
 		let failure = "";
-		const failed = await main(["plan", "--request", requestFile, "--json"], { ...env.ctx(), configPath: join(env.root, "missing.json") }, { out: (text) => void (failure += text), err: () => undefined });
+		await writeFile(requestFile, JSON.stringify({ destination: "user@worker-host", session: facts(env) }));
+		const failed = await main(["plan", "--request", requestFile, "--json"], env.ctx(), { out: (text) => void (failure += text), err: () => undefined });
 		expect(failed).toBe(1);
-		expect(JSON.parse(failure)).toMatchObject({ ok: false, code: "disabled" });
+		expect(JSON.parse(failure)).toMatchObject({ ok: false, code: "invalid-request" });
 	});
+
+	test("a custom destination path is honoured and checked by the destination policy", async () => {
+		const env = await setup();
+		const custom = join(env.dstHome, "elsewhere", "copy");
+		const planned = await planFor(env, { destinationPath: custom });
+		expect(planned.destinationPath).toBe(custom);
+		expect(planned.preflight.destinationProject).toBe(custom);
+		expect(planned.preflight.blockers).toEqual([]);
+		const homeRelative = await planFor(env, { destinationPath: "~/other/copy" });
+		expect(homeRelative.destinationPath).toBe(join(env.dstHome, "other", "copy"));
+		await expect(planFor(env, { destinationPath: "/etc/not-allowed" })).rejects.toMatchObject({ code: "path-policy" });
+	}, 90_000);
 });
 
 // ---------------------------------------------------------------------------
@@ -861,7 +1008,7 @@ describe("run", () => {
 		expect(source).toContain('"departed"');
 		expect(source).toContain(operationId);
 
-		const launch = sshLogEntries(env).find((entry) => entry.helper === "launch");
+		const launch = relayLogEntries(env).find((entry) => entry.helper === "launch");
 		expect(launch?.srcDeparted).toBe(true);
 		expect(launch?.request.name).toBe("chat");
 		expect(launch?.request.cwd).toBe(env.destProject);
@@ -884,7 +1031,7 @@ describe("run", () => {
 		expect((await readdir(env.destProject)).sort()).toEqual(["keep.txt"]);
 		expect(readFileSync(join(env.destProject, "keep.txt"), "utf8")).toBe("keep me\n");
 		expect(existsSync(join(env.dstHome, ".fake-omp", "store", `${SESSION_ID}.jsonl`))).toBe(true);
-		expect(rsyncCalls(env)).toHaveLength(1);
+		expect(putCalls(env).map((entry) => entry.put.stagePath)).toEqual(["archive/session.tar"]);
 	}, 90_000);
 
 	test("update applies the planned entries and retains destination-only files", async () => {
@@ -892,6 +1039,7 @@ describe("run", () => {
 		await mkdir(env.destProject, { recursive: true });
 		await writeFile(join(env.destProject, "a.txt"), "alpha from destination\n");
 		await writeFile(join(env.destProject, "extra.txt"), "only here\n");
+		await writeFile(join(env.destProject, ".hidden"), "hidden\n");
 		const planned = await planFor(env, { projectMode: "update" });
 		const operationId = await commit(env, planned);
 		expect((await run(operationId, env.ctx())).state).toBe("completed");
@@ -899,22 +1047,32 @@ describe("run", () => {
 		expect(readFileSync(join(env.destProject, "sub", "b.txt"), "utf8")).toBe("bravo\n");
 		expect(readFileSync(join(env.destProject, "extra.txt"), "utf8")).toBe("only here\n");
 		expect(existsSync(join(env.dstJournalDir, operationId, "undo"))).toBe(true);
-		expect(rsyncCalls(env).length).toBeGreaterThanOrEqual(2);
+		const projectPuts = putCalls(env).map((entry) => entry.put.stagePath as string).filter((stagePath) => stagePath.startsWith("project/"));
+		// The unchanged .hidden is not sent.
+		expect(projectPuts.sort()).toEqual(["project/a.txt", "project/sub/b.txt"]);
 	}, 90_000);
 
-	test("a project path with shell metacharacters never reaches argv", async () => {
+	test("file permission bits travel with each file", async () => {
+		const env = await setup();
+		await chmod(join(env.project, "sub", "b.txt"), 0o755);
+		const operationId = await commit(env, await planFor(env));
+		expect((await run(operationId, env.ctx())).state).toBe("completed");
+		expect((await stat(join(env.destProject, "sub", "b.txt"))).mode & 0o777).toBe(0o755);
+		expect((await stat(join(env.destProject, "a.txt"))).mode & 0o777).toBe((await stat(join(env.project, "a.txt"))).mode & 0o777);
+	}, 90_000);
+
+	test("a project path with shell metacharacters and a hostile title transfers as plain data", async () => {
 		const env = await setup({ projectName: 'my proj; touch pwn $(id)', title: 'x"; echo hi #' });
 		const planned = await planFor(env);
 		const operationId = await commit(env, planned);
 		expect((await run(operationId, env.ctx())).state).toBe("completed");
 		expect(existsSync(join(env.destProject, "a.txt"))).toBe(true);
 		expect(existsSync(join(env.destProject, "..", "pwn"))).toBe(false);
-		const argv = JSON.stringify(sshLogEntries(env).flatMap((entry) => [entry.ssh, entry.remote]));
-		expect(argv).not.toContain("my proj");
-		expect(argv).not.toContain("touch pwn");
-		expect(argv).not.toContain("echo hi");
-		expect(argv).not.toContain(env.srcHome);
-		expect(argv).not.toContain(env.dstHome);
+		// Uploads are addressed relative to the stage directory; no absolute path of either host goes into a put.
+		for (const entry of putCalls(env)) {
+			expect(entry.put.stagePath).not.toContain("my proj");
+			expect(entry.put.stagePath.startsWith("/")).toBe(false);
+		}
 	}, 90_000);
 
 	test("a stored plan is bound to its digest, mode and facts", async () => {
@@ -974,7 +1132,7 @@ describe("run", () => {
 		expect(helperOps(env)).not.toContain("publish-project");
 	}, 90_000);
 
-	test("a helper that places staging outside its root aborts before anything is written", async () => {
+	test("a helper that places staging outside the upload layout fails the transfer step before any upload", async () => {
 		const env = await setup();
 		const planned = await planFor(env);
 		const operationId = await commit(env, planned);
@@ -982,10 +1140,10 @@ describe("run", () => {
 			override: { "stage-dir": { ok: true, stagingRoot: "/tmp/stage", archivePath: "/etc/passwd", projectStaging: "/tmp/stage/project", undoDir: "/tmp/undo" } },
 		});
 		const outcome = await run(operationId, env.ctx());
-		expect(outcome.state).toBe("rolled-back");
+		expect(outcome.state).toBe("source-stopped");
 		expect(outcome.error?.code).toBe("bad-reply");
-		expect(rsyncCalls(env)).toHaveLength(0);
-		expect(existsSync(reservationFile(env.srcHome))).toBe(false);
+		expect(putCalls(env)).toHaveLength(0);
+		expect(existsSync(reservationFile(env.srcHome))).toBe(true);
 	}, 90_000);
 
 	test("a second worker for the same operation is refused", async () => {
@@ -1095,19 +1253,19 @@ describe("crash and resume", () => {
 		const env = await setup();
 		const planned = await planFor(env);
 		const operationId = await commit(env, planned);
-		await setFaults(env, { rsyncDrop: 1 });
+		await setFaults(env, { putDrop: 1 });
 		expect((await run(operationId, env.ctx())).state).toBe("completed");
-		expect(rsyncCalls(env).length).toBeGreaterThanOrEqual(3);
+		expect(putCalls(env).filter((entry) => entry.put.stagePath === "archive/session.tar")).toHaveLength(2);
 	}, 90_000);
 
 	test("when the copy keeps failing the operation keeps its last confirmed state", async () => {
 		const env = await setup();
 		const planned = await planFor(env);
 		const operationId = await commit(env, planned);
-		await setFaults(env, { rsyncDrop: 99 });
+		await setFaults(env, { putDrop: 99 });
 		const outcome = await run(operationId, env.ctx({ timing: { ...FAST } }));
 		expect(outcome.state).toBe("source-stopped");
-		expect(outcome.error?.code).toBe("rsync-failed");
+		expect(outcome.error?.code).toBe("put-failed");
 		expect(existsSync(reservationFile(env.srcHome))).toBe(true);
 		expect(helperOps(env)).not.toContain("publish-project");
 		await setFaults(env, {});
@@ -1138,13 +1296,13 @@ describe("cancel", () => {
 		const env = await setup();
 		const hub = startHub();
 		hub.onEvent = (event) => {
-			// The cancel must arrive while rsync is in flight, so it is delayed in real time
-			// (the fake ssh holds the copy for 3 s); the worker's own poll timer then picks it up.
+			// The cancel must arrive while an upload is in flight, so it is delayed in real time
+			// (the fake hub holds the first chunk for 3 s); the worker's own poll timer then picks it up.
 			if (event.progress?.phase === "transferring-archive") setTimeout(() => hub.addCommand("cancel"), 500);
 		};
 		const planned = await planFor(env);
 		const operationId = await commit(env, planned, { hub });
-		await setFaults(env, { rsyncDelayMs: 3000 });
+		await setFaults(env, { putDelayMs: 3000 });
 		const outcome = await run(operationId, env.ctx());
 		expect(outcome.state).toBe("source-stopped");
 		expect(outcome.error?.code).toBe("cancelled");
@@ -1221,14 +1379,16 @@ describe("cancel", () => {
 		expect(hub.finished).toBe(true);
 	}, 90_000);
 
-	test("a hub that is down never aborts the transfer", async () => {
+	test("a hub that is unreachable ends the run before anything changed", async () => {
 		const env = await setup();
-		const hub = startHub();
 		const planned = await planFor(env);
-		const operationId = await commit(env, planned, { hub });
-		hub.stop();
-		expect((await run(operationId, env.ctx())).state).toBe("completed");
-		await expectArrived(env);
+		const operationId = await commit(env, planned);
+		env.hub.stop();
+		const outcome = await run(operationId, env.ctx());
+		expect(outcome.state).toBe("rolled-back");
+		expect(outcome.error?.code).toBe("target-unreachable");
+		expect(existsSync(reservationFile(env.srcHome))).toBe(false);
+		expect(existsSync(env.destProject)).toBe(false);
 	}, 90_000);
 });
 
@@ -1427,51 +1587,12 @@ describe("launch failure and recovery", () => {
 // command line
 
 describe("send-to-host command", () => {
-	function io() {
-		const captured = { out: "", err: "" };
-		return {
-			captured,
-			io: { out: (text: string) => void (captured.out += text), err: (text: string) => void (captured.err += text) },
-		};
-	}
-
-	test("sends an inactive session with --yes", async () => {
+	test("ompc forwards send-to-host to the worker, which points to the dashboard", async () => {
 		const env = await setup();
-		const { io: cli, captured } = io();
-		const code = await main(["send-to-host", SESSION_ID, "worker-host", "--yes"], env.ctx(), cli);
-		expect(code).toBe(0);
-		expect(captured.out).toContain(env.destProject);
-		await expectArrived(env);
-	}, 90_000);
-
-	test("refuses a session with a live owner and points to the dashboard", async () => {
-		const env = await setup();
-		await startOwner(env);
-		const { io: cli, captured } = io();
-		const code = await main(["send-to-host", SESSION_ID, "worker-host", "--yes"], env.ctx(), cli);
-		expect(code).toBe(75);
-		expect(captured.err).toContain("dashboard");
+		const result = Bun.spawnSync([OMPC_LAUNCHER, "send-to-host", SESSION_ID, "user@worker-host"], { env: { ...env.env, OMP_HOST_ENV: "/dev/null" } });
+		expect(result.exitCode).toBe(69);
+		expect(new TextDecoder().decode(result.stderr)).toContain("dashboard");
 		expect(helperOps(env)).toEqual([]);
-	}, 90_000);
-
-	test("needs --yes or a terminal, and --accept-incomplete for an incomplete archive", async () => {
-		const env = await setup();
-		const first = io();
-		expect(await main(["send-to-host", SESSION_ID, "worker-host"], env.ctx(), first.io)).toBe(1);
-		expect(first.captured.err).toContain("--yes");
-		await setFaults(env, { pack: { missingBlobs: ["blob-1"] } });
-		const second = io();
-		expect(await main(["send-to-host", SESSION_ID, "worker-host", "--yes"], env.ctx(), second.io)).toBe(1);
-		expect(second.captured.err).toContain("--accept-incomplete");
-		const third = io();
-		expect(await main(["send-to-host", SESSION_ID, "worker-host", "--yes", "--accept-incomplete"], env.ctx(), third.io)).toBe(0);
-	}, 90_000);
-
-	test("ompc dispatches send-to-host to the worker without starting a TUI", async () => {
-		const env = await setup();
-		const result = Bun.spawnSync([OMPC_LAUNCHER, "send-to-host"], { env: { ...env.env, OMP_HOST_ENV: "/dev/null" } });
-		expect(result.exitCode).toBe(64);
-		expect(new TextDecoder().decode(result.stderr)).toContain("send-to-host needs");
 	});
 });
 
@@ -1491,7 +1612,7 @@ async function writeArrival(env: Env, operationId: string, hostId: string): Prom
 
 describe("session ids", () => {
 	test("a session id cannot start with a dash", () => {
-		expect(() => parsePlanRequest({ destination: "worker-host", session: { sessionId: "-oBad", sessionFile: "/x/y.jsonl", cwd: "/x" } })).toThrow(/sessionId/);
+		expect(() => parsePlanRequest({ destination: "user@worker-host", planCredential: { hubUrl: "http://127.0.0.1:1", id: "plan-1", token: "t" }, session: { sessionId: "-oBad", sessionFile: "/x/y.jsonl", cwd: "/x" } })).toThrow(/sessionId/);
 	});
 
 	test("omp is called with -- before the id", async () => {
@@ -1679,7 +1800,7 @@ describe("resume and project-restored", () => {
 	test("resume continues a failed copy from the journal", async () => {
 		const env = await setup();
 		const operationId = await commit(env, await planFor(env));
-		await setFaults(env, { rsyncDrop: 99 });
+		await setFaults(env, { putDrop: 99 });
 		const failed = await run(operationId, env.ctx());
 		expect(failed.state).toBe("source-stopped");
 		await setFaults(env, {});
@@ -1812,7 +1933,7 @@ describe("rollback request", () => {
 		const owner = await startOwner(env);
 		const operationId = await commit(env, await planFor(env, { pid: owner.pid }), { pid: owner.pid });
 		await Promise.all([run(operationId, env.ctx()), fakeExtension(env, operationId, owner, { ok: false, reasons: ["busy"] })]);
-		const rollback = sshLogEntries(env).find((entry) => entry.helper === "rollback");
+		const rollback = relayLogEntries(env).find((entry) => entry.helper === "rollback");
 		expect(rollback?.request.sessionId).toBe(SESSION_ID);
 	}, 90_000);
 });

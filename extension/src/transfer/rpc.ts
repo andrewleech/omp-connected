@@ -6,11 +6,11 @@ import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, open, readFile, rename, rm, stat, unlink } from "node:fs/promises";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { RpcCode, RpcError, paramsRecord } from "../protocol.js";
-import { type TransferConfig, TransferConfigError, getDestination, loadTransferConfig } from "./config.js";
+import { type TransferConfig, TransferConfigError, loadTransferConfig } from "./config.js";
 import {
 	OPERATION_ID_PATTERN,
 	OperationJournal,
@@ -18,9 +18,6 @@ import {
 	defaultJournalDir,
 	isTerminalState,
 } from "./journal.js";
-
-/** Advertised only when transfer is enabled in config and the worker binary exists. */
-export const TRANSFER_FEATURE = "session.transfer.v1";
 
 /** Stop-request poll period. */
 export const STOP_POLL_INTERVAL_MS = 500;
@@ -37,6 +34,8 @@ const DIGEST_PATTERN = /^[A-Za-z0-9:_.-]{1,256}$/;
 const PROJECT_MODES: readonly ProjectMode[] = ["create", "session-only", "update"];
 const MAX_SECRET_LENGTH = 4096;
 const MAX_PATH_LENGTH = 4096;
+/** The pattern the worker applies to a destination host id. */
+const HOST_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._@:+\-[\]]{0,255}$/;
 
 export interface RunResult {
 	/** Exit code, or null when the process was killed or never started. */
@@ -174,7 +173,6 @@ export interface TransferRpcDeps {
 }
 
 export interface TransferRpc {
-	destinations(params: unknown): Promise<{ enabled: boolean; destinations: { name: string; hostId: string }[] }>;
 	plan(params: unknown): Promise<unknown>;
 	commit(params: unknown): Promise<{ operationId: string }>;
 	/** Runs one stop-request check now; the timer calls this every poll interval. */
@@ -184,12 +182,17 @@ export interface TransferRpc {
 }
 
 /** The RPC-facing subset, wired into `createSessionRpc`. */
-export type TransferHandlers = Pick<TransferRpc, "destinations" | "plan" | "commit">;
+export type TransferHandlers = Pick<TransferRpc, "plan" | "commit">;
 
 interface PlanMemo {
+	/** The destination host id the plan was made for. */
 	destination: string;
 	projectMode: ProjectMode | undefined;
 	digest: string;
+	/** The destination path asked for, when one was. */
+	requestedPath: string | undefined;
+	/** The destination path the worker planned for (the default or the validated custom one). */
+	plannedPath: string | undefined;
 }
 
 interface ActiveOperation {
@@ -204,6 +207,22 @@ interface ActiveOperation {
 
 function isNonEmptyString(value: unknown, max: number): value is string {
 	return typeof value === "string" && value !== "" && value.length <= max && !/[\u0000-\u001f\u007f]/.test(value);
+}
+
+/**
+ * A destination project path from the dashboard: absolute or `~/`-relative, no `..` segments,
+ * normalised without a trailing slash. Whether the destination host accepts it is that host's decision.
+ */
+function checkedDestinationPath(value: unknown): string {
+	if (!isNonEmptyString(value, MAX_PATH_LENGTH)) {
+		throw new RpcError(RpcCode.Invalid, "destinationPath must be a non-empty string");
+	}
+	if (value !== "~" && !value.startsWith("~/") && !value.startsWith("/")) {
+		throw new RpcError(RpcCode.Invalid, "destinationPath must be absolute or start with ~/");
+	}
+	if (value.split("/").includes("..")) throw new RpcError(RpcCode.Invalid, "destinationPath must not contain '..' segments");
+	const normal = posix.normalize(value);
+	return normal.length > 1 && normal.endsWith("/") ? normal.slice(0, -1) : normal;
 }
 
 function checkedId(value: unknown, what: string): string {
@@ -279,7 +298,9 @@ export function createTransferRpc(deps: TransferRpcDeps): TransferRpc {
 	const journal = new OperationJournal(journalDir);
 	const spawner = deps.spawner ?? nodeSpawner;
 	const workerPath = deps.workerPath ?? defaultWorkerPath();
-	const loadConfig = deps.loadConfig ?? (() => loadTransferConfig());
+	const loadConfig =
+		deps.loadConfig ??
+		(() => loadTransferConfig(undefined, { warn: (message) => deps.logger?.warn(message) }));
 	const pollIntervalMs = deps.pollIntervalMs ?? STOP_POLL_INTERVAL_MS;
 	const planTimeoutMs = deps.planTimeoutMs ?? PLAN_TIMEOUT_MS;
 	const plans = new Map<string, PlanMemo>();
@@ -307,16 +328,12 @@ export function createTransferRpc(deps: TransferRpcDeps): TransferRpc {
 		return config;
 	}
 
-	function destinationName(config: TransferConfig, value: unknown): string {
-		if (typeof value !== "string") throw new RpcError(RpcCode.Invalid, "destination must be a string");
-		try {
-			getDestination(config, value);
-		} catch (error) {
-			if (error instanceof TransferConfigError) {
-				throw new RpcError(error.code === "disabled" ? RpcCode.Forbidden : RpcCode.NotFound, error.message);
-			}
-			throw error;
+	/** A destination host id as the hub registers it: plain, bounded, and never this host. */
+	function destinationHost(value: unknown): string {
+		if (typeof value !== "string" || !HOST_ID_PATTERN.test(value)) {
+			throw new RpcError(RpcCode.Invalid, "destination must be a host id");
 		}
+		if (value === deps.hostId) throw new RpcError(RpcCode.Invalid, "destination must be a different host");
 		return value;
 	}
 
@@ -367,32 +384,36 @@ export function createTransferRpc(deps: TransferRpcDeps): TransferRpc {
 		return new RpcError(RpcCode.Internal, `the transfer worker failed while ${action} (exit ${result.code})`);
 	}
 
-	async function destinations(): Promise<{ enabled: boolean; destinations: { name: string; hostId: string }[] }> {
-		let config: TransferConfig;
-		try {
-			config = await loadConfig();
-		} catch (error) {
-			if (error instanceof TransferConfigError) throw new RpcError(RpcCode.Internal, error.message);
-			throw error;
+	/**
+	 * The hub's short-lived plan credential. The worker reaches the hub with it, preferably at the
+	 * URL this extension itself connects to.
+	 */
+	function planCredentialOf(value: unknown): { id: string; token: string; expiresAt: number; hubUrl: string } {
+		if (typeof value !== "object" || value === null || Array.isArray(value)) {
+			throw new RpcError(RpcCode.Invalid, "planCredential is required");
 		}
-		if (!config.enabled) return { enabled: false, destinations: [] };
-		return {
-			enabled: true,
-			destinations: Object.entries(config.destinations).map(([name, destination]) => ({
-				name,
-				hostId: destination.hostId,
-			})),
-		};
+		const { id, token, expiresAt, hubUrl } = value as Record<string, unknown>;
+		if (typeof id !== "string" || !id.startsWith("plan-") || !OPERATION_ID_PATTERN.test(id)) {
+			throw new RpcError(RpcCode.Invalid, "planCredential.id is not a plan credential id");
+		}
+		if (!isNonEmptyString(token, MAX_SECRET_LENGTH)) {
+			throw new RpcError(RpcCode.Invalid, "planCredential.token must be a non-empty string");
+		}
+		if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt)) {
+			throw new RpcError(RpcCode.Invalid, "planCredential.expiresAt must be a number");
+		}
+		const origin = httpUrl(deps.hubUrl?.()) ?? httpUrl(hubUrl);
+		if (!origin) throw new RpcError(RpcCode.Invalid, "planCredential.hubUrl must be an http or https URL");
+		return { id, token, expiresAt, hubUrl: origin.toString() };
 	}
 
 	async function plan(params: unknown): Promise<unknown> {
-		const { destination, projectMode: mode, destinationPath } = paramsRecord(params);
-		const config = await requireConfig();
-		const name = destinationName(config, destination);
+		const { destination, projectMode: mode, destinationPath, planCredential } = paramsRecord(params);
+		await requireConfig();
+		const name = destinationHost(destination);
 		const requestedMode = mode === undefined ? undefined : projectMode(mode);
-		if (destinationPath !== undefined && !isNonEmptyString(destinationPath, MAX_PATH_LENGTH)) {
-			throw new RpcError(RpcCode.Invalid, "destinationPath must be a non-empty string");
-		}
+		const requestedPath = destinationPath === undefined ? undefined : checkedDestinationPath(destinationPath);
+		const credential = planCredentialOf(planCredential);
 		const session = sessionFacts(requireContext());
 		const dir = join(journalDir, PLAN_REQUESTS_DIR);
 		await mkdir(dir, { recursive: true, mode: 0o700 });
@@ -405,7 +426,8 @@ export function createTransferRpc(deps: TransferRpcDeps): TransferRpc {
 				JSON.stringify({
 					destination: name,
 					...(requestedMode ? { projectMode: requestedMode } : {}),
-					...(destinationPath === undefined ? {} : { destinationPath }),
+					...(requestedPath === undefined ? {} : { destinationPath: requestedPath }),
+					planCredential: credential,
 					session,
 				}),
 			);
@@ -419,7 +441,7 @@ export function createTransferRpc(deps: TransferRpcDeps): TransferRpc {
 			} catch {
 				throw new RpcError(RpcCode.Internal, "the transfer worker returned an unreadable plan");
 			}
-			const planned = parsed as { planId?: unknown; digest?: unknown } | null;
+			const planned = parsed as { planId?: unknown; digest?: unknown; destinationPath?: unknown } | null;
 			if (
 				typeof planned !== "object" ||
 				planned === null ||
@@ -430,7 +452,13 @@ export function createTransferRpc(deps: TransferRpcDeps): TransferRpc {
 			) {
 				throw new RpcError(RpcCode.Internal, "the transfer worker returned an invalid plan");
 			}
-			remember(planned.planId, { destination: name, projectMode: requestedMode, digest: planned.digest });
+			remember(planned.planId, {
+				destination: name,
+				projectMode: requestedMode,
+				digest: planned.digest,
+				requestedPath,
+				plannedPath: typeof planned.destinationPath === "string" ? planned.destinationPath : undefined,
+			});
 			return parsed;
 		} finally {
 			await rm(requestPath, { force: true }).catch(() => undefined);
@@ -451,8 +479,16 @@ export function createTransferRpc(deps: TransferRpcDeps): TransferRpc {
 	}
 
 	async function startOperation(params: unknown): Promise<{ operationId: string }> {
-		const { planId, planDigest, projectMode: mode, acceptIncomplete, operation } = paramsRecord(params);
-		const config = await requireConfig();
+		const {
+			planId,
+			planDigest,
+			projectMode: mode,
+			acceptIncomplete,
+			operation,
+			destination: askedDestination,
+			destinationPath: askedPath,
+		} = paramsRecord(params);
+		await requireConfig();
 		const validPlanId = checkedId(planId, "planId");
 		if (typeof planDigest !== "string" || !DIGEST_PATTERN.test(planDigest)) {
 			throw new RpcError(RpcCode.Invalid, "planDigest is invalid");
@@ -476,7 +512,16 @@ export function createTransferRpc(deps: TransferRpcDeps): TransferRpc {
 		if (memo.projectMode !== undefined && memo.projectMode !== chosenMode) {
 			throw new RpcError(RpcCode.Changed, "the project mode differs from the plan; plan again");
 		}
-		const destination = destinationName(config, memo.destination);
+		const destination = memo.destination;
+		if (askedDestination !== undefined && askedDestination !== destination) {
+			throw new RpcError(RpcCode.Changed, "the destination differs from the plan; plan again");
+		}
+		if (askedPath !== undefined) {
+			const path = checkedDestinationPath(askedPath);
+			if (path !== memo.requestedPath && path !== memo.plannedPath) {
+				throw new RpcError(RpcCode.Changed, "the destination path differs from the plan; plan again");
+			}
+		}
 
 		const ctx = requireContext();
 		const reasons = stopBlockers(ctx, ctx.sessionManager.getSessionId(), deps.extraBlockers);
@@ -638,7 +683,6 @@ export function createTransferRpc(deps: TransferRpcDeps): TransferRpc {
 	}
 
 	return {
-		destinations,
 		plan,
 		commit,
 		pollNow: async () => {

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, rmSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -22,16 +22,13 @@ const WORKER = "/opt/omp-connected/bin/ompc-send";
 const TOKEN = "worker-token-secret";
 const RENEWAL = "renewal-secret-value";
 
-const destination = {
-	hostId: "user@worker-host",
-	ssh: { target: "user@worker-host", port: 22 },
-	helperPath: ".local/bin/ompc-transfer-helper",
-	allowedRoots: ["~"],
-	protectedPaths: ["~/.ssh"],
-};
+const DEST = "user@worker-host";
+const PLAN_TOKEN = "plan-token-secret";
+/** What the hub sends with `transfer.plan`. */
+const PLAN_CREDENTIAL = { id: "plan-abc123", token: PLAN_TOKEN, expiresAt: 1_900_000_000_000, hubUrl: "http://hub-host:8787" };
 
 function config(enabled: boolean): TransferConfig {
-	return { enabled, destinations: { "worker-a": destination, "worker-b": { ...destination, hostId: "user@other-host" } } };
+	return { enabled, acceptIncoming: false, allowedRoots: [], protectedPaths: [], maxTransferBytes: 8 * 1024 ** 3, timing: {} };
 }
 
 let journalDir: string;
@@ -131,8 +128,13 @@ function harness(
 		// Tests drive the poller with `pollNow`; the timer never fires first.
 		pollIntervalMs: options.pollIntervalMs ?? 3_600_000,
 	};
-	const rpc = createTransferRpc(deps);
-	rpcs.push(rpc);
+	const base = createTransferRpc(deps);
+	rpcs.push(base);
+	// Hub-shaped plan params carry a credential unless a test says otherwise.
+	const rpc: TransferRpc = {
+		...base,
+		plan: (params) => base.plan({ planCredential: PLAN_CREDENTIAL, ...(params as Record<string, unknown>) }),
+	};
 	return { rpc, state, ctxState, enabled, shutdowns };
 }
 
@@ -167,7 +169,7 @@ async function rpcError(promise: Promise<unknown>): Promise<Error> {
 
 async function committed(options: Parameters<typeof harness>[0] = {}) {
 	const h = harness(options);
-	await h.rpc.plan({ destination: "worker-a" });
+	await h.rpc.plan({ destination: DEST });
 	const result = await h.rpc.commit(commitParams());
 	return { ...h, result };
 }
@@ -185,38 +187,37 @@ async function waitFor(check: () => boolean, ms = 2_000): Promise<void> {
 	}
 }
 
-test("destinations lists configured names and host labels only", async () => {
-	const { rpc } = harness();
-	const result = await rpc.destinations({});
-	expect(result).toEqual({
-		enabled: true,
-		destinations: [
-			{ name: "worker-a", hostId: "user@worker-host" },
-			{ name: "worker-b", hostId: "user@other-host" },
-		],
-	});
-	expect(JSON.stringify(result)).not.toContain("ssh");
+test("plan refuses destinations that are not plain host ids or are this host", async () => {
+	const { rpc, state } = harness();
+	// The worker's pattern allows 256 characters (one leading plus up to 255 more); 257 is refused.
+	for (const destination of ["has space", "tab\there", "", "x".repeat(257), 5, undefined, "user@source-host"]) {
+		expect(await rpcCode(rpc.plan({ destination }))).toBe(RpcCode.Invalid);
+	}
+	expect(state.runs).toHaveLength(0);
 });
 
-test("destinations reports disabled with no destinations when transfer is off", async () => {
-	const { rpc } = harness({ enabled: false });
-	expect(await rpc.destinations({})).toEqual({ enabled: false, destinations: [] });
+test("plan needs no configured destination: any other host id is passed to the worker", async () => {
+	const { rpc, state } = harness();
+	await rpc.plan({ destination: "someone@unlisted-host.example" });
+	expect((state.planRequest as { destination: string }).destination).toBe("someone@unlisted-host.example");
 });
 
 test("plan writes the session facts to a private request file and returns the worker's JSON", async () => {
 	const { rpc, state } = harness();
-	const result = await rpc.plan({ destination: "worker-a", projectMode: "update", destinationPath: "/home/user/other" });
+	const result = await rpc.plan({ destination: DEST, projectMode: "update", destinationPath: "/home/user/other/" });
 	expect(result).toEqual({ planId: "plan-1", digest: "digest-1", plan: { entries: [] }, preflight: {} });
 	expect(state.runs).toHaveLength(1);
 	const argv = state.runs[0];
 	expect(argv.slice(0, 3)).toEqual([WORKER, "plan", "--request"]);
 	expect(argv[4]).toBe("--json");
 	expect(argv.join(" ")).not.toContain(TOKEN);
+	expect(argv.join(" ")).not.toContain(PLAN_TOKEN);
 	expect(state.planRequestMode).toBe(0o600);
 	expect(state.planRequest).toEqual({
-		destination: "worker-a",
+		destination: DEST,
 		projectMode: "update",
 		destinationPath: "/home/user/other",
+		planCredential: { ...PLAN_CREDENTIAL, hubUrl: "http://hub-host:8787/" },
 		session: {
 			sessionId: "session-1",
 			sessionFile: "/home/user/.omp/sessions/session-1.jsonl",
@@ -234,33 +235,35 @@ test("plan writes the session facts to a private request file and returns the wo
 
 test("plan rejects bad input and a disabled config before spawning", async () => {
 	const { rpc, state, enabled } = harness();
-	expect(await rpcCode(rpc.plan({ destination: "nope" }))).toBe(RpcCode.NotFound);
+	expect(await rpcCode(rpc.plan({ destination: "has space" }))).toBe(RpcCode.Invalid);
 	expect(await rpcCode(rpc.plan({}))).toBe(RpcCode.Invalid);
-	expect(await rpcCode(rpc.plan({ destination: "worker-a", projectMode: "overwrite" }))).toBe(RpcCode.Invalid);
-	expect(await rpcCode(rpc.plan({ destination: "worker-a", destinationPath: "" }))).toBe(RpcCode.Invalid);
+	expect(await rpcCode(rpc.plan({ destination: DEST, projectMode: "overwrite" }))).toBe(RpcCode.Invalid);
+	for (const destinationPath of ["", "relative/path", "~other/x", "/a/../b", "/tmp/a\nb", 5, `/${"a".repeat(4096)}`]) {
+		expect(await rpcCode(rpc.plan({ destination: DEST, destinationPath }))).toBe(RpcCode.Invalid);
+	}
 	enabled.value = false;
-	expect(await rpcCode(rpc.plan({ destination: "worker-a" }))).toBe(RpcCode.Forbidden);
+	expect(await rpcCode(rpc.plan({ destination: DEST }))).toBe(RpcCode.Forbidden);
 	expect(state.runs).toHaveLength(0);
 });
 
 test("plan maps worker failures, timeouts and unreadable output to internal errors", async () => {
 	const { rpc, state } = harness();
 	state.runResult = { code: 2, stdout: JSON.stringify({ ok: false, code: "x", message: "destination unreachable" }), stderr: "", timedOut: false };
-	const failure = await rpcError(rpc.plan({ destination: "worker-a" }));
+	const failure = await rpcError(rpc.plan({ destination: DEST }));
 	expect((failure as { code?: number }).code).toBe(RpcCode.Internal);
 	expect(failure.message).toBe("destination unreachable");
 
 	state.runResult = { code: null, stdout: "", stderr: "", timedOut: true };
-	expect(await rpcCode(rpc.plan({ destination: "worker-a" }))).toBe(RpcCode.Internal);
+	expect(await rpcCode(rpc.plan({ destination: DEST }))).toBe(RpcCode.Internal);
 
 	state.runResult = { code: null, stdout: "", stderr: "", timedOut: false, error: "ENOENT" };
-	expect((await rpcError(rpc.plan({ destination: "worker-a" }))).message).toContain("ENOENT");
+	expect((await rpcError(rpc.plan({ destination: DEST }))).message).toContain("ENOENT");
 
 	state.runResult = { code: 0, stdout: "not json", stderr: "", timedOut: false };
-	expect(await rpcCode(rpc.plan({ destination: "worker-a" }))).toBe(RpcCode.Internal);
+	expect(await rpcCode(rpc.plan({ destination: DEST }))).toBe(RpcCode.Internal);
 
 	state.runResult = { code: 0, stdout: JSON.stringify({ planId: "../x", digest: "d" }), stderr: "", timedOut: false };
-	expect(await rpcCode(rpc.plan({ destination: "worker-a" }))).toBe(RpcCode.Internal);
+	expect(await rpcCode(rpc.plan({ destination: DEST }))).toBe(RpcCode.Internal);
 });
 
 test("commit writes request.json with mode 0600 and spawns the worker without secrets in argv", async () => {
@@ -282,7 +285,7 @@ test("commit writes request.json with mode 0600 and spawns the worker without se
 		planDigest: "digest-1",
 		projectMode: "session-only",
 		acceptIncomplete: false,
-		destination: "worker-a",
+		destination: DEST,
 		session: {
 			sessionId: "session-1",
 			sessionFile: "/home/user/.omp/sessions/session-1.jsonl",
@@ -298,7 +301,7 @@ test("commit writes request.json with mode 0600 and spawns the worker without se
 
 test("commit refuses while transfer is disabled", async () => {
 	const { rpc, state, enabled } = harness();
-	await rpc.plan({ destination: "worker-a" });
+	await rpc.plan({ destination: DEST });
 	enabled.value = false;
 	expect(await rpcCode(rpc.commit(commitParams()))).toBe(RpcCode.Forbidden);
 	expect(state.detached).toHaveLength(0);
@@ -307,7 +310,7 @@ test("commit refuses while transfer is disabled", async () => {
 
 test("commit validates ids, digest, mode, credentials and plan identity before touching disk", async () => {
 	const { rpc, state } = harness();
-	await rpc.plan({ destination: "worker-a" });
+	await rpc.plan({ destination: DEST });
 	const op = (over: Record<string, unknown>) => ({ ...commitParams().operation, ...over });
 	const invalid: Record<string, unknown>[] = [
 		commitParams({ planId: "../plan" }),
@@ -334,7 +337,7 @@ test("commit validates ids, digest, mode, credentials and plan identity before t
 
 test("commit refuses a project mode that differs from an explicitly planned one", async () => {
 	const { rpc } = harness();
-	await rpc.plan({ destination: "worker-a", projectMode: "update" });
+	await rpc.plan({ destination: DEST, projectMode: "update" });
 	expect(await rpcCode(rpc.commit(commitParams({ projectMode: "session-only" })))).toBe(RpcCode.Changed);
 	expect((await rpc.commit(commitParams({ projectMode: "update" }))).operationId).toBe("op-1");
 });
@@ -350,7 +353,7 @@ test("a second commit is refused while the first operation is active, and for an
 
 test("concurrent commits start exactly one worker", async () => {
 	const { rpc, state } = harness();
-	await rpc.plan({ destination: "worker-a" });
+	await rpc.plan({ destination: DEST });
 	const results = await Promise.allSettled([
 		rpc.commit(commitParams()),
 		rpc.commit(commitParams({ operation: { ...commitParams().operation, id: "op-2" } })),
@@ -361,7 +364,7 @@ test("concurrent commits start exactly one worker", async () => {
 
 test("commit refuses a busy session with the reasons and writes nothing", async () => {
 	const { rpc, state, ctxState } = harness();
-	await rpc.plan({ destination: "worker-a" });
+	await rpc.plan({ destination: DEST });
 	ctxState.idle = false;
 	ctxState.pending = true;
 	const error = await rpcError(rpc.commit(commitParams()));
@@ -374,7 +377,7 @@ test("commit refuses a busy session with the reasons and writes nothing", async 
 
 test("a spawner failure removes the request file, leaks no credentials and allows a retry", async () => {
 	const { rpc, state } = harness();
-	await rpc.plan({ destination: "worker-a" });
+	await rpc.plan({ destination: DEST });
 	state.detachError = Object.assign(new Error(`failed with ${TOKEN}`), { code: "ENOENT" });
 	const error = await rpcError(rpc.commit(commitParams()));
 	expect((error as { code?: number }).code).toBe(RpcCode.Internal);
@@ -528,7 +531,7 @@ test("the timer polls on its own and dispose ends it", async () => {
 	await waitFor(() => shutdowns.length === 1);
 
 	const second = harness({ pollIntervalMs: 10 });
-	await second.rpc.plan({ destination: "worker-a" });
+	await second.rpc.plan({ destination: DEST });
 	await second.rpc.commit(commitParams({ operation: { ...commitParams().operation, id: "op-9" } }));
 	second.rpc.dispose();
 	await writeStopRequest({ attempt: 1 }, "op-9");
@@ -565,7 +568,7 @@ test("polling stops when the session context is gone", async () => {
 		pollIntervalMs: 3_600_000,
 	});
 	rpcs.push(rpc);
-	await rpc.plan({ destination: "worker-a" });
+	await rpc.plan({ destination: DEST, planCredential: PLAN_CREDENTIAL });
 	await rpc.commit(commitParams());
 	live = false;
 	await writeStopRequest();
@@ -673,7 +676,7 @@ test("work that arrives between the ok ack and the shutdown is reported and bloc
 
 test("commit gives the worker the extension's own hub URL, not the one in the request", async () => {
 	const { rpc } = harness({ hubUrl: () => "http://own-hub:9000" });
-	await rpc.plan({ destination: "worker-a" });
+	await rpc.plan({ destination: DEST });
 	await rpc.commit(commitParams());
 	const request = JSON.parse(await fs.readFile(path.join(opDir(), "request.json"), "utf8"));
 	expect(request.hubUrl).toBe("http://own-hub:9000/");
@@ -682,7 +685,7 @@ test("commit gives the worker the extension's own hub URL, not the one in the re
 
 test("commit uses its own hub URL even when the request carries none or an unusable one", async () => {
 	const { rpc } = harness({ hubUrl: () => "https://own-hub" });
-	await rpc.plan({ destination: "worker-a" });
+	await rpc.plan({ destination: DEST });
 	const operation = { id: "op-1", token: TOKEN, renewalSecret: RENEWAL, hubUrl: "file:///etc/passwd" };
 	await rpc.commit(commitParams({ operation }));
 	const request = JSON.parse(await fs.readFile(path.join(opDir(), "request.json"), "utf8"));
@@ -695,7 +698,7 @@ test("commit falls back to the request's hub URL when the extension has none or 
 		["op-b", "ws://own-hub:9000"],
 	] as const) {
 		const { rpc } = harness({ hubUrl: () => own });
-		await rpc.plan({ destination: "worker-a" });
+		await rpc.plan({ destination: DEST });
 		await rpc.commit(commitParams({ operation: { ...commitParams().operation, id } }));
 		const request = JSON.parse(await fs.readFile(path.join(opDir(id), "request.json"), "utf8"));
 		expect(request.hubUrl).toBe("http://hub-host:8787/");
@@ -704,7 +707,7 @@ test("commit falls back to the request's hub URL when the extension has none or 
 
 test("commit refuses when neither the extension nor the request has a usable hub URL", async () => {
 	const { rpc, state } = harness({ hubUrl: () => undefined });
-	await rpc.plan({ destination: "worker-a" });
+	await rpc.plan({ destination: DEST });
 	const operation = { id: "op-1", token: TOKEN, renewalSecret: RENEWAL };
 	expect(await rpcCode(rpc.commit(commitParams({ operation })))).toBe(RpcCode.Invalid);
 	expect(state.detached).toHaveLength(0);
@@ -715,4 +718,137 @@ test("clearArrivalEnv removes both arrival variables and leaves others", () => {
 	const env: NodeJS.ProcessEnv = { OMPC_TRANSFER_OPERATION: "op-1", OMPC_TRANSFER_NONCE: "nonce-1", KEEP: "1" };
 	clearArrivalEnv(env);
 	expect(env).toEqual({ KEEP: "1" });
+});
+
+const PLAN_WITH_PATH = JSON.stringify({
+	planId: "plan-1",
+	digest: "digest-1",
+	plan: { entries: [] },
+	preflight: {},
+	destinationPath: "/home/other/project",
+	destinationHome: "/home/other",
+});
+
+test("plan returns the worker's destinationPath and destinationHome untouched", async () => {
+	const { rpc, state } = harness();
+	state.runResult = { code: 0, stdout: PLAN_WITH_PATH, stderr: "", timedOut: false };
+	const result = (await rpc.plan({ destination: DEST })) as Record<string, unknown>;
+	expect(result.destinationPath).toBe("/home/other/project");
+	expect(result.destinationHome).toBe("/home/other");
+	// No path was asked for, so none is sent to the worker.
+	expect(state.planRequest).not.toHaveProperty("destinationPath");
+});
+
+test("commit accepts the destination and path it is repeated with when they match the plan", async () => {
+	const { rpc, state } = harness();
+	state.runResult = { code: 0, stdout: PLAN_WITH_PATH, stderr: "", timedOut: false };
+	await rpc.plan({ destination: DEST, destinationPath: "~/project" });
+	// Either the path asked for or the one the worker resolved.
+	await rpc.commit(commitParams({ destination: DEST, destinationPath: "/home/other/project/" }));
+	expect(JSON.parse(await fs.readFile(path.join(opDir(), "request.json"), "utf8")).destination).toBe(DEST);
+
+	const again = harness();
+	again.state.runResult = { code: 0, stdout: PLAN_WITH_PATH, stderr: "", timedOut: false };
+	await again.rpc.plan({ destination: DEST, destinationPath: "~/project" });
+	await again.rpc.commit(
+		commitParams({ destination: DEST, destinationPath: "~/project", operation: { ...commitParams().operation, id: "op-2" } }),
+	);
+	expect(again.state.detached).toHaveLength(1);
+});
+
+test("commit refuses a destination or path that differs from the plan", async () => {
+	const { rpc, state } = harness();
+	state.runResult = { code: 0, stdout: PLAN_WITH_PATH, stderr: "", timedOut: false };
+	await rpc.plan({ destination: DEST, destinationPath: "~/project" });
+	expect(await rpcCode(rpc.commit(commitParams({ destination: "user@other-host" })))).toBe(RpcCode.Changed);
+	expect(await rpcCode(rpc.commit(commitParams({ destinationPath: "/home/other/elsewhere" })))).toBe(RpcCode.Changed);
+	expect(await rpcCode(rpc.commit(commitParams({ destinationPath: "../escape" })))).toBe(RpcCode.Invalid);
+	expect(state.detached).toHaveLength(0);
+	expect(existsSync(opDir())).toBe(false);
+});
+
+describe("plan credential", () => {
+	test("is written into the private plan request file and never into argv", async () => {
+		const { rpc, state } = harness();
+		await rpc.plan({ destination: DEST });
+		expect(state.planRequestMode).toBe(0o600);
+		const request = state.planRequest as { planCredential: Record<string, unknown> };
+		expect(request.planCredential).toEqual({ id: "plan-abc123", token: PLAN_TOKEN, expiresAt: 1_900_000_000_000, hubUrl: "http://hub-host:8787/" });
+		expect(state.runs[0].join(" ")).not.toContain(PLAN_TOKEN);
+		expect(existsSync(state.runs[0][3])).toBe(false);
+		expect(await fs.readdir(path.join(journalDir, "plan-requests"))).toEqual([]);
+	});
+
+	test("the request file is removed when the worker fails", async () => {
+		const { rpc, state } = harness();
+		state.runResult = { code: 1, stdout: "", stderr: "", timedOut: false };
+		expect(await rpcCode(rpc.plan({ destination: DEST }))).toBe(RpcCode.Internal);
+		expect(await fs.readdir(path.join(journalDir, "plan-requests"))).toEqual([]);
+	});
+
+	test("is required and validated before the worker is spawned", async () => {
+		const { rpc, state } = harness({ hubUrl: () => undefined });
+		const credential = (overrides: Record<string, unknown>) => ({ ...PLAN_CREDENTIAL, ...overrides });
+		const bad: unknown[] = [
+			undefined,
+			null,
+			"plan-abc123",
+			[],
+			credential({ id: "op-1" }),
+			credential({ id: 5 }),
+			credential({ id: "plan-../x" }),
+			credential({ id: "plan-a/b" }),
+			credential({ token: "" }),
+			credential({ token: 7 }),
+			credential({ token: "line\nbreak" }),
+			credential({ expiresAt: "soon" }),
+			credential({ expiresAt: Number.NaN }),
+			credential({ hubUrl: "file:///etc/passwd" }),
+			credential({ hubUrl: "not a url" }),
+			credential({ hubUrl: undefined }),
+		];
+		for (const planCredential of bad) {
+			expect(await rpcCode(rpc.plan({ destination: DEST, planCredential }))).toBe(RpcCode.Invalid);
+		}
+		expect(state.runs).toHaveLength(0);
+	});
+
+	test("a rejected credential is not echoed in the error", async () => {
+		const { rpc } = harness();
+		const token = `${PLAN_TOKEN}${"x".repeat(5000)}`;
+		const error = await rpcError(rpc.plan({ destination: DEST, planCredential: { ...PLAN_CREDENTIAL, token } }));
+		expect(error.message).not.toContain(PLAN_TOKEN);
+	});
+
+	test("the extension's own hub URL replaces the one in the credential", async () => {
+		const { rpc, state } = harness({ hubUrl: () => "http://own-hub:9000" });
+		await rpc.plan({ destination: DEST });
+		expect((state.planRequest as { planCredential: { hubUrl: string } }).planCredential.hubUrl).toBe("http://own-hub:9000/");
+	});
+
+	test("the credential's hub URL is the fallback when the extension has none or an unusable one", async () => {
+		for (const own of [undefined, "ws://own-hub:9000"]) {
+			const { rpc, state } = harness({ hubUrl: () => own });
+			await rpc.plan({ destination: DEST });
+			expect((state.planRequest as { planCredential: { hubUrl: string } }).planCredential.hubUrl).toBe("http://hub-host:8787/");
+		}
+	});
+
+	test("an own hub URL makes the credential's URL optional", async () => {
+		const { rpc, state } = harness({ hubUrl: () => "https://own-hub" });
+		await rpc.plan({ destination: DEST, planCredential: { ...PLAN_CREDENTIAL, hubUrl: undefined } });
+		expect((state.planRequest as { planCredential: { hubUrl: string } }).planCredential.hubUrl).toBe("https://own-hub/");
+	});
+});
+
+describe("destination host ids", () => {
+	test("ids the worker would refuse are refused before it runs", async () => {
+		const { rpc, state } = harness();
+		for (const destination of ["-leading-dash", "has/slash", "uni\u00e7ode", "semi;colon", "quote'd"]) {
+			expect(await rpcCode(rpc.plan({ destination }))).toBe(RpcCode.Invalid);
+		}
+		expect(state.runs).toHaveLength(0);
+		await rpc.plan({ destination: "user@host-name.example:2222" });
+		expect(state.runs).toHaveLength(1);
+	});
 });

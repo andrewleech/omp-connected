@@ -24,7 +24,8 @@ import {
 	type SessionRpcDeps,
 	thinkingLevelsFor,
 } from "../../src/session-rpc.js";
-import { TRANSFER_FEATURE } from "../../src/session-rpc.js";
+import { TRANSFER_DEST_FEATURE, TRANSFER_FEATURE, transferFeatures } from "../../src/session-rpc.js";
+import type { DestService } from "../../src/transfer/dest-service.js";
 import type { TransferHandlers } from "../../src/transfer/rpc.js";
 
 type Model = NonNullable<ExtensionContext["model"]>;
@@ -764,13 +765,9 @@ test("session.auth_logout removes a stored account and reports what still authen
 	}
 });
 
-function transferHarness(access: CollabAccess, withTransfer = true) {
+function transferHarness(access: CollabAccess, wired: { transfer?: boolean; dest?: boolean } = { transfer: true, dest: true }) {
 	const calls: { method: string; params: unknown }[] = [];
 	const transfer: TransferHandlers = {
-		destinations: async (params) => {
-			calls.push({ method: "destinations", params });
-			return { enabled: true, destinations: [{ name: "worker-a", hostId: "user@worker-host" }] };
-		},
 		plan: async (params) => {
 			calls.push({ method: "plan", params });
 			return { planId: "plan-1" };
@@ -778,6 +775,20 @@ function transferHarness(access: CollabAccess, withTransfer = true) {
 		commit: async (params) => {
 			calls.push({ method: "commit", params });
 			return { operationId: "op-1" };
+		},
+	};
+	const dest: DestService = {
+		helper: async (params) => {
+			calls.push({ method: "helper", params });
+			return { ok: true };
+		},
+		put: async (params) => {
+			calls.push({ method: "put", params });
+			return { ok: true, size: 3 };
+		},
+		info: async (params) => {
+			calls.push({ method: "info", params });
+			return { home: "/home/other", hostId: "user@worker-host", acceptIncoming: true, allowedRoots: ["/home/other"], hasHelper: true };
 		},
 	};
 	const handle = createSessionRpc({
@@ -795,41 +806,70 @@ function transferHarness(access: CollabAccess, withTransfer = true) {
 		}),
 		logins: new LoginManager(),
 		forkCurrentSession: async () => ({}),
-		transfer: withTransfer ? transfer : undefined,
+		transfer: wired.transfer ? transfer : undefined,
+		dest: wired.dest ? dest : undefined,
 	});
 	return { handle, calls };
 }
 
-test("the transfer feature flag names the v1 request set", () => {
+test("the transfer feature flags name the v1 request sets", () => {
 	expect(TRANSFER_FEATURE).toBe("session.transfer.v1");
+	expect(TRANSFER_DEST_FEATURE).toBe("transfer.dest.v1");
 });
 
-test("transfer.* methods under control access reach the transfer handlers with their params", async () => {
+test("transferFeatures advertises each direction only when it is available", () => {
+	expect(transferFeatures({ send: false, receive: false })).toEqual([]);
+	expect(transferFeatures({ send: true, receive: false })).toEqual(["session.transfer.v1"]);
+	expect(transferFeatures({ send: false, receive: true })).toEqual(["transfer.dest.v1"]);
+	expect(transferFeatures({ send: true, receive: true })).toEqual(["session.transfer.v1", "transfer.dest.v1"]);
+});
+
+test("transfer.plan and transfer.commit under control access reach the transfer handlers with their params", async () => {
 	const { handle, calls } = transferHarness("control");
-	expect(await handle("transfer.destinations", {})).toEqual({
-		enabled: true,
-		destinations: [{ name: "worker-a", hostId: "user@worker-host" }],
-	});
-	expect(await handle("transfer.plan", { destination: "worker-a" })).toEqual({ planId: "plan-1" });
+	expect(await handle("transfer.plan", { destination: "user@worker-host" })).toEqual({ planId: "plan-1" });
 	expect(await handle("transfer.commit", { planId: "plan-1" })).toEqual({ operationId: "op-1" });
 	expect(calls).toEqual([
-		{ method: "destinations", params: {} },
-		{ method: "plan", params: { destination: "worker-a" } },
+		{ method: "plan", params: { destination: "user@worker-host" } },
 		{ method: "commit", params: { planId: "plan-1" } },
 	]);
 });
 
-test("transfer.* methods are forbidden for a view-only session and never reach the handlers", async () => {
+test("transfer.plan and transfer.commit are forbidden for a view-only session and never reach the handlers", async () => {
 	const { handle, calls } = transferHarness("view");
-	for (const method of ["transfer.destinations", "transfer.plan", "transfer.commit"]) {
+	for (const method of ["transfer.plan", "transfer.commit"]) {
 		expect(await rpcCode(handle(method, {}))).toBe(RpcCode.Forbidden);
 	}
 	expect(calls).toEqual([]);
 });
 
-test("transfer.* methods are unknown when no transfer handlers are wired", async () => {
-	const { handle } = transferHarness("control", false);
-	for (const method of ["transfer.destinations", "transfer.plan", "transfer.commit"]) {
+test("transfer.destinations is no longer a session method", async () => {
+	const { handle } = transferHarness("control");
+	expect(await rpcCode(handle("transfer.destinations", {}))).toBe(RpcCode.MethodNotFound);
+});
+
+test("transfer.* methods are unknown when their handlers are not wired", async () => {
+	const { handle } = transferHarness("control", {});
+	for (const method of ["transfer.plan", "transfer.commit", "transfer.helper", "transfer.put", "transfer.dest.info"]) {
 		expect(await rpcCode(handle(method, {}))).toBe(RpcCode.MethodNotFound);
 	}
+});
+
+test("destination methods reach the destination service with their params", async () => {
+	const { handle, calls } = transferHarness("control");
+	expect(await handle("transfer.helper", { request: { op: "hello" } })).toEqual({ ok: true });
+	expect(await handle("transfer.put", { operationId: "op-1" })).toEqual({ ok: true, size: 3 });
+	expect(await handle("transfer.dest.info", {})).toMatchObject({ home: "/home/other", hasHelper: true });
+	expect(calls).toEqual([
+		{ method: "helper", params: { request: { op: "hello" } } },
+		{ method: "put", params: { operationId: "op-1" } },
+		{ method: "info", params: {} },
+	]);
+});
+
+test("destination methods are answered for a view-only session because they act for the host", async () => {
+	const { handle, calls } = transferHarness("view");
+	await handle("transfer.dest.info", {});
+	await handle("transfer.helper", { request: {} });
+	await handle("transfer.put", {});
+	expect(calls.map((call) => call.method)).toEqual(["info", "helper", "put"]);
 });

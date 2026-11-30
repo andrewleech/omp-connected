@@ -579,11 +579,12 @@ async function ompOk(ctx: Ctx, args: string[]): Promise<Record<string, unknown>>
 }
 
 /**
- * Canonical path for a session working directory. The built-in protected paths
- * always apply; a destination project recorded at reserve time bounds it too.
+ * Canonical path for a session working directory. The request policy (allowed roots plus the
+ * built-in protected paths) applies as for project paths; a destination project recorded at reserve
+ * time bounds it too.
  */
 async function checkCwd(ctx: Ctx, record: OperationRecord, raw: unknown, mustExist: boolean): Promise<string> {
-	const cwd = await validateDestinationPath(checkPath(raw, "cwd"), builtinPolicy(ctx.deps));
+	const cwd = await validateDestinationPath(checkPath(raw, "cwd"), readPolicy(ctx.deps, ctx.req.policy));
 	if (record.destinationProject !== undefined) {
 		const project = await validateDestinationPath(record.destinationProject, builtinPolicy(ctx.deps));
 		if (cwd !== project && !cwd.startsWith(`${project}${path.sep}`)) {
@@ -780,8 +781,16 @@ async function opReserve(ctx: Ctx): Promise<Record<string, unknown>> {
 	return { state: record.state, resumed: existing !== undefined, reservation: reserved.reservation ?? null };
 }
 
+/** Declared byte total for the operation's incoming files, kept beside the stage directory for the transfer.put cap. */
+const STAGE_META_FILE = "stage.json";
+const MAX_STAGE_FILES = 100_000;
+
 async function opStageDir(ctx: Ctx): Promise<Record<string, unknown>> {
 	const operationId = reqOperationId(ctx.req);
+	const rawTotal = ctx.req.totalBytes;
+	if (rawTotal !== undefined && (typeof rawTotal !== "number" || !Number.isSafeInteger(rawTotal) || rawTotal < 0)) {
+		throw invalid("totalBytes must be a non-negative integer");
+	}
 	const record = await loadRecord(ctx, operationId);
 	assertStateAtMost(record, "publishing");
 	const archivePath = archivePathOf(ctx, operationId);
@@ -791,7 +800,43 @@ async function opStageDir(ctx: Ctx): Promise<Record<string, unknown>> {
 	for (const dir of [opDir(ctx, operationId), root, path.dirname(archivePath), projectStaging, undoDir]) {
 		await ensurePrivateDir(dir);
 	}
-	return { stagingRoot: root, archivePath, projectStaging, undoDir };
+	const metaFile = path.join(opDir(ctx, operationId), STAGE_META_FILE);
+	let totalBytes: number | null = null;
+	if (rawTotal !== undefined) {
+		totalBytes = rawTotal;
+		await writeJsonPrivate(metaFile, { totalBytes });
+	} else {
+		const meta = await readJsonFile(metaFile, MAX_ARRIVAL_BYTES).catch(() => undefined);
+		if (isObject(meta) && typeof meta.totalBytes === "number") totalBytes = meta.totalBytes;
+	}
+	return { stagingRoot: root, archivePath, projectStaging, undoDir, totalBytes };
+}
+
+/** Regular files under the stage directory, by relative POSIX path. Symlinks and special files are not followed or listed. */
+async function opStageStatus(ctx: Ctx): Promise<Record<string, unknown>> {
+	const operationId = reqOperationId(ctx.req);
+	await loadRecord(ctx, operationId);
+	const root = stageRoot(ctx, operationId);
+	const rootStat = await fs.lstat(root).catch(() => undefined);
+	const files: { path: string; size: number }[] = [];
+	if (rootStat?.isDirectory()) {
+		const pending: string[] = [""];
+		while (pending.length > 0) {
+			const rel = pending.pop() as string;
+			for (const entry of await fs.readdir(path.join(root, rel), { withFileTypes: true })) {
+				const entryRel = rel === "" ? entry.name : `${rel}/${entry.name}`;
+				if (rel === "" && entry.name === ".parts") continue; // in-progress upload chunks, not staged files
+				if (entry.isDirectory()) {
+					pending.push(entryRel);
+				} else if (entry.isFile()) {
+					if (files.length >= MAX_STAGE_FILES) throw new HelperError("too-many-files", `stage directory holds more than ${MAX_STAGE_FILES} files`);
+					files.push({ path: entryRel, size: (await fs.lstat(path.join(root, entryRel))).size });
+				}
+			}
+		}
+	}
+	files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+	return { files, totalBytes: files.reduce((sum, file) => sum + file.size, 0) };
 }
 
 async function opImportSession(ctx: Ctx): Promise<Record<string, unknown>> {
@@ -906,6 +951,19 @@ async function verifyStaging(stagingDir: string, plan: ProjectPlan): Promise<voi
 	}
 }
 
+/** Staged directories are private (0700); a published project gets ordinary directory modes. Files keep their staged modes. */
+async function normaliseDirModes(root: string): Promise<void> {
+	const mode = (0o777 & ~process.umask()) | 0o700;
+	const pending = [root];
+	while (pending.length > 0) {
+		const dir = pending.pop() as string;
+		await fs.chmod(dir, mode);
+		for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
+			if (entry.isDirectory()) pending.push(path.join(dir, entry.name));
+		}
+	}
+}
+
 /** True when a create was already renamed into place and holds exactly the planned tree. */
 async function createAlreadyApplied(destRoot: string, plan: ProjectPlan): Promise<boolean> {
 	const stat = await fs.lstat(destRoot).catch(() => undefined);
@@ -983,7 +1041,9 @@ async function opPublishProject(ctx: Ctx): Promise<Record<string, unknown>> {
 		await advanceTo(ctx.journal, operationId, "publishing", "publish-project");
 		try {
 			await writeApplying();
-			await fs.chmod(staging, 0o777 & ~process.umask());
+			// Upload chunks live beside the project staging directory, never inside it.
+			await fs.rm(path.join(stageRoot(ctx, operationId), ".parts"), { recursive: true, force: true });
+			await normaliseDirModes(staging);
 			await publishNewProject(staging, destRoot);
 		} catch (error) {
 			await recordFailure(ctx, operationId, error);
@@ -1444,6 +1504,7 @@ const HANDLERS = new Map<string, Handler>([
 	["inspect", opInspect],
 	["reserve", opReserve],
 	["stage-dir", opStageDir],
+	["stage-status", opStageStatus],
 	["import-session", locked(opImportSession)],
 	["publish-project", locked(opPublishProject)],
 	["launch", locked(opLaunch)],

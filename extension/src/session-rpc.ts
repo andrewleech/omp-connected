@@ -14,6 +14,7 @@ import {
 import type { FileService } from "./files-rpc.js";
 import { RpcCode, RpcError, paramsRecord } from "./protocol.js";
 import { type PromptScheduler, ScheduleError, type ScheduledPrompt } from "./scheduled-prompts.js";
+import type { DestService } from "./transfer/dest-service.js";
 import type { TransferHandlers } from "./transfer/rpc.js";
 
 /** Feature flag advertised in `agent.register` for this request set. */
@@ -37,6 +38,19 @@ export const AUTH_FEATURE = "session.auth.v1";
 export const FILES_TEMP_UPLOAD_FEATURE = "files.temp_upload.v1";
 /** Advertised only when transfer is enabled in config and the send worker is installed. */
 export const TRANSFER_FEATURE = "session.transfer.v1";
+/** Advertised by sessions of a host that accepts incoming transfers; they serve
+ *  transfer.helper, transfer.put and transfer.dest.info. */
+export const TRANSFER_DEST_FEATURE = "transfer.dest.v1";
+
+/** The transfer features to advertise: sending needs `send`, receiving needs `receive`. */
+export function transferFeatures(available: { send: boolean; receive: boolean }): string[] {
+	return [...(available.send ? [TRANSFER_FEATURE] : []), ...(available.receive ? [TRANSFER_DEST_FEATURE] : [])];
+}
+
+/** Host-level methods answered on behalf of the host, not the session. The hub only
+ *  forwards them for an operation it authorised, and the host's own `acceptIncoming`
+ *  setting decides whether they act, so the session's share level does not gate them. */
+const DEST_METHODS: readonly string[] = ["transfer.helper", "transfer.put", "transfer.dest.info"];
 /** Longest accepted answer to a login prompt, in UTF-16 code units. */
 export const MAX_LOGIN_INPUT = 100_000;
 
@@ -168,6 +182,8 @@ export interface SessionRpcDeps {
 	compacting?: () => boolean;
 	/** `transfer.*` handlers; the methods are unknown while absent. */
 	transfer?: TransferHandlers;
+	/** `transfer.helper`, `transfer.put` and `transfer.dest.info`; unknown while absent. */
+	dest?: DestService;
 }
 
 interface ModelRoleConfiguration {
@@ -562,9 +578,15 @@ export function createSessionRpc(deps: SessionRpcDeps): SessionRequestHandler {
 		"files.mkdir": (params) => files.mkdir(params),
 		...(deps.transfer
 			? {
-					"transfer.destinations": (params: unknown) => deps.transfer?.destinations(params),
 					"transfer.plan": (params: unknown) => deps.transfer?.plan(params),
 					"transfer.commit": (params: unknown) => deps.transfer?.commit(params),
+				}
+			: {}),
+		...(deps.dest
+			? {
+					"transfer.helper": (params: unknown) => deps.dest?.helper(params),
+					"transfer.put": (params: unknown) => deps.dest?.put(params),
+					"transfer.dest.info": (params: unknown) => deps.dest?.info(params),
 				}
 			: {}),
 	};
@@ -576,6 +598,7 @@ export function createSessionRpc(deps: SessionRpcDeps): SessionRequestHandler {
 			method !== "session.info" &&
 			method !== "session.model_roles" &&
 			method !== "session.agent_roles" &&
+			!DEST_METHODS.includes(method) &&
 			(await deps.access.current()) !== "control"
 		) {
 			throw new RpcError(RpcCode.Forbidden, "this session is shared view-only");

@@ -30,13 +30,23 @@ export interface HubTransferClient {
 	ack(seq: number): Promise<void>;
 	/** Delivers queued events and revokes the renewal secret. Never throws. */
 	finish(): Promise<void>;
+	/**
+	 * One authenticated request to a worker relay route (`/helper`, `/put`), with the same token renewal as the other calls
+	 * but no retries or fallback: the caller decides. Throws `HubRelayFailure` for network, timeout, abort and rejected credentials.
+	 */
+	relay(
+		method: "POST",
+		path: string,
+		init: { query?: Record<string, string>; json?: unknown; body?: Uint8Array; signal?: AbortSignal; timeoutMs: number },
+	): Promise<{ status: number; body: unknown }>;
 }
 
 export interface HubClientOptions {
 	hubUrl: string;
 	operationId: string;
 	token: string;
-	renewalSecret: string;
+	/** Absent for a short-lived credential (a plan relay) that cannot be renewed. */
+	renewalSecret?: string;
 	fetch?: typeof fetch;
 	/** Extra attempts per call after a network error or 5xx/429. Default 2. */
 	retries?: number;
@@ -54,6 +64,19 @@ const OPERATION_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 
 class HubUnavailable extends Error {}
 
+export type HubRelayFailureKind = "aborted" | "timeout" | "network" | "unauthorised" | "unavailable";
+
+/** The hub could not be reached, or refused the credentials; the transport never hands back a half answer. */
+export class HubRelayFailure extends Error {
+	constructor(
+		readonly kind: HubRelayFailureKind,
+		message: string,
+	) {
+		super(message);
+		this.name = "HubRelayFailure";
+	}
+}
+
 interface HubResponse {
 	status: number;
 	body: unknown;
@@ -68,6 +91,9 @@ export function createNoopHubClient(): HubTransferClient {
 		commands: async () => [],
 		ack: async () => undefined,
 		finish: async () => undefined,
+		relay: async () => {
+			throw new HubRelayFailure("unavailable", "no hub is configured");
+		},
 	};
 }
 
@@ -128,7 +154,7 @@ export function createHubClient(options: HubClientOptions): HubTransferClient {
 
 	/** Exchanges the renewal secret for a new token. False once the secret is revoked or rejected. */
 	async function renew(): Promise<boolean> {
-		if (renewalRevoked) return false;
+		if (renewalRevoked || options.renewalSecret === undefined) return false;
 		const response = await send("POST", "/renew", options.renewalSecret, {});
 		if (response.status === 401) {
 			renewalRevoked = true;
@@ -219,6 +245,54 @@ export function createHubClient(options: HubClientOptions): HubTransferClient {
 			} catch {
 				// Redelivery after a restart is harmless; handlers are idempotent.
 			}
+		},
+		async relay(method, path, init) {
+			const url = new URL(`${base}${path}`);
+			for (const [key, value] of Object.entries(init.query ?? {})) url.searchParams.set(key, value);
+			const attempt = async (bearer: string): Promise<HubResponse> => {
+				const timeout = AbortSignal.timeout(init.timeoutMs);
+				const signal = init.signal ? AbortSignal.any([timeout, init.signal]) : timeout;
+				let response: Response;
+				try {
+					response = await doFetch(url.toString(), {
+						method,
+						headers: {
+							authorization: `Bearer ${bearer}`,
+							...(init.json !== undefined && { "content-type": "application/json" }),
+							...(init.body !== undefined && { "content-type": "application/octet-stream" }),
+						},
+						...(init.json !== undefined && { body: JSON.stringify(init.json) }),
+						...(init.body !== undefined && { body: init.body }),
+						signal,
+					});
+				} catch (error) {
+					if (init.signal?.aborted) throw new HubRelayFailure("aborted", "the request was aborted");
+					if (timeout.aborted) throw new HubRelayFailure("timeout", "the hub did not answer in time");
+					throw new HubRelayFailure("network", error instanceof Error ? error.message : String(error));
+				}
+				let parsed: unknown;
+				try {
+					parsed = await response.json();
+				} catch {
+					parsed = undefined;
+				}
+				return { status: response.status, body: parsed };
+			};
+			let response = await attempt(token);
+			if (response.status === 401) {
+				const code = isRecord(response.body) ? response.body.code : undefined;
+				if (code === "token-expired" || code === "token-invalid") {
+					let renewed = false;
+					try {
+						renewed = await renew();
+					} catch (error) {
+						throw new HubRelayFailure("network", error instanceof Error ? error.message : String(error));
+					}
+					if (renewed) response = await attempt(token);
+				}
+			}
+			if (response.status === 401) throw new HubRelayFailure("unauthorised", "the hub rejected the operation credentials");
+			return response;
 		},
 		async finish() {
 			if (finished) return;

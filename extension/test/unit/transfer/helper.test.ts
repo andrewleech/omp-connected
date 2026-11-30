@@ -1695,3 +1695,185 @@ describe("inspect session.replayable", () => {
 		expect(fail(await call(inspectReq({ operationId: "../x" }), withFile)).code).toBe("invalid-request");
 	});
 });
+
+describe("stage-dir totalBytes and stage-status", () => {
+	test("stage-dir persists a declared total, echoes it and keeps it when omitted later", async () => {
+		const op = newOp();
+		await reserve(op);
+		expect((await ok({ op: "stage-dir", operationId: op })).totalBytes).toBeNull();
+		const declared = await ok({ op: "stage-dir", operationId: op, totalBytes: 1234 });
+		expect(declared.totalBytes).toBe(1234);
+		expect(JSON.parse(await readFile(join(journalDir, op, "stage.json"), "utf8"))).toEqual({ totalBytes: 1234 });
+		expect((await stat(join(journalDir, op, "stage.json"))).mode & 0o777).toBe(0o600);
+		expect((await ok({ op: "stage-dir", operationId: op })).totalBytes).toBe(1234);
+		expect((await ok({ op: "stage-dir", operationId: op, totalBytes: 0 })).totalBytes).toBe(0);
+		expect(JSON.parse(await readFile(join(journalDir, op, "stage.json"), "utf8"))).toEqual({ totalBytes: 0 });
+	});
+
+	test("stage-dir rejects a malformed totalBytes before creating anything", async () => {
+		const op = newOp();
+		await reserve(op);
+		for (const totalBytes of [-1, 1.5, "5", null, 2 ** 60, true, [1]]) {
+			expect(fail(await call({ op: "stage-dir", operationId: op, totalBytes })).code).toBe("invalid-request");
+		}
+		await expect(stat(join(journalDir, op))).rejects.toThrow();
+	});
+
+	test("stage-status lists regular files by relative POSIX path and sums their sizes", async () => {
+		const op = newOp();
+		await reserve(op);
+		expect(await ok({ op: "stage-status", operationId: op })).toMatchObject({ files: [], totalBytes: 0 });
+		const staged = await ok({ op: "stage-dir", operationId: op });
+		expect(await ok({ op: "stage-status", operationId: op })).toMatchObject({ files: [], totalBytes: 0 });
+		await writeFile(staged.archivePath as string, "tar");
+		const project = staged.projectStaging as string;
+		await mkdir(join(project, "sub"), { recursive: true });
+		await writeFile(join(project, "a.txt"), "hello");
+		await writeFile(join(project, "sub", "b.txt"), "b");
+		const reply = await ok({ op: "stage-status", operationId: op });
+		expect(reply.files).toEqual([
+			{ path: "archive/session.tar", size: 3 },
+			{ path: "project/a.txt", size: 5 },
+			{ path: "project/sub/b.txt", size: 1 },
+		]);
+		expect(reply.totalBytes).toBe(9);
+	});
+
+	test("stage-status does not follow or list symlinks", async () => {
+		const op = newOp();
+		await reserve(op);
+		const staged = await ok({ op: "stage-dir", operationId: op });
+		const project = staged.projectStaging as string;
+		await mkdir(join(root, "victim-dir"), { recursive: true });
+		await writeFile(join(root, "victim-dir", "secret.txt"), "secret");
+		await writeFile(join(root, "victim-file"), "secret");
+		await symlink(join(root, "victim-dir"), join(project, "dirlink"));
+		await symlink(join(root, "victim-file"), join(project, "filelink"));
+		await writeFile(join(project, "real.txt"), "x");
+		const reply = await ok({ op: "stage-status", operationId: op });
+		expect(reply.files).toEqual([{ path: "project/real.txt", size: 1 }]);
+		expect(reply.totalBytes).toBe(1);
+	});
+
+	test("stage-status needs a destination record and a valid id, and does not change state", async () => {
+		expect(fail(await call({ op: "stage-status", operationId: "no-such-op" })).code).toBe("operation-not-found");
+		expect(fail(await call({ op: "stage-status", operationId: "../x" })).code).toBe("invalid-request");
+		const op = newOp();
+		await reserve(op);
+		await ok({ op: "stage-status", operationId: op });
+		expect((await journal().load(op))?.state).toBe("prepared");
+	});
+});
+
+describe("request policy bounds the session cwd", () => {
+	async function stagedOperation(): Promise<string> {
+		const op = newOp();
+		await reserve(op);
+		const staged = await ok({ op: "stage-dir", operationId: op });
+		await writeFile(staged.archivePath as string, "tar");
+		return op;
+	}
+
+	test("import-session refuses a cwd outside the policy's allowed roots and unpacks nothing", async () => {
+		const op = await stagedOperation();
+		const cwd = join(home, "proj");
+		await mkdir(cwd, { recursive: true });
+		const policy = { allowedRoots: [join(home, "work")], protectedPaths: [] };
+		expect(fail(await call({ op: "import-session", operationId: op, sessionId: SID, cwd, policy })).code).toBe("path-policy");
+		expect(ompCalls.some((c) => c[1] === "unpack")).toBe(false);
+		expect((await journal().load(op))?.state).toBe("prepared");
+	});
+
+	test("import-session accepts a cwd under an allowed root outside the home", async () => {
+		const op = await stagedOperation();
+		const cwd = join(root, "outside-home", "proj");
+		const policy = { allowedRoots: [join(root, "outside-home")], protectedPaths: [] };
+		const reply = await ok({ op: "import-session", operationId: op, sessionId: SID, cwd, policy });
+		expect(reply.state).toBe("publishing");
+		expect(ompCalls.find((c) => c[1] === "unpack")).toContain(cwd);
+	});
+
+	test("the same cwd is refused without that root, using the default roots", async () => {
+		const op = await stagedOperation();
+		const cwd = join(root, "outside-home", "proj");
+		expect(fail(await call({ op: "import-session", operationId: op, sessionId: SID, cwd })).code).toBe("path-policy");
+	});
+
+	test("a request policy cannot drop the built-in protected paths for cwd", async () => {
+		const op = await stagedOperation();
+		const policy = { allowedRoots: ["~"], protectedPaths: [] };
+		for (const cwd of [join(home, ".ssh", "p"), join(home, ".omp", "agent"), join(home, ".local", "state", "x")]) {
+			expect(fail(await call({ op: "import-session", operationId: op, sessionId: SID, cwd, policy })).code).toBe("path-policy");
+		}
+	});
+
+	test("launch applies the request policy to cwd before consuming the intent", async () => {
+		const op = newOp();
+		const { sessionFile, cwd } = await importedOperation(op);
+		const policy = { allowedRoots: [join(home, "work")], protectedPaths: [] };
+		const reply = await call({ op: "launch", operationId: op, sessionFile, cwd, name: "moved", nonce: "pol-1", policy });
+		expect(fail(reply).code).toBe("path-policy");
+		expect(spawns).toHaveLength(0);
+		expect((await journal().load(op))?.launch).toBeUndefined();
+		expect(await ok({ op: "launch", operationId: op, sessionFile, cwd, name: "moved", nonce: "pol-1" })).toMatchObject({ launched: true });
+	});
+
+	test("a malformed policy on import-session is invalid-request", async () => {
+		const op = await stagedOperation();
+		const cwd = join(home, "proj");
+		expect(fail(await call({ op: "import-session", operationId: op, sessionId: SID, cwd, policy: "x" })).code).toBe("invalid-request");
+		expect(fail(await call({ op: "import-session", operationId: op, sessionId: SID, cwd, policy: { allowedRoots: [1] } })).code).toBe("invalid-request");
+	});
+});
+
+describe("upload chunk directory and published modes", () => {
+	test("stage-status skips the stage-level .parts directory but lists a project's own .parts", async () => {
+		const op = newOp();
+		await reserve(op);
+		const staged = await ok({ op: "stage-dir", operationId: op });
+		await mkdir(join(staged.stagingRoot as string, ".parts"), { recursive: true });
+		await writeFile(join(staged.stagingRoot as string, ".parts", "abc.part"), "partial");
+		await mkdir(join(staged.projectStaging as string, ".parts"), { recursive: true });
+		await writeFile(join(staged.projectStaging as string, ".parts", "keep.txt"), "kept");
+		await writeFile(join(staged.projectStaging as string, "a.txt"), "a");
+		const reply = await ok({ op: "stage-status", operationId: op });
+		expect(reply.files).toEqual([
+			{ path: "project/.parts/keep.txt", size: 4 },
+			{ path: "project/a.txt", size: 1 },
+		]);
+		expect(reply.totalBytes).toBe(5);
+	});
+
+	test("create removes stage/.parts, keeps a project's own .parts, and publishes ordinary directory modes", async () => {
+		const src = join(root, "modes-src");
+		await mkdir(join(src, "sub", "deep"), { recursive: true });
+		await mkdir(join(src, ".parts"), { recursive: true });
+		await writeFile(join(src, ".parts", "x.txt"), "x");
+		await writeFile(join(src, "a.txt"), "a");
+		await writeFile(join(src, "sub", "deep", "b.txt"), "b");
+		const plan = diffManifests(await buildManifest(src), undefined, "create");
+		const op = newOp();
+		await reserve(op, { planDigest: plan.digest, projectMode: "create" });
+		const staged = await ok({ op: "stage-dir", operationId: op });
+		await cp(src, staged.projectStaging as string, { recursive: true });
+		await chmod(join(staged.projectStaging as string, "a.txt"), 0o640);
+		// Staged directories are private, as transfer.put creates them.
+		for (const dir of [staged.projectStaging as string, join(staged.projectStaging as string, "sub"), join(staged.projectStaging as string, "sub", "deep"), join(staged.projectStaging as string, ".parts")]) {
+			await chmod(dir, 0o700);
+		}
+		await mkdir(join(staged.stagingRoot as string, ".parts"), { recursive: true });
+		await writeFile(join(staged.stagingRoot as string, ".parts", "abc.part"), "partial");
+
+		const dest = join(home, "modes", "proj");
+		await ok({ op: "publish-project", operationId: op, mode: "create", destRoot: dest, plan });
+
+		await expect(stat(join(staged.stagingRoot as string, ".parts"))).rejects.toThrow();
+		expect(await readFile(join(dest, ".parts", "x.txt"), "utf8")).toBe("x");
+		const umask = process.umask();
+		const expectedDir = ((0o777 & ~umask) | 0o700) & 0o777;
+		for (const dir of [dest, join(dest, "sub"), join(dest, "sub", "deep"), join(dest, ".parts")]) {
+			expect((await stat(dir)).mode & 0o777).toBe(expectedDir);
+		}
+		expect((await stat(join(dest, "a.txt"))).mode & 0o777).toBe(0o640);
+	});
+});
