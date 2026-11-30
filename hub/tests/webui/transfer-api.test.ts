@@ -516,7 +516,7 @@ describe("transfer API error mapping", () => {
     );
     expect(error.kind).toBe("rate-limited");
     expect(error.retryAfterMs).toBe(3000);
-    expect(error.message).toBe("Too many transfer requests. Try again in 3s.");
+    expect(error.message).toBe("Too many requests. Try again in 3s.");
   });
 
   test("other statuses map to kinds", async () => {
@@ -564,7 +564,7 @@ describe("error helpers", () => {
 
   test("a rate-limit message without a delay stays generic", () => {
     expect(transferErrorMessage("rate-limited", undefined)).toBe(
-      "Too many transfer requests.",
+      "Too many requests.",
     );
   });
 });

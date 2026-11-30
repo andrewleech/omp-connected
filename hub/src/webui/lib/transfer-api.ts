@@ -227,19 +227,14 @@ export function transferErrorMessage(
         retryMs === undefined
           ? ""
           : ` Try again in ${Math.ceil(retryMs / 1000)}s.`;
-      return `Too many transfer requests.${wait}`;
+      return `Too many requests.${wait}`;
     }
     case "unsupported":
-      return (
-        hubMessage ||
-        "This session does not support Send to host. Restart it with the updated omp-connected extension."
-      );
+      return hubMessage || "This session needs an update. Restart it.";
     case "duplicate":
-      return (
-        hubMessage || "A transfer for this session is already in progress."
-      );
+      return hubMessage || "A transfer is already running for this session.";
     case "forbidden":
-      return hubMessage || "Send to host needs control access to this session.";
+      return hubMessage || "You need control access to send this session.";
     case "timeout":
       return hubMessage || "The session did not answer in time. Try again.";
     case "unreachable":
@@ -289,7 +284,7 @@ export function parsePlanResult(raw: unknown): TransferPlanView {
   const digest = str(result.digest);
   if (!planId || !digest || !PROJECT_MODES.includes(str(plan.mode)))
     throw new TransferApiError(
-      "The host returned an incomplete transfer plan",
+      "The host sent an incomplete plan.",
       502,
       "invalid",
     );

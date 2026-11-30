@@ -114,7 +114,6 @@ const destDefaults: Handlers = {
   "transfer.dest.info": () => ({
     home: "/home/user",
     hostId: DEST_HOST,
-    allowedRoots: ["~"],
     hasHelper: true,
   }),
   "transfer.helper": (params) => ({ ok: true, echo: params.request }),
@@ -286,7 +285,9 @@ describe("transfer-routes: forwarding and gates", () => {
     ] as const) {
       const response = await sessionPost(env, route, body);
       expect(response.status).toBe(501);
-      expect((await json(response)).error).toContain(SESSION_TRANSFER_FEATURE);
+      expect((await json(response)).error).toBe(
+        "This session needs an update. Restart it to update omp-connected.",
+      );
     }
     expect(env.calls).toEqual([]);
     expect(env.store.list()).toEqual([]);
@@ -482,7 +483,9 @@ describe("transfer-routes: commit", () => {
     const first = await start(env);
     const second = await sessionPost(env, "commit", commitBody);
     expect(second.status).toBe(409);
-    expect((await json(second)).error).toContain(first.id);
+    expect((await json(second)).error).toBe(
+      "A transfer is already running for this session.",
+    );
     expect(
       env.calls.filter((c) => c.method === "transfer.commit"),
     ).toHaveLength(1);
@@ -1511,7 +1514,6 @@ function infoOf(
   return () => ({
     home: `/home/${hostId}`,
     hostId,
-    allowedRoots: ["~"],
     hasHelper: true,
     ...fields,
   });
@@ -1564,31 +1566,31 @@ describe("transfer-routes: hub-computed destinations", () => {
         hostId: "user@host-b",
         label: "user@host-b",
         available: false,
-        reason: expect.stringContaining(TRANSFER_DEST_FEATURE),
+        reason: "restart ompc there",
       },
       {
         hostId: "user@host-d",
         label: "user@host-d",
         available: false,
-        reason: expect.stringContaining("ompc-transfer-helper"),
+        reason: "omp-connected not installed",
       },
       {
         hostId: "user@host-e",
         label: "user@host-e",
         available: false,
-        reason: "the destination query failed on this host",
+        reason: "no answer",
       },
       {
         hostId: "user@host-f",
         label: "user@host-f",
         available: false,
-        reason: expect.stringContaining("did not answer"),
+        reason: "no answer",
       },
       {
         hostId: "user@host-g",
         label: "user@host-g",
         available: false,
-        reason: expect.stringContaining("invalid"),
+        reason: "no answer",
       },
       {
         hostId: DEST_HOST,
@@ -1633,7 +1635,6 @@ describe("transfer-routes: hub-computed destinations", () => {
             return {
               home: "/home/user",
               hostId: DEST_HOST,
-              allowedRoots: ["~"],
               hasHelper: true,
             };
           },
@@ -2226,77 +2227,6 @@ describe("transfer-routes: put relay", () => {
     expect(destCallsOf(env, "transfer.put")).toHaveLength(2);
   });
 
-  test("caps the bytes staged per operation without counting a repeated chunk twice", async () => {
-    const env = setup({}, { routes: { maxOperationBytes: 10 } });
-    const started = await start(env);
-    const put = (stagePath: string, offset: number, body: string) =>
-      putChunk(
-        env,
-        started.id,
-        started.token,
-        { stagePath, offset: String(offset) },
-        body,
-      );
-    expect((await put("a", 0, "abcdef")).status).toBe(200);
-    const over = await put("b", 0, "abcdef");
-    expect(over.status).toBe(413);
-    expect((await json(over)).code).toBe("operation-byte-cap");
-    expect((await put("a", 0, "abcdef")).status).toBe(200);
-    expect((await put("a", 6, "wxyz")).status).toBe(200);
-    expect((await put("a", 10, "!")).status).toBe(413);
-    expect(destCallsOf(env, "transfer.put")).toHaveLength(3);
-  });
-
-  test("a chunk the destination refused does not use up the cap", async () => {
-    let refuse = true;
-    const env = setup(
-      {},
-      {
-        routes: { maxOperationBytes: 6 },
-        dest: {
-          "transfer.put": (params) => {
-            if (refuse) {
-              refuse = false;
-              throw new RpcFault(-32006, "busy");
-            }
-            return { ok: true, size: Number(params.offset) + 6 };
-          },
-        },
-      },
-    );
-    const started = await start(env);
-    const put = (stagePath: string) =>
-      putChunk(
-        env,
-        started.id,
-        started.token,
-        { stagePath, offset: "0" },
-        "abcdef",
-      );
-    const refused = await put("a");
-    expect(refused.status).toBe(409);
-    expect((await json(refused)).code).toBe("destination-error");
-    expect((await put("a")).status).toBe(200);
-    expect((await put("b")).status).toBe(413);
-  });
-
-  test("the cap starts again after the operation ends", async () => {
-    const env = setup({}, { routes: { maxOperationBytes: 6 } });
-    const started = await start(env);
-    const put = (stagePath: string) =>
-      putChunk(
-        env,
-        started.id,
-        started.token,
-        { stagePath, offset: "0" },
-        "abcdef",
-      );
-    expect((await put("a")).status).toBe(200);
-    expect((await put("b")).status).toBe(413);
-    await event(env, started, { state: "rolled-back" });
-    expect((await put("b")).status).toBe(200);
-  });
-
   test("answers 503 for an offline destination, 504 for a silent one, and frees the slot", async () => {
     const env = setup(
       {},
@@ -2362,7 +2292,7 @@ describe("transfer-routes: destination list hardening", () => {
       hostId: "user@host-b",
       label: "user@host-b",
       available: false,
-      reason: "the host reported a different host id",
+      reason: "no answer",
     });
   });
 
@@ -2567,7 +2497,7 @@ describe("transfer-routes: helper identity and limits", () => {
     ).toBe(200);
   });
 
-  test("a plan credential carries no operation or session identity", async () => {
+  test("a plan credential cannot carry an operation id but may inspect a session project", async () => {
     const env = setup();
     expect(
       (await sessionPost(env, "plan", { destination: DEST_HOST })).status,
@@ -2581,19 +2511,29 @@ describe("transfer-routes: helper identity and limits", () => {
         { request },
         credential?.token,
       );
-    for (const extra of [
-      { operationId: "x" },
-      { sessionId: "s" },
-      { sessionId: null },
-    ]) {
-      const response = await send({ op: "inspect", ...extra });
-      expect(response.status).toBe(400);
-      expect((await json(response)).code).toBe("plan-request-identity");
-    }
+    const refused = await send({
+      op: "inspect",
+      projectPath: "/home/user/project",
+      operationId: "x",
+    });
+    expect(refused.status).toBe(400);
+    const body = await json(refused);
+    expect(body.code).toBe("plan-request-identity");
+    expect(body.error).toBe("A plan request cannot carry an operation id.");
     expect(destCallsOf(env, "transfer.helper")).toEqual([]);
+    const inspect = {
+      op: "inspect",
+      projectPath: "/home/user/project",
+      exclude: ["node_modules"],
+      sessionId: "11111111-1111-4111-8111-111111111111",
+    };
+    expect((await send(inspect)).status).toBe(200);
     expect(
       (await send({ op: "inspect", path: "/home/user/project" })).status,
     ).toBe(200);
+    expect(destCallsOf(env, "transfer.helper")[0]?.params).toEqual({
+      request: inspect,
+    });
   });
 
   test("allows one helper request in flight per operation", async () => {
@@ -2704,21 +2644,6 @@ describe("transfer-routes: helper identity and limits", () => {
     );
     expect(destCallsOf(env, "transfer.helper")).toHaveLength(1);
   });
-
-  test("caps the files one operation may stage", async () => {
-    const env = setup({}, { routes: { maxOperationFiles: 2 } });
-    const started = await start(env);
-    const put = (stagePath: string) =>
-      putChunk(env, started.id, started.token, { stagePath, offset: "0" }, "x");
-    expect((await put("a")).status).toBe(200);
-    expect((await put("b")).status).toBe(200);
-    const refused = await put("c");
-    expect(refused.status).toBe(413);
-    expect((await json(refused)).code).toBe("file-count-cap");
-    // A file already staged is not a new file.
-    expect((await put("a")).status).toBe(200);
-    expect(destCallsOf(env, "transfer.put")).toHaveLength(3);
-  });
 });
 
 describe("transfer-routes: worker bodies are read after the token check", () => {
@@ -2756,7 +2681,7 @@ describe("transfer-routes: worker bodies are read after the token check", () => 
         "{not json",
       );
       expect(response.status).toBe(400);
-      expect((await json(response)).error).toBe("body must be JSON");
+      expect((await json(response)).error).toBe("The body must be JSON.");
     }
   });
 

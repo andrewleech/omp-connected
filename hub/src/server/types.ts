@@ -699,7 +699,6 @@ export type TransferDestinationsResult = TransferDestination[];
 export interface TransferDestInfo {
   home: string;
   hostId: string;
-  allowedRoots: string[];
   hasHelper: boolean;
 }
 /** `transfer.helper`: one request for the destination's transfer helper. */

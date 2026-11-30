@@ -304,7 +304,7 @@ const transferDestinations = [
     hostId: "offline-host",
     label: "offline-host",
     available: false,
-    reason: "ompc-transfer-helper is not installed on this host",
+    reason: "omp-connected not installed",
   },
 ];
 const transferSequence = [
@@ -400,11 +400,9 @@ async function transferApi(
       return Response.json({ error: "unknown destination" }, { status: 400 });
     const defaultPath = `${destination.home}/writer`;
     const path = body.destinationPath ?? defaultPath;
-    if (!path.startsWith(`${destination.home}/`))
+    if (!path.startsWith("/") && !path.startsWith("~/"))
       return Response.json(
-        {
-          error: `${path} is outside the allowed roots of ${destination.label}`,
-        },
+        { error: `${path} is not an absolute path` },
         { status: 400 },
       );
     // Only the default path holds an existing project.

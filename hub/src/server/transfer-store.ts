@@ -236,7 +236,7 @@ export class TransferStore {
           (record.host === input.host && record.instance === input.instance))
       )
         throw new TransferRequestError(
-          `transfer ${record.id} is already in progress for this session`,
+          "A transfer is already running for this session.",
           409,
         );
     }
@@ -366,7 +366,7 @@ export class TransferStore {
     payload: Record<string, unknown>,
   ): TransferCommand {
     if (this.require(id).finished)
-      throw new TransferRequestError("transfer is finished", 409);
+      throw new TransferRequestError("The transfer has finished.", 409);
     const record = this.update(id, (next) => {
       const seq = (next.commands.at(-1)?.seq ?? 0) + 1;
       next.commands.push({ seq, type, payload, createdAt: this.iso() });
@@ -386,8 +386,7 @@ export class TransferStore {
   /** Marks one command acknowledged; repeating an ack changes nothing. */
   ackCommand(id: string, seq: number): void {
     const command = this.require(id).commands.find((c) => c.seq === seq);
-    if (!command)
-      throw new TransferRequestError(`command ${seq} not found`, 404);
+    if (!command) throw new TransferRequestError("Command not found.", 404);
     if (command.ackedAt !== undefined) return;
     this.update(id, (record) => {
       const target = record.commands.find((c) => c.seq === seq);
@@ -414,11 +413,11 @@ export class TransferStore {
   abandon(id: string): void {
     const current = this.require(id);
     if (current.finished || isTerminalState(current.state))
-      throw new TransferRequestError("transfer is already finished", 409);
+      throw new TransferRequestError("The transfer has already finished.", 409);
     const silent = this.now() - Date.parse(current.updatedAt);
     if (current.workerStarted && silent < TRANSFER_ABANDON_AFTER_MS)
       throw new TransferRequestError(
-        "transfer worker is still active; wait before abandoning it",
+        "The worker is still active; wait before abandoning.",
         409,
       );
     const at = this.iso();
@@ -429,7 +428,7 @@ export class TransferStore {
       record.error = {
         code: "abandoned",
         message:
-          "Transfer abandoned on the hub; the source session may need `ompc-send recover`.",
+          "Abandoned; run ompc-send recover on the source host if needed.",
         at,
       };
       record.finished = true;
@@ -441,8 +440,7 @@ export class TransferStore {
 
   private require(id: string): TransferRecord {
     const record = this.records.get(id);
-    if (!record)
-      throw new TransferRequestError(`transfer '${id}' not found`, 404);
+    if (!record) throw new TransferRequestError("Transfer not found.", 404);
     return record;
   }
 

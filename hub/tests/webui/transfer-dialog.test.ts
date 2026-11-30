@@ -24,6 +24,7 @@ import {
   changePreviewSummary,
   commitBlockers,
   commitOutcomeUnknown,
+  defaultDestinationPath,
   destinationLabel,
   destinationOptionText,
   downtimeNotice,
@@ -74,12 +75,12 @@ const OFFLINE: TransferDestination = {
   hostId: "user@idle-host",
   label: "idle-host",
   available: false,
-  reason: "ompc-transfer-helper is not installed on this host",
+  reason: "omp-connected not installed",
 };
 
 /** The state right after choosing the default host. */
-function chosen(): DialogState {
-  const loaded = reduceDialog(initialDialogState(), {
+function chosen(sourceCwd = ""): DialogState {
+  const loaded = reduceDialog(initialDialogState(sourceCwd), {
     type: "destinations-loaded",
     destinations: [DESTINATION, OTHER, OFFLINE],
   });
@@ -275,7 +276,7 @@ describe("conflict box", () => {
     expect([...CONFLICT_CHOICES]).toEqual(["update", "session-only", "cancel"]);
     expect(CONFLICT_LABELS).toEqual({
       update: "Update project",
-      "session-only": "Leave project untouched; transfer session only",
+      "session-only": "Send the session only",
       cancel: "Cancel",
     });
   });
@@ -326,9 +327,7 @@ describe("conflict box", () => {
     const waiting = planState(sessionOnlyPlan, { choice: "update" });
     const action = primaryAction(waiting, false);
     expect(action.disabled).toBe(true);
-    expect(action.reasons).toContain(
-      "The preview does not match the selected project option.",
-    );
+    expect(action.reasons).toContain("The preview does not match your choice.");
     const loading = planState(sessionOnlyPlan, {
       choice: "update",
       pendingPlan: { seq: 2, projectMode: "update" },
@@ -388,7 +387,7 @@ describe("commit enabling", () => {
     });
     const reasons = commitBlockers(planState(plan), false);
     expect(reasons).toEqual([
-      "1 project conflict must be resolved on the destination, then plan again.",
+      "Fix 1 project conflict on the destination, then plan again.",
     ]);
     expect(primaryAction(planState(plan), false).disabled).toBe(true);
   });
@@ -399,21 +398,21 @@ describe("commit enabling", () => {
       skippedSymlinks: ["a"],
     });
     expect(incompleteReasons(plan)).toEqual([
-      "2 referenced assets missing",
-      "1 artifact symlink skipped",
+      "2 assets missing",
+      "1 symlink skipped",
     ]);
     expect(commitBlockers(planState(plan), false)).toEqual([
-      "Accept the incomplete archive to continue.",
+      "Accept the missing items to continue.",
     ]);
     expect(
       commitBlockers(planState(plan, { acceptIncomplete: true }), false),
     ).toEqual([]);
   });
 
-  test("references outside the archive count as incomplete", () => {
+  test("references outside the session count as incomplete", () => {
     expect(
       incompleteReasons(makePlan({ externalReferences: ["/home/user/x"] })),
-    ).toEqual(["1 reference to history or paths outside the archive"]);
+    ).toEqual(["1 reference outside the session"]);
   });
 
   test("a busy agent blocks the commit with the reason", () => {
@@ -518,9 +517,9 @@ describe("step machine", () => {
       requested: "update",
       plan: makePlan({ destinationExists: true, mode: "session-only" }),
     });
-    expect(next.error).toContain('planned "session-only" instead of "update"');
+    expect(next.error).toContain("The preview does not match your choice.");
     expect(commitBlockers(next, false)).toContain(
-      "The preview does not match the selected project option.",
+      "The preview does not match your choice.",
     );
   });
 
@@ -732,7 +731,7 @@ describe("plan facts", () => {
       ["Nested histories", "2"],
       ["Session size", "2.0 KiB"],
       ["Destination runtime", "1.2.3 (incompatible)"],
-      ["Git state", "Uncommitted changes on the destination project"],
+      ["Git state", "Uncommitted changes there"],
     ]);
   });
 
@@ -794,9 +793,7 @@ describe("recover actions", () => {
       (o) => o.action === "resume",
     );
     expect(option?.label).toBe("Resume transfer");
-    expect(option?.description).toBe(
-      "Continues the transfer from the last confirmed step.",
-    );
+    expect(option?.description).toBe("Continues from the last step.");
   });
 
   test("a failed launch offers retry and a checked rollback", () => {
@@ -866,14 +863,14 @@ describe("cancel", () => {
     const info = cancelInfo(makeView({ state: "publishing" }));
     expect(info.available).toBe(true);
     expect(info.label).toBe("Request safe stop");
-    expect(info.explanation).toContain("recorded boundary");
+    expect(info.explanation).toContain("safe point");
   });
 
   test("once the destination starts it points to a reverse transfer", () => {
     for (const state of ["published", "destination-starting"] as const) {
       const info = cancelInfo(makeView({ state }));
       expect(info.available).toBe(true);
-      expect(info.explanation).toContain("send it back");
+      expect(info.explanation).toContain("send the session back");
     }
   });
 
@@ -974,7 +971,7 @@ describe("progress", () => {
     expect(downtimeNotice(makeView({ state: "prepared" }))).toBeNull();
     expect(downtimeNotice(makeView({ state: "completed" }))).toBeNull();
     expect(downtimeNotice(makeView({ state: "source-stopping" }))).toContain(
-      "Closing this window does not stop the transfer",
+      "stays stopped until the destination starts",
     );
     expect(downtimeNotice(failed("source-stopped"))).toContain(
       "recovery action",
@@ -1270,10 +1267,10 @@ describe("destination dropdown", () => {
   test("an unavailable host shows its reason and cannot be selected", () => {
     expect(destinationOptionText(DESTINATION)).toBe("worker");
     expect(destinationOptionText(OFFLINE)).toBe(
-      "idle-host (unavailable: ompc-transfer-helper is not installed on this host)",
+      "idle-host (unavailable: omp-connected not installed)",
     );
     expect(destinationOptionText({ ...OFFLINE, reason: undefined })).toBe(
-      "idle-host (unavailable: cannot receive transfers)",
+      "idle-host (unavailable: no answer)",
     );
     const loaded = reduceDialog(initialDialogState(), {
       type: "destinations-loaded",
@@ -1295,10 +1292,10 @@ describe("destination dropdown", () => {
 
   test("the empty state tells the user to update the destination host", () => {
     expect(NO_DESTINATION_MESSAGE).toBe(
-      "No other host with a connected ompc session is available for incoming transfers.",
+      "No other host is available to receive this session.",
     );
     expect(UPDATE_HOST_HELP).toBe(
-      "A destination host needs the updated omp-connected extension and a restarted ompc session.",
+      "Install or update omp-connected there and restart ompc.",
     );
   });
 
@@ -1314,7 +1311,7 @@ describe("destination dropdown", () => {
     expect(state.step).toBe("planning");
     expect(state.destination).toBe("worker-host");
     expect(state.home).toBe("/home/user");
-    expect(state.path).toBe("");
+    expect(state.path).toBe("/home/user");
     expect(pendingPlanRequest(state)).toEqual({ destination: "worker-host" });
   });
 
@@ -1330,7 +1327,7 @@ describe("destination dropdown", () => {
     expect(state.step).toBe("planning");
     expect(state.destination).toBe("other-host");
     expect(state.plan).toBeNull();
-    expect(state.path).toBe("");
+    expect(state.path).toBe("/home/other");
     expect(state.pathEdited).toBe(false);
     expect(state.pathDirty).toBe(false);
     expect(state.home).toBe("/home/other");
@@ -1365,7 +1362,7 @@ describe("destination path", () => {
     expect(pathInputState(state)).toEqual({
       visible: true,
       disabled: false,
-      hint: "Home on the destination: /home/user",
+      hint: "Home there: /home/user",
     });
   });
 
@@ -1378,8 +1375,8 @@ describe("destination path", () => {
     expect(pathInputState(progress).visible).toBe(false);
   });
 
-  test("the field is locked before the default is known and while sending", () => {
-    expect(pathInputState(chosen()).disabled).toBe(true);
+  test("the field is editable once a host is chosen and locked while sending", () => {
+    expect(pathInputState(chosen()).disabled).toBe(false);
     const committing = reduceDialog(planned(), {
       type: "commit-requested",
       agentBusy: false,
@@ -1391,6 +1388,47 @@ describe("destination path", () => {
   test("the home hint is empty when the home is unknown", () => {
     const state = { ...planned(), home: "" };
     expect(pathInputState(state).hint).toBe("");
+  });
+
+  test("the default path maps the source home to the destination home", () => {
+    expect(defaultDestinationPath("/home/alice/src/foo", "/home/bob")).toBe(
+      "/home/bob/src/foo",
+    );
+    expect(defaultDestinationPath("/Users/anl/src/foo", "/home/bob/")).toBe(
+      "/home/bob/src/foo",
+    );
+    expect(defaultDestinationPath("/home/alice", "/home/bob")).toBe("/home/bob");
+    expect(defaultDestinationPath("/srv/app", "/home/bob")).toBe("/srv/app");
+    expect(defaultDestinationPath("/home/alice/src/foo", "")).toBe(
+      "/home/alice/src/foo",
+    );
+    expect(defaultDestinationPath("", "/home/bob")).toBe("/home/bob");
+  });
+
+  test("a chosen host fills the path box, even when planning fails", () => {
+    const state = chosen("/home/alice/src/foo");
+    expect(state.path).toBe("/home/user/src/foo");
+    expect(state.pathEdited).toBe(false);
+    expect(pendingPlanRequest(state)).toEqual({ destination: "worker-host" });
+    const failed = reduceDialog(state, {
+      type: "plan-failed",
+      seq: 1,
+      message: "no answer",
+    });
+    expect(failed.path).toBe("/home/user/src/foo");
+    expect(pathInputState(failed).disabled).toBe(false);
+  });
+
+  test("the typed path is sent whole, never joined under the home", () => {
+    for (const path of ["/home/alice/src/foo", "/srv/other", "~/work/foo"]) {
+      const edited = reduceDialog(planned(), { type: "edit-path", path });
+      const state = reduceDialog(edited, { type: "commit-path" });
+      expect(state.path).toBe(path);
+      expect(pendingPlanRequest(state)).toEqual({
+        destination: "worker-host",
+        destinationPath: path,
+      });
+    }
   });
 
   test("typing marks the path edited, blocks commit and makes older answers stale", () => {
@@ -1405,14 +1443,17 @@ describe("destination path", () => {
     expect(edited.pendingPlan).toBeNull();
     expect(edited.planSeq).toBe(state.planSeq + 1);
     expect(commitBlockers(edited, false)).toContain(
-      "The destination path changed; it is being planned.",
+      "The path changed. Planning again.",
     );
     expect(primaryAction(edited, false).disabled).toBe(true);
   });
 
-  test("there is nothing to edit before the first plan answers", () => {
+  test("the default path can be edited before the first plan answers", () => {
     const state = chosen();
-    expect(reduceDialog(state, { type: "edit-path", path: "/x" })).toBe(state);
+    const edited = reduceDialog(state, { type: "edit-path", path: "/x" });
+    expect(edited.path).toBe("/x");
+    expect(edited.pathEdited).toBe(true);
+    expect(edited.pendingPlan).toBeNull();
   });
 
   test("the debounced re-plan sends the typed path and trims it", () => {
@@ -1479,19 +1520,19 @@ describe("destination path", () => {
   test("a failed path plan keeps the host and the typed path for correction", () => {
     const edited = reduceDialog(planned(), {
       type: "edit-path",
-      path: "/etc/elsewhere",
+      path: "elsewhere",
     });
     const planning = reduceDialog(edited, { type: "commit-path" });
     const state = reduceDialog(planning, {
       type: "plan-failed",
       seq: planning.planSeq,
-      message: "outside the allowed roots",
+      message: "elsewhere is not an absolute path",
     });
     expect(state.step).toBe("destination");
     expect(state.destination).toBe("worker-host");
-    expect(state.path).toBe("/etc/elsewhere");
+    expect(state.path).toBe("elsewhere");
     expect(state.plan).toBeNull();
-    expect(state.error).toBe("outside the allowed roots");
+    expect(state.error).toBe("elsewhere is not an absolute path");
     expect(pathInputState(state).disabled).toBe(false);
     const fixed = reduceDialog(
       reduceDialog(state, { type: "edit-path", path: "/home/user/ok" }),

@@ -35,11 +35,10 @@ import {
 
 export const MENU_LABEL = "Send to host";
 export const REASON_NOT_CONTROL =
-  "Send to host needs control access to this session.";
+  "You need control access to send this session.";
 export const REASON_UNSUPPORTED =
-  "This session cannot be sent: it does not advertise transfer. Update the omp-connected extension and restart the session.";
-export const REASON_BUSY =
-  "The agent is busy. Wait until it is idle, then send the session.";
+  "This session cannot be sent. Update omp-connected and restart it.";
+export const REASON_BUSY = "The agent is busy. Wait until it is idle.";
 
 export interface MenuState {
   disabled: boolean;
@@ -102,15 +101,13 @@ export type ConflictChoice = (typeof CONFLICT_CHOICES)[number];
 export const DEFAULT_CONFLICT_CHOICE: ConflictChoice = "session-only";
 export const CONFLICT_LABELS: Record<ConflictChoice, string> = {
   update: "Update project",
-  "session-only": "Leave project untouched; transfer session only",
+  "session-only": "Send the session only",
   cancel: "Cancel",
 };
 export const CONFLICT_HINTS: Record<ConflictChoice, string> = {
-  update:
-    "Adds and replaces files on the destination; files only present there are kept. Review the change preview before confirming.",
-  "session-only":
-    "Code and dependencies on the destination stay unchanged. The destination project directory must be usable for the session.",
-  cancel: "Nothing is changed on either host.",
+  update: "Copies new and changed files. Other files there stay.",
+  "session-only": "The project there stays as it is.",
+  cancel: "Nothing changes on either host.",
 };
 
 /** The project mode a choice commits, or null when it commits nothing. */
@@ -146,7 +143,7 @@ export interface DialogState {
   destinations: TransferDestination[] | null;
   /** Dashboard host id of the selected destination. */
   destination: string | null;
-  /** The destination path field; the plan's default until the user edits it. */
+  /** The project path on the destination: the default until the user edits it. */
   path: string;
   /** The user typed the path, so it is sent with plan and commit requests. */
   pathEdited: boolean;
@@ -154,6 +151,8 @@ export interface DialogState {
   pathDirty: boolean;
   /** Home directory on the destination, when known. */
   home: string;
+  /** The source session's project path; the base of the default destination path. */
+  sourceCwd: string;
   plan: TransferPlanView | null;
   choice: ConflictChoice;
   acceptIncomplete: boolean;
@@ -164,7 +163,7 @@ export interface DialogState {
   operationId: string | null;
 }
 
-export function initialDialogState(): DialogState {
+export function initialDialogState(sourceCwd = ""): DialogState {
   return {
     step: "destination",
     destinations: null,
@@ -173,6 +172,7 @@ export function initialDialogState(): DialogState {
     pathEdited: false,
     pathDirty: false,
     home: "",
+    sourceCwd,
     plan: null,
     choice: DEFAULT_CONFLICT_CHOICE,
     acceptIncomplete: false,
@@ -234,6 +234,22 @@ export function incompleteSignature(plan: TransferPlanView): string {
   ]);
 }
 
+/**
+ * The project path on the destination before the plan answers: the source
+ * project path with a leading home directory (`/home/<user>` or
+ * `/Users/<user>`) replaced by the destination home; any other path is
+ * kept as it is. Without a source path the destination home is the default.
+ */
+export function defaultDestinationPath(
+  sourceCwd: string,
+  destinationHome: string,
+): string {
+  if (!sourceCwd) return destinationHome;
+  const home = /^(?:\/home\/[^/]+|\/Users\/[^/]+)(\/.*)?$/.exec(sourceCwd);
+  if (!home || !destinationHome) return sourceCwd;
+  return `${destinationHome.replace(/\/+$/, "")}${home[1] ?? ""}`;
+}
+
 export function reduceDialog(
   state: DialogState,
   event: DialogEvent,
@@ -255,7 +271,7 @@ export function reduceDialog(
         plan: null,
         choice: DEFAULT_CONFLICT_CHOICE,
         acceptIncomplete: false,
-        path: "",
+        path: defaultDestinationPath(state.sourceCwd, target.home ?? ""),
         pathEdited: false,
         pathDirty: false,
         home: target.home ?? "",
@@ -284,7 +300,8 @@ export function reduceDialog(
     }
     case "commit-path": {
       if (!state.destination || !state.pathDirty) return state;
-      const path = state.path.trim();
+      const typed = state.path.trim();
+      const path = typed || defaultDestinationPath(state.sourceCwd, state.home);
       return requestPlan({
         ...state,
         step: "planning",
@@ -292,7 +309,7 @@ export function reduceDialog(
         choice: DEFAULT_CONFLICT_CHOICE,
         acceptIncomplete: false,
         path,
-        pathEdited: path !== "",
+        pathEdited: typed !== "",
         pathDirty: false,
         error: null,
       });
@@ -314,7 +331,7 @@ export function reduceDialog(
         acceptIncomplete: keepAccept && state.acceptIncomplete,
         error:
           event.requested && plan.mode !== event.requested
-            ? `The host planned "${plan.mode}" instead of "${event.requested}". Plan again.`
+            ? "The preview does not match your choice. Plan again."
             : null,
       };
       // The first answer carries the host's own default mode; align it with
@@ -411,17 +428,13 @@ export function reduceDialog(
 export function incompleteReasons(plan: TransferPlanView): string[] {
   const reasons: string[] = [];
   if (plan.missingBlobs.length > 0)
-    reasons.push(
-      `${plural(plan.missingBlobs.length, "referenced asset")} missing`,
-    );
+    reasons.push(`${plural(plan.missingBlobs.length, "asset")} missing`);
   if (plan.externalReferences.length > 0)
     reasons.push(
-      `${plural(plan.externalReferences.length, "reference")} to history or paths outside the archive`,
+      `${plural(plan.externalReferences.length, "reference")} outside the session`,
     );
   if (plan.skippedSymlinks.length > 0)
-    reasons.push(
-      `${plural(plan.skippedSymlinks.length, "artifact symlink")} skipped`,
-    );
+    reasons.push(`${plural(plan.skippedSymlinks.length, "symlink")} skipped`);
   return reasons;
 }
 
@@ -438,20 +451,19 @@ export function commitBlockers(
   if (!plan) return ["No plan yet."];
   const reasons: string[] = [];
   if (agentBusy) reasons.push(REASON_BUSY);
-  if (state.pathDirty)
-    reasons.push("The destination path changed; it is being planned.");
+  if (state.pathDirty) reasons.push("The path changed. Planning again.");
   if (state.pendingPlan) reasons.push("Loading the project preview.");
   const mode = modeForChoice(plan.destinationExists, state.choice);
   if (mode === null) reasons.push("Cancel is selected.");
   else if (!state.pendingPlan && plan.mode !== mode)
-    reasons.push("The preview does not match the selected project option.");
+    reasons.push("The preview does not match your choice.");
   if (plan.project.conflicts.length > 0)
     reasons.push(
-      `${plural(plan.project.conflicts.length, "project conflict")} must be resolved on the destination, then plan again.`,
+      `Fix ${plural(plan.project.conflicts.length, "project conflict")} on the destination, then plan again.`,
     );
   reasons.push(...plan.blockers);
   if (requiresIncompleteAcceptance(plan) && !state.acceptIncomplete)
-    reasons.push("Accept the incomplete archive to continue.");
+    reasons.push("Accept the missing items to continue.");
   return reasons;
 }
 
@@ -507,9 +519,9 @@ export function destinationLabel(
 }
 
 export const NO_DESTINATION_MESSAGE =
-  "No other host with a connected ompc session is available for incoming transfers.";
+  "No other host is available to receive this session.";
 export const UPDATE_HOST_HELP =
-  "A destination host needs the updated omp-connected extension and a restarted ompc session.";
+  "Install or update omp-connected there and restart ompc.";
 /** Delay before an edited destination path is planned. */
 export const PATH_DEBOUNCE_MS = 500;
 
@@ -525,7 +537,7 @@ export function destinationOptionText(
 ): string {
   const name = destination.label || destination.hostId;
   if (destination.available) return name;
-  return `${name} (unavailable: ${destination.reason || "cannot receive transfers"})`;
+  return `${name} (unavailable: ${destination.reason || "no answer"})`;
 }
 
 export interface PathInputState {
@@ -544,7 +556,7 @@ export function pathInputState(state: DialogState): PathInputState {
   return {
     visible,
     disabled: !visible || state.step === "committing" || unknownDefault,
-    hint: state.home ? `Home on the destination: ${state.home}` : "",
+    hint: state.home ? `Home there: ${state.home}` : "",
   };
 }
 
@@ -587,7 +599,7 @@ export function planFacts(
       plan.gitDirty === null
         ? ""
         : plan.gitDirty
-          ? "Uncommitted changes on the destination project"
+          ? "Uncommitted changes there"
           : "Clean",
     ],
   ];
@@ -734,8 +746,8 @@ const DOWNTIME_STATES: TransferState[] = [
 export function downtimeNotice(transfer: TransferView): string | null {
   if (!DOWNTIME_STATES.includes(transfer.state)) return null;
   if (transfer.error)
-    return "The source session is stopped. Choose a recovery action below; nothing restarts automatically.";
-  return "The source session is stopped or stopping and stays unavailable until the destination session starts. Closing this window does not stop the transfer.";
+    return "The source session is stopped. Pick a recovery action below.";
+  return "The source session stays stopped until the destination starts.";
 }
 
 export interface RecoverOption {
@@ -752,27 +764,25 @@ const RECOVER_TEXT: Record<
 > = {
   resume: {
     label: "Resume transfer",
-    description: "Continues the transfer from the last confirmed step.",
+    description: "Continues from the last step.",
   },
   "retry-launch": {
     label: "Retry launch",
-    description:
-      "Starts the destination session again from the imported data. The worker checks that no destination session owns it first.",
+    description: "Starts the session on the destination again.",
   },
   rollback: {
     label: "Roll back transfer",
     description:
-      "Cancels the pending destination launch and removes the session files this transfer placed on the destination. The source copy was never changed. Refused when the destination already started.",
+      "Removes what this transfer placed on the destination. Refused once the destination has started.",
   },
   "restore-project": {
     label: "Restore project",
     description:
-      "Undoes the project update on the destination. Files edited since the update are reported and left alone.",
+      "Undoes the project update. Files edited since are left alone.",
   },
   cleanup: {
     label: "Clean up",
-    description:
-      "Removes staging data on both hosts. Project backups are kept.",
+    description: "Removes temporary files on both hosts. Backups stay.",
   },
 };
 
@@ -835,7 +845,7 @@ export function cancelInfo(transfer: TransferView): CancelInfo {
       available: true,
       label: "Cancel transfer",
       explanation:
-        "Nothing is published yet. Cancelling removes staged data; the stopped source session can be resumed with omp, and the project and session data on the destination stay unchanged.",
+        "Nothing is published yet. Cancelling removes the temporary files.",
       pending,
     };
   if (state === "publishing")
@@ -843,14 +853,14 @@ export function cancelInfo(transfer: TransferView): CancelInfo {
       available: true,
       label: "Request safe stop",
       explanation:
-        "Publishing is under way. The worker stops at the next recorded boundary and does not roll back by itself; use the recovery actions afterwards.",
+        "The worker stops at its next safe point. It does not roll back; use Recovery afterwards.",
       pending,
     };
   return {
     available: true,
     label: "Request safe stop",
     explanation:
-      "The destination session is, or is about to be, running. Cancelling does not undo that. To return the session, send it back with a new transfer.",
+      "The destination is starting. Stopping does not undo that; send the session back to return it.",
     pending,
   };
 }
@@ -1081,7 +1091,7 @@ export function commitOutcomeUnknown(kind: TransferErrorKind): boolean {
 }
 
 export const ABANDON_EXPLANATION =
-  "The hub stops tracking this operation. The source session may need `ompc-send recover` on the source host.";
+  "The hub stops tracking this transfer. Run ompc-send recover on the source host if needed.";
 export const ABANDON_CONFIRM = `Abandon this transfer?\n\n${ABANDON_EXPLANATION}`;
 
 export interface AbandonInfo {
@@ -1199,7 +1209,7 @@ export class TransferDialog {
     this.#path.className = "transfer-path";
     this.#path.spellcheck = false;
     this.#path.autocomplete = "off";
-    this.#path.setAttribute("aria-label", "Destination path");
+    this.#path.setAttribute("aria-label", "Project path on destination");
     // Typing re-plans once it pauses; each keystroke makes older answers stale.
     this.#path.oninput = () => {
       this.#dispatch({ type: "edit-path", path: this.#path.value });
@@ -1214,7 +1224,7 @@ export class TransferDialog {
       text: "Destination host",
     });
     hostField.append(this.#host);
-    this.#pathField.append("Destination path", this.#path);
+    this.#pathField.append("Project path on destination", this.#path);
     this.#form.append(hostField, this.#pathField, this.#home);
     this.#dialog.append(header, this.#form, this.#body, this.#footer);
     this.#dialog.addEventListener("click", (event) => {
@@ -1243,7 +1253,7 @@ export class TransferDialog {
     const request = ++this.#openRequest;
     this.#inFlightPlan = 0;
     this.#session = session;
-    this.#state = initialDialogState();
+    this.#state = initialDialogState(session.cwd ?? "");
     this.#actionError = "";
     this.#shownId = null;
     this.#title.textContent = `Send ${sessionLabel(session)} to another host`;
@@ -1361,7 +1371,7 @@ export class TransferDialog {
     if (transfer.state === "completed" && !this.#handled.has(transfer.id)) {
       this.#handled.add(transfer.id);
       this.hooks.showStatus(
-        `Transferred ${transfer.sessionId.slice(0, 8)} to ${this.#label(transfer.destination)}; waiting for it to register…`,
+        `Sent to ${this.#label(transfer.destination)}. Waiting for it to start…`,
         "ok",
       );
       this.hooks.onCompleted(transfer);
@@ -1696,7 +1706,7 @@ export class TransferDialog {
     this.#body.append(
       el("p", {
         className: "empty",
-        text: "Moves this conversation to another host connected to this hub, at the same project path relative to home. Running processes, subagents and terminals do not move.",
+        text: "Copies this conversation to the chosen host and resumes it there. Running processes and terminals do not move. The original stays where it is.",
       }),
     );
     if (error) this.#body.append(notice("error", error));
@@ -1721,7 +1731,7 @@ export class TransferDialog {
     this.#body.append(
       notice(
         "info",
-        `Inspecting ${destinationLabel(this.#state.destinations, this.#state.destination)}. This compares both project trees and can take a while for large projects…`,
+        `Checking ${destinationLabel(this.#state.destinations, this.#state.destination)}. Large projects take longer…`,
       ),
     );
     const back = button("Back");
@@ -1760,16 +1770,13 @@ export class TransferDialog {
       this.#body.append(notice("warning", warning));
     if (plan.knownUsers.length > 0) {
       this.#body.append(
-        notice("warning", "Known users of the destination project:"),
+        notice("warning", "Others using the project there:"),
         listLines(plan.knownUsers),
       );
     }
     if (plan.project.secretFiles.length > 0)
       this.#body.append(
-        notice(
-          "warning",
-          "These project files look like they hold secrets and travel with the project:",
-        ),
+        notice("warning", "These files may hold secrets and will be copied:"),
         listLines(plan.project.secretFiles),
       );
     const otherWarnings = plan.project.warnings.filter(
@@ -1777,7 +1784,7 @@ export class TransferDialog {
     );
     if (otherWarnings.length > 0)
       this.#body.append(
-        notice("warning", "Project portability warnings:"),
+        notice("warning", "Project warnings:"),
         listLines(
           otherWarnings.map(
             (w) => `${w.kind}: ${w.path}${w.detail ? ` (${w.detail})` : ""}`,
@@ -1791,7 +1798,7 @@ export class TransferDialog {
       this.#body.append(
         notice(
           "error",
-          `${plural(plan.project.conflicts.length, "project conflict")} block the transfer. Resolve them on the destination, then plan again.`,
+          `Fix ${plural(plan.project.conflicts.length, "project conflict")} on the destination, then plan again.`,
         ),
         listLines(
           plan.project.conflicts.map(
@@ -1836,13 +1843,13 @@ export class TransferDialog {
     box.append(
       notice(
         "warning",
-        `The archive is incomplete: ${incompleteReasons(plan).join("; ")}.`,
+        `The session is incomplete: ${incompleteReasons(plan).join("; ")}.`,
       ),
     );
     for (const [title, items] of [
       ["Missing assets", plan.missingBlobs],
-      ["References outside the archive", plan.externalReferences],
-      ["Skipped artifact symlinks", plan.skippedSymlinks],
+      ["References outside the session", plan.externalReferences],
+      ["Skipped symlinks", plan.skippedSymlinks],
     ] as const) {
       if (items.length === 0) continue;
       box.append(el("h4", { text: title }), listLines([...items]));
@@ -1857,7 +1864,7 @@ export class TransferDialog {
     label.append(
       check,
       el("span", {
-        text: "Send the incomplete archive anyway. Missing items will not exist on the destination.",
+        text: "Send it anyway. Missing items will not exist there.",
       }),
     );
     box.append(label);
@@ -1871,7 +1878,7 @@ export class TransferDialog {
       section.append(
         el("h3", { text: "Project" }),
         el("p", {
-          text: `The destination project does not exist. It will be created at ${plan.destinationProject || "the destination path"} from the source project (${plural(plan.project.entries.length + plan.project.entriesOmitted, "entry", "entries")}, ${formatBytes(plan.project.totalBytes)}).`,
+          text: `The project will be created at ${plan.destinationProject || "the destination path"} (${formatBytes(plan.project.totalBytes)}).`,
         }),
       );
       this.#body.append(section);
@@ -1989,24 +1996,16 @@ export class TransferDialog {
       this.#body.append(
         notice(
           "info",
-          "The session continues on the destination. This dashboard selects it once it registers. The stopped source session is unchanged and can be resumed with omp, but resuming it diverges from the destination copy.",
+          "The session now runs on the destination. Resuming the original later would diverge from it.",
         ),
       );
     if (transfer.state === "rolled-back")
       this.#body.append(
-        notice(
-          "info",
-          "The transfer was rolled back; the source session is unchanged and can be resumed with omp.",
-        ),
+        notice("info", "Rolled back. The original session is unchanged."),
       );
 
     if (transfer.error) {
-      this.#body.append(
-        notice(
-          "error",
-          `${transfer.error.message} (${transfer.error.code}; last confirmed: ${STATE_LABELS[transfer.lastConfirmedState]})`,
-        ),
-      );
+      this.#body.append(notice("error", transfer.error.message));
     }
     if (this.#actionError)
       this.#body.append(notice("error", this.#actionError));

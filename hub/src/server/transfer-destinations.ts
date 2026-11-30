@@ -10,7 +10,7 @@
 // (`home`, only for a usable host) or a fixed reason string; a host's own
 // error text never reaches the dashboard.
 
-import { AgentCallError, type AgentRegistry } from "./agent-registry";
+import type { AgentRegistry } from "./agent-registry";
 import {
   TRANSFER_DEST_FEATURE,
   type TransferDestInfo,
@@ -20,14 +20,9 @@ import {
 export const DEST_INFO_TIMEOUT_MS = 10_000;
 export const DEST_CACHE_MS = 30_000;
 const MAX_HOME = 4096;
-const NO_FEATURE_REASON = `no connected session on this host advertises ${TRANSFER_DEST_FEATURE} (the omp-connected extension is outdated; update it and restart an ompc session)`;
-const TIMEOUT_REASON = "the host did not answer the destination query in time";
-const OFFLINE_REASON =
-  "no connected session on this host answered the destination query";
-const FAILED_REASON = "the destination query failed on this host";
-const INVALID_REASON = "the host sent an invalid destination reply";
-const WRONG_HOST_REASON = "the host reported a different host id";
-const NO_HELPER_REASON = "ompc-transfer-helper is not installed on this host";
+const NO_FEATURE_REASON = "restart ompc there";
+const NO_HELPER_REASON = "omp-connected not installed";
+const NO_ANSWER_REASON = "no answer";
 
 /**
  * The live agent on `hostId` that serves destination calls: the one
@@ -65,32 +60,19 @@ type InfoResult = { info: TransferDestInfo } | { reason: string };
 function parseInfo(
   value: unknown,
   queried: string,
-): TransferDestInfo | "wrong-host" | undefined {
+): TransferDestInfo | undefined {
   if (typeof value !== "object" || value === null) return undefined;
-  const { home, hostId, allowedRoots, hasHelper } = value as Record<
-    string,
-    unknown
-  >;
+  const { home, hostId, hasHelper } = value as Record<string, unknown>;
   if (
     typeof home !== "string" ||
     home === "" ||
     home.length > MAX_HOME ||
     typeof hostId !== "string" ||
-    typeof hasHelper !== "boolean" ||
-    !Array.isArray(allowedRoots) ||
-    !allowedRoots.every((root) => typeof root === "string")
+    typeof hasHelper !== "boolean"
   )
     return undefined;
-  if (hostId !== queried) return "wrong-host";
-  return { home, hostId, allowedRoots, hasHelper };
-}
-
-function failureReason(err: unknown): string {
-  if (err instanceof AgentCallError) {
-    if (err.kind === "timeout") return TIMEOUT_REASON;
-    if (err.kind === "disconnected") return OFFLINE_REASON;
-  }
-  return FAILED_REASON;
+  if (hostId !== queried) return undefined;
+  return { home, hostId, hasHelper };
 }
 
 export interface DestinationDirectoryOptions {
@@ -161,10 +143,9 @@ export class DestinationDirectory {
         TRANSFER_DEST_FEATURE,
       );
       const info = parseInfo(reply, hostId);
-      if (info === "wrong-host") return { reason: WRONG_HOST_REASON };
-      return info ? { info } : { reason: INVALID_REASON };
-    } catch (err) {
-      return { reason: failureReason(err) };
+      return info ? { info } : { reason: NO_ANSWER_REASON };
+    } catch {
+      return { reason: NO_ANSWER_REASON };
     }
   }
 }

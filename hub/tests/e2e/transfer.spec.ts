@@ -55,9 +55,7 @@ test("the conflict box offers three choices and gates Update on its preview", as
   const labels = dialog.locator(".transfer-choice");
   await expect(labels).toHaveCount(3);
   await expect(labels.nth(0)).toContainText("Update project");
-  await expect(labels.nth(1)).toContainText(
-    "Leave project untouched; transfer session only",
-  );
+  await expect(labels.nth(1)).toContainText("Send the session only");
   await expect(labels.nth(2)).toContainText("Cancel");
   await expect(choice(dialog, "session-only")).toBeChecked();
   await expect(choice(dialog, "update")).not.toBeChecked();
@@ -159,7 +157,7 @@ test("committing an update shows progress until the transfer completes", async (
   await expect(timeline.locator('li[data-status="done"]')).toHaveCount(8);
   await expect(timeline.locator('li[aria-current="step"]')).toHaveCount(0);
   await expect(dialog).toContainText(
-    "The session continues on the destination.",
+    "The session now runs on the destination.",
   );
   await expect(dialog).not.toContainText("Copying project");
 });
@@ -301,7 +299,7 @@ const OFFLINE = {
   hostId: "offline-host",
   label: "offline-host",
   available: false,
-  reason: "ompc-transfer-helper is not installed on this host",
+  reason: "omp-connected not installed",
 };
 
 async function openDialog(page: Page) {
@@ -329,9 +327,7 @@ test("the destination is a dropdown of hub hosts with unavailable ones disabled"
   await expect(host.locator("option", { hasText: "buildbox" })).toBeEnabled();
   await expect(host).toBeEnabled();
   await expect(dialog.locator(".transfer-path")).toBeHidden();
-  await expect(
-    dialog.getByText("No other host with a connected ompc session"),
-  ).toHaveCount(0);
+  await expect(dialog.getByText("No other host is available")).toHaveCount(0);
 });
 
 test("with no available host the dialog tells the user to update the destination", async ({
@@ -342,10 +338,10 @@ test("with no available host the dialog tells the user to update the destination
   );
   const dialog = await openDialog(page);
   await expect(dialog).toContainText(
-    "No other host with a connected ompc session is available for incoming transfers.",
+    "No other host is available to receive this session.",
   );
   await expect(dialog).toContainText(
-    "A destination host needs the updated omp-connected extension and a restarted ompc session.",
+    "Install or update omp-connected there and restart ompc.",
   );
   await expect(dialog.locator("select.transfer-host")).toBeDisabled();
 });
@@ -363,13 +359,13 @@ test("the destination path is pre-filled, shows the home and re-plans when edite
   const path = dialog.locator(".transfer-path");
   await expect(path).toHaveValue("/home/dev/writer");
   await expect(dialog.locator(".transfer-home")).toHaveText(
-    "Home on the destination: /home/dev",
+    "Home there: /home/dev",
   );
   expect(planRequests).toEqual([{ destination: "buildbox-host" }]);
 
   await path.fill("/home/dev/other");
   await expect(dialog.locator(".transfer-project")).toContainText(
-    "The destination project does not exist. It will be created at /home/dev/other",
+    "The project will be created at /home/dev/other",
   );
   await expect(dialog.locator(".transfer-conflict-box")).toHaveCount(0);
   await expect(path).toHaveValue("/home/dev/other");
@@ -410,7 +406,7 @@ test("choosing another host plans with that host and its default path", async ({
   await dialog.locator("select.transfer-host").selectOption("viewer");
   await expect(path).toHaveValue("/home/viewer/writer");
   await expect(dialog.locator(".transfer-home")).toHaveText(
-    "Home on the destination: /home/viewer",
+    "Home there: /home/viewer",
   );
   expect(planRequests).toEqual([
     { destination: "buildbox-host" },
@@ -423,16 +419,33 @@ test("an invalid path shows the hub's error and can be corrected", async ({
 }) => {
   const dialog = await planToBuildbox(page);
   const path = dialog.locator(".transfer-path");
-  await path.fill("/etc/elsewhere");
+  await path.fill("elsewhere");
   await expect(dialog.locator(".transfer-note.error")).toContainText(
-    "outside the allowed roots of buildbox",
+    "elsewhere is not an absolute path",
   );
-  await expect(path).toHaveValue("/etc/elsewhere");
+  await expect(path).toHaveValue("elsewhere");
   await expect(path).toBeEnabled();
   await expect(dialog.locator(".transfer-conflict-box")).toHaveCount(0);
 
   await path.fill("/home/dev/writer");
   await expect(dialog.locator(".transfer-conflict-box")).toBeVisible();
+});
+
+test("the path box is filled even when planning fails", async ({ page }) => {
+  await page.route(PLAN_URL, (route) =>
+    route.fulfill({ status: 502, json: { error: "The host did not answer." } }),
+  );
+  const item = await openTransferMenu(page);
+  await item.click();
+  const dialog = page.locator("dialog[data-transfer-dialog]");
+  await expect(dialog).toBeVisible();
+  await dialog.locator("select.transfer-host").selectOption("buildbox-host");
+  await expect(dialog.locator(".transfer-note.error")).toContainText(
+    "The host did not answer.",
+  );
+  const path = dialog.locator(".transfer-path");
+  await expect(path).toHaveValue("/work/writer");
+  await expect(path).toBeEnabled();
 });
 
 test("a late plan answer for an older path is dropped", async ({ page }) => {

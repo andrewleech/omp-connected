@@ -1,7 +1,7 @@
 // Send-to-host relay support. The source worker talks only to the hub; the
 // hub relays helper requests and file chunks to an agent on the destination
 // host. This module holds the pieces the relay routes share: request
-// checks, the per-operation put accounting, and the short-lived credential
+// checks, the per-operation put slot, and the short-lived credential
 // the hub issues for one plan request.
 
 import { randomUUID } from "node:crypto";
@@ -32,8 +32,6 @@ export const PLAN_HELPER_OPS: readonly string[] = ["hello", "inspect"];
 export const PLAN_ID_PREFIX = "plan-";
 /** Byte cap of one relayed helper request (its JSON), the destination's own limit. */
 export const MAX_HELPER_REQUEST = 1024 * 1024;
-/** Files one operation may stage. */
-export const MAX_STAGED_FILES = 100_000;
 /** Helper calls in flight to one destination host. */
 export const HELPER_CALLS_PER_HOST = 4;
 const MAX_STAGE_PATH = 1024;
@@ -93,18 +91,9 @@ export function parseJsonBytes(
   }
 }
 
-/**
- * Per-operation put state: at most one chunk in flight, the bytes staged so
- * far, and the files staged. Staged bytes are counted per file as the
- * furthest offset written, so a file sent again from offset 0 does not
- * count twice.
- */
-export class PutLedger {
+/** Per-operation put slot: at most one chunk in flight. */
+export class PutSlots {
   private inflight = new Set<string>();
-  private files = new Map<string, Map<string, number>>();
-  private totals = new Map<string, number>();
-
-  constructor(private readonly maxFiles: number = MAX_STAGED_FILES) {}
 
   /** Claims the operation's put slot; the release function is idempotent. */
   begin(operationId: string): (() => void) | undefined {
@@ -116,31 +105,6 @@ export class PutLedger {
       released = true;
       this.inflight.delete(operationId);
     };
-  }
-
-  /** The operation's staged total if a chunk ending at `end` were written. */
-  projected(operationId: string, stagePath: string, end: number): number {
-    const known = this.files.get(operationId)?.get(stagePath) ?? 0;
-    return (this.totals.get(operationId) ?? 0) + Math.max(0, end - known);
-  }
-
-  /** True when staging `stagePath` would exceed the file-count cap. */
-  exceedsFileCap(operationId: string, stagePath: string): boolean {
-    const files = this.files.get(operationId);
-    return !!files && !files.has(stagePath) && files.size >= this.maxFiles;
-  }
-
-  record(operationId: string, stagePath: string, end: number): void {
-    const total = this.projected(operationId, stagePath, end);
-    const files = this.files.get(operationId) ?? new Map<string, number>();
-    files.set(stagePath, Math.max(end, files.get(stagePath) ?? 0));
-    this.files.set(operationId, files);
-    this.totals.set(operationId, total);
-  }
-
-  forget(operationId: string): void {
-    this.files.delete(operationId);
-    this.totals.delete(operationId);
   }
 }
 

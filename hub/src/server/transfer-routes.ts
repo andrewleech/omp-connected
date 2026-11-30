@@ -19,15 +19,15 @@
 // destination through the hub: `helper` relays a helper request and `put`
 // relays one file chunk to the agent on the destination host that the
 // operation was pinned to at commit (never another agent). Worker routes are
-// not rate limited (a helper slot, a put slot and byte and file caps bound
-// the relay); the global mutation-origin check never blocks them because a
+// not rate limited (a helper slot and a put slot bound the relay); the
+// global mutation-origin check never blocks them because a
 // non-browser client sends no Origin header. Bodies of worker routes are
 // read only after the token check.
 
 import { type Context, Elysia } from "elysia";
 import { AgentCallError, type AgentRegistry } from "./agent-registry";
 import { RateLimiter } from "./rate-limit";
-import { FILE_CHUNK_BYTES, MAX_UPLOAD_BYTES } from "./session-rpc-routes";
+import { FILE_CHUNK_BYTES } from "./session-rpc-routes";
 import { DestinationDirectory, destAgentOf } from "./transfer-destinations";
 import {
   HELPER_OPS,
@@ -36,7 +36,7 @@ import {
   PLAN_HELPER_OPS,
   PLAN_ID_PREFIX,
   PlanCredentials,
-  PutLedger,
+  PutSlots,
   isStagePath,
   parseJsonBytes,
   readLimited,
@@ -117,10 +117,6 @@ export interface TransferRoutesOptions {
   destinationCacheMs?: number;
   helperTimeoutMs?: number;
   putTimeoutMs?: number;
-  /** Bytes one operation may stage in total; defaults to MAX_UPLOAD_BYTES. */
-  maxOperationBytes?: number;
-  /** Files one operation may stage; defaults to MAX_STAGED_FILES. */
-  maxOperationFiles?: number;
   /** Helper calls in flight per destination host. */
   maxHelperPerHost?: number;
 }
@@ -168,14 +164,14 @@ function destinationProblem(
     !HOST_ID_RE.test(destination) ||
     CONTROL_CHARS.test(destination)
   )
-    return "destination must be a host id";
+    return "Choose a destination host.";
   if (destinationPath === undefined) return undefined;
   if (
     !isBoundedString(destinationPath, MAX_PATH) ||
     CONTROL_CHARS.test(destinationPath) ||
     !(destinationPath.startsWith("/") || destinationPath.startsWith("~/"))
   )
-    return "destinationPath must be an absolute path or start with ~/";
+    return "The project path must be absolute or start with ~/.";
   return undefined;
 }
 
@@ -186,7 +182,7 @@ function parsePlanBody(body: unknown): PlanRequest | string {
   const problem = destinationProblem(destination, destinationPath);
   if (problem) return problem;
   if (projectMode !== undefined && !isProjectMode(projectMode))
-    return "projectMode must be create, session-only or update";
+    return "Invalid project option.";
   return {
     destination: destination as string,
     ...(projectMode === undefined ? {} : { projectMode }),
@@ -218,11 +214,10 @@ function parseCommitBody(body: unknown): CommitRequest | string {
   const problem = destinationProblem(destination, destinationPath);
   if (problem) return problem;
   if (!isBoundedString(planId, MAX_ID) || !isBoundedString(planDigest, MAX_ID))
-    return "planId and planDigest are required";
-  if (!isProjectMode(projectMode))
-    return "projectMode must be create, session-only or update";
+    return "The plan is missing. Plan again.";
+  if (!isProjectMode(projectMode)) return "Invalid project option.";
   if (acceptIncomplete !== undefined && typeof acceptIncomplete !== "boolean")
-    return "acceptIncomplete must be a boolean";
+    return "Invalid incomplete-archive choice.";
   return {
     destination: destination as string,
     ...(destinationPath === undefined
@@ -246,12 +241,12 @@ function parseHelperBody(body: unknown): HelperRequest | string {
   const { request, destination }: Record<string, unknown> =
     bodyObject(body) ?? {};
   if (typeof request !== "object" || request === null || Array.isArray(request))
-    return "request must be an object";
+    return "Invalid helper request.";
   const fields = request as Record<string, unknown>;
   if (typeof fields.op !== "string" || !HELPER_OPS.includes(fields.op))
-    return `request.op must be one of ${HELPER_OPS.join(", ")}`;
+    return "Unknown helper operation.";
   if (destination !== undefined && typeof destination !== "string")
-    return "destination must be a host id";
+    return "Choose a destination host.";
   return {
     request: fields,
     op: fields.op,
@@ -273,16 +268,15 @@ function parsePutQuery(
   query: Record<string, string | undefined>,
 ): PutRequest | string {
   const { stagePath, offset, final, sha256, destination, mode } = query;
-  if (!isStagePath(stagePath))
-    return "stagePath must be a relative path without .. segments";
+  if (!isStagePath(stagePath)) return "Invalid stage path.";
   if (offset === undefined || !/^\d{1,15}$/.test(offset))
-    return "offset must be a non-negative integer";
+    return "Invalid offset.";
   if (final !== undefined && final !== "0" && final !== "1")
-    return "final must be 0 or 1";
+    return "Invalid final flag.";
   if (sha256 !== undefined && !SHA256_RE.test(sha256))
-    return "sha256 must be 64 hex characters";
+    return "Invalid checksum.";
   if (mode !== undefined && !(/^\d{1,3}$/.test(mode) && Number(mode) <= 511))
-    return "mode must be an integer from 0 to 511";
+    return "Invalid file mode.";
   return {
     stagePath,
     offset: Number(offset),
@@ -298,9 +292,9 @@ function parseEventBody(body: unknown): TransferEventPayload | string {
   const { state, detail, error, progress }: Record<string, unknown> =
     bodyObject(body) ?? {};
   if (!TRANSFER_STATES.includes(state as TransferState))
-    return `state must be one of ${TRANSFER_STATES.join(", ")}`;
+    return "Unknown transfer state.";
   if (detail !== undefined && !isBoundedString(detail, MAX_DETAIL))
-    return `detail must be a string of at most ${MAX_DETAIL} characters`;
+    return "The detail is too long.";
   const event: TransferEventPayload = { state: state as TransferState };
   if (detail !== undefined) event.detail = detail as string;
   if (error !== undefined) {
@@ -310,13 +304,13 @@ function parseEventBody(body: unknown): TransferEventPayload | string {
       !isBoundedString(fields.code, MAX_ERROR_CODE) ||
       !isBoundedString(fields.message, MAX_ERROR_MESSAGE)
     )
-      return "error needs a code and a message";
+      return "The error needs a code and a message.";
     event.error = { code: fields.code, message: fields.message };
   }
   if (progress !== undefined) {
     const fields = bodyObject(progress);
     if (!fields || JSON.stringify(fields).length > MAX_PROGRESS_JSON)
-      return `progress must be an object of at most ${MAX_PROGRESS_JSON} characters`;
+      return "The progress report is too large.";
     event.progress = fields;
   }
   return event;
@@ -331,8 +325,9 @@ function parseAfter(value: string | undefined): number | undefined {
 /**
  * Keeps a relayed helper request to its own operation: an operation token
  * may act only on operation `id` (`hello` and `inspect` read the destination
- * and carry no operation), and a plan credential carries no operation or
- * session identity at all.
+ * and carry no operation), and a plan credential may not carry an operation
+ * id. Its read-only `inspect` may carry a session id, project path and
+ * excludes.
  */
 function identityFailure(
   plan: boolean,
@@ -340,17 +335,17 @@ function identityFailure(
   { op, request }: HelperRequest,
 ): Failure | undefined {
   if (plan)
-    return "operationId" in request || "sessionId" in request
+    return "operationId" in request
       ? {
           status: 400,
-          error: "a plan request must not carry operationId or sessionId",
+          error: "A plan request cannot carry an operation id.",
           code: "plan-request-identity",
         }
       : undefined;
   if (!PLAN_HELPER_OPS.includes(op) && request.operationId !== id)
     return {
       status: 400,
-      error: "request.operationId must be the operation id",
+      error: "The request must name this operation.",
       code: "operation-id-mismatch",
     };
   return undefined;
@@ -365,7 +360,6 @@ export function transferRoutes(
   const commitTimeoutMs = options.commitTimeoutMs ?? COMMIT_TIMEOUT_MS;
   const helperTimeoutMs = options.helperTimeoutMs ?? HELPER_TIMEOUT_MS;
   const putTimeoutMs = options.putTimeoutMs ?? PUT_TIMEOUT_MS;
-  const maxOperationBytes = options.maxOperationBytes ?? MAX_UPLOAD_BYTES;
   const now = options.now ?? Date.now;
   const directory = new DestinationDirectory(agentRegistry, {
     infoTimeoutMs: options.destinationInfoTimeoutMs,
@@ -373,11 +367,8 @@ export function transferRoutes(
     now,
   });
   const plans = new PlanCredentials(now);
-  const ledger = new PutLedger(options.maxOperationFiles);
+  const putSlots = new PutSlots();
   const helperSlots = new HelperSlots(options.maxHelperPerHost);
-  store.onChange((view) => {
-    if (view.finished || isTerminalState(view.state)) ledger.forget(view.id);
-  });
   // Dashboard mutations only; worker routes are not limited.
   const limiter = new RateLimiter({ max: 20, windowMs: 10_000 });
 
@@ -415,7 +406,7 @@ export function transferRoutes(
     set.headers["retry-after"] = "1";
     return fail(set, {
       status: 429,
-      error: "Rate limit: transfer controls (20 per 10s)",
+      error: "Too many requests. Try again shortly.",
     });
   }
 
@@ -428,12 +419,12 @@ export function transferRoutes(
       return { status: 400, error: "Invalid session instance ID" };
     const agentId = `${hostId}:${instanceId}`;
     const agent = agentRegistry.liveAgent(agentId);
-    if (!agent)
-      return { status: 404, error: `session '${agentId}' not connected` };
+    if (!agent) return { status: 404, error: "That session is not connected." };
     if (!agent.features.includes(SESSION_TRANSFER_FEATURE))
       return {
         status: 501,
-        error: `session's omp-connected extension does not support ${SESSION_TRANSFER_FEATURE}; restart the session to update it`,
+        error:
+          "This session needs an update. Restart it to update omp-connected.",
       };
     return { agentId };
   }
@@ -448,13 +439,13 @@ export function transferRoutes(
     if (destination === source)
       return {
         status: 400,
-        error: "destination must be a different host than the source",
+        error: "Choose a different host than the source.",
       };
     const agent = destAgentOf(agentRegistry, destination);
     if (!agent)
       return {
         status: 503,
-        error: `destination host '${destination}' has no connected session that accepts incoming transfers`,
+        error: "No ompc session on that host can receive transfers.",
         code: "destination-offline",
       };
     return { agent };
@@ -525,7 +516,7 @@ export function transferRoutes(
     const found = sessions.find((s) => s.instanceId === instanceId);
     if (!found)
       throw new TransferRequestError(
-        `session '${hostId}:${instanceId}' is not in the host's session list`,
+        "That session is not in the host's session list.",
         404,
       );
     return found.sessionId;
@@ -617,7 +608,7 @@ export function transferRoutes(
         ? rpcFailure(err)
         : {
             status: 502,
-            error: err instanceof Error ? err.message : "commit failed",
+            error: err instanceof Error ? err.message : "The commit failed.",
           };
     if (err instanceof AgentCallError && err.kind === "remote") {
       try {
@@ -634,7 +625,7 @@ export function transferRoutes(
       set,
       {
         ...failure,
-        error: `${failure.error}; the transfer may have started and can be abandoned later`,
+        error: `${failure.error}; it may have started and can be abandoned later`,
         operationId: id,
       },
       secrets,
@@ -650,7 +641,7 @@ export function transferRoutes(
     try {
       const view = store.view(id);
       if (!view)
-        return fail(set, { status: 404, error: `transfer '${id}' not found` });
+        return fail(set, { status: 404, error: "Transfer not found." });
       if (!limiter.allow(`${view.host}:${view.instance}`))
         return rateLimited(set);
       return run(view);
@@ -670,7 +661,7 @@ export function transferRoutes(
       if (type === "cancel" && isTerminalState(view.state))
         return fail(set, {
           status: 409,
-          error: `transfer already ${view.state}`,
+          error: "The transfer has already ended.",
         });
       const waiting = view.commands.some(
         (c) =>
@@ -686,7 +677,10 @@ export function transferRoutes(
   function tokenFailure(check: "invalid" | "expired"): Failure {
     return {
       status: 401,
-      error: check === "expired" ? "token expired" : "invalid token",
+      error:
+        check === "expired"
+          ? "The token has expired."
+          : "The token is invalid.",
       code: check === "expired" ? "token-expired" : "token-invalid",
     };
   }
@@ -744,7 +738,7 @@ export function transferRoutes(
       if (forPut)
         return {
           status: 403,
-          error: "a plan credential only relays helper requests",
+          error: "A plan credential cannot send files.",
           code: "plan-credential",
         };
       const check = plans.check(id, token);
@@ -759,10 +753,13 @@ export function transferRoutes(
     const check = store.checkToken(id, token);
     if (check !== "ok") return tokenFailure(check);
     const view = store.view(id);
-    if (!view)
-      throw new TransferRequestError(`transfer '${id}' not found`, 404);
+    if (!view) throw new TransferRequestError("Transfer not found.", 404);
     if (view.finished)
-      return { status: 409, error: "transfer is finished", code: "finished" };
+      return {
+        status: 409,
+        error: "The transfer has finished.",
+        code: "finished",
+      };
     return {
       destination: view.destination,
       agent: store.destinationAgent(id),
@@ -785,8 +782,7 @@ export function transferRoutes(
     )
       return {
         status: 503,
-        error:
-          "the destination session chosen for this transfer is not connected",
+        error: "The destination session is not connected.",
         code: "destination-offline",
       };
     return { agentId: live.id };
@@ -799,14 +795,13 @@ export function transferRoutes(
     if (err.kind === "timeout")
       return {
         status: 504,
-        error: "the destination host did not answer in time",
+        error: "The destination did not answer in time.",
         code: "destination-timeout",
       };
     if (err.kind === "disconnected")
       return {
         status: 503,
-        error:
-          "no connected session on the destination host can take the request",
+        error: "No session on the destination can take the request.",
         code: "destination-offline",
       };
     return { ...rpcFailure(err), code: "destination-error" };
@@ -816,7 +811,7 @@ export function transferRoutes(
     return declared !== undefined && declared !== bound
       ? ({
           status: 403,
-          error: "destination does not match the operation",
+          error: "The destination does not match this transfer.",
           code: "destination-mismatch",
         } satisfies Failure)
       : undefined;
@@ -840,10 +835,11 @@ export function transferRoutes(
       if (!raw)
         return fail(set, {
           status: 413,
-          error: `request exceeds ${MAX_HELPER_REQUEST} bytes`,
+          error: "The request is too large.",
         });
       const json = parseJsonBytes(raw);
-      if (!json) return fail(set, { status: 400, error: "body must be JSON" });
+      if (!json)
+        return fail(set, { status: 400, error: "The body must be JSON." });
       const parsed = parseHelperBody(json.value);
       if (typeof parsed === "string")
         return fail(set, { status: 400, error: parsed });
@@ -852,7 +848,7 @@ export function transferRoutes(
       if (!access.ops.includes(parsed.op))
         return fail(set, {
           status: 403,
-          error: `this credential does not relay '${parsed.op}'`,
+          error: "This credential cannot send that request.",
           code: "op-not-allowed",
         });
       if (
@@ -860,7 +856,7 @@ export function transferRoutes(
       )
         return fail(set, {
           status: 413,
-          error: `request exceeds ${MAX_HELPER_REQUEST} bytes`,
+          error: "The request is too large.",
         });
       const identity = identityFailure(access.plan, id, parsed);
       if (identity) return fail(set, identity);
@@ -873,8 +869,8 @@ export function transferRoutes(
           status: 429,
           error:
             release === "operation"
-              ? "a helper request of this transfer is already in flight"
-              : "too many helper requests in flight to the destination host",
+              ? "A request for this transfer is already running."
+              : "The destination host is busy.",
           code:
             release === "operation" ? "helper-in-flight" : "destination-busy",
         });
@@ -915,12 +911,12 @@ export function transferRoutes(
       if (wrong) return fail(set, wrong);
       const dest = liveDestination(access);
       if ("status" in dest) return fail(set, dest);
-      const release = ledger.begin(id);
+      const release = putSlots.begin(id);
       if (!release) {
         set.headers["retry-after"] = "1";
         return fail(set, {
           status: 429,
-          error: "a chunk of this transfer is already in flight",
+          error: "Another chunk is already being sent.",
           code: "put-in-flight",
         });
       }
@@ -929,23 +925,10 @@ export function transferRoutes(
         if (!chunk)
           return fail(set, {
             status: 413,
-            error: `chunk exceeds ${FILE_CHUNK_BYTES} bytes`,
+            error: "The chunk is too large.",
             code: "chunk-too-large",
           });
-        const end = parsed.offset + chunk.length;
-        if (ledger.projected(id, parsed.stagePath, end) > maxOperationBytes)
-          return fail(set, {
-            status: 413,
-            error: `transfer exceeds ${maxOperationBytes} bytes`,
-            code: "operation-byte-cap",
-          });
-        if (ledger.exceedsFileCap(id, parsed.stagePath))
-          return fail(set, {
-            status: 413,
-            error: "transfer has too many files",
-            code: "file-count-cap",
-          });
-        const result = await agentRegistry.callOnAgent(
+        return await agentRegistry.callOnAgent(
           dest.agentId,
           "transfer.put",
           {
@@ -959,8 +942,6 @@ export function transferRoutes(
           },
           putTimeoutMs,
         );
-        ledger.record(id, parsed.stagePath, end);
-        return result;
       } finally {
         release();
       }
@@ -987,10 +968,7 @@ export function transferRoutes(
     .get("/api/transfers", () => store.list())
     .get("/api/transfers/:id", ({ params, set }) => {
       const view = store.view(params.id);
-      return (
-        view ??
-        fail(set, { status: 404, error: `transfer '${params.id}' not found` })
-      );
+      return view ?? fail(set, { status: 404, error: "Transfer not found." });
     })
     .post("/api/transfers/:id/cancel", ({ params, set }) =>
       queueCommand(set, params.id, "cancel", {}),
@@ -1000,7 +978,7 @@ export function transferRoutes(
       if (!TRANSFER_RECOVER_ACTIONS.includes(action as TransferRecoverAction))
         return fail(set, {
           status: 400,
-          error: `action must be one of ${TRANSFER_RECOVER_ACTIONS.join(", ")}`,
+          error: "Unknown recovery action.",
         });
       return queueCommand(set, params.id, "recover", { action });
     })
@@ -1020,11 +998,11 @@ export function transferRoutes(
           if (!raw)
             return fail(set, {
               status: 413,
-              error: `event exceeds ${MAX_EVENT_BODY} bytes`,
+              error: "The event is too large.",
             });
           const json = parseJsonBytes(raw);
           if (!json)
-            return fail(set, { status: 400, error: "body must be JSON" });
+            return fail(set, { status: 400, error: "The body must be JSON." });
           const event = parseEventBody(json.value);
           if (typeof event === "string")
             return fail(set, { status: 400, error: event });
@@ -1040,7 +1018,7 @@ export function transferRoutes(
           if (after === undefined)
             return fail(set, {
               status: 400,
-              error: "after must be a non-negative integer",
+              error: "Invalid position.",
             });
           return {
             commands: store
@@ -1056,7 +1034,7 @@ export function transferRoutes(
           if (!/^[1-9]\d{0,14}$/.test(params.seq))
             return fail(set, {
               status: 400,
-              error: "seq must be a positive integer",
+              error: "Invalid command number.",
             });
           store.ackCommand(params.id, Number(params.seq));
           return { ok: true };
@@ -1070,7 +1048,7 @@ export function transferRoutes(
           set.headers["www-authenticate"] = 'Bearer realm="transfer-renewal"';
           return fail(set, {
             status: 401,
-            error: "invalid or revoked renewal secret",
+            error: "The renewal secret is invalid or revoked.",
             code: "renewal-invalid",
           });
         }
