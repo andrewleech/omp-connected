@@ -421,6 +421,15 @@ test("PDF files render in the shared viewer and keep the original download", asy
   await list.locator('[data-name="preview.pdf"] a.file-name').click();
   await expect(viewer).toBeVisible();
   await expect(viewer.locator(".file-viewer-pdf-page")).toHaveCount(1);
+  const selection = await viewer.locator(".textLayer").evaluate((layer) => {
+    const range = document.createRange();
+    range.selectNodeContents(layer);
+    const selection = window.getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+    return selection?.toString() ?? "";
+  });
+  expect(selection).toContain("PDF preview works");
   await expect(
     viewer.getByRole("link", { name: "Download", exact: true }),
   ).toHaveAttribute(
@@ -435,6 +444,17 @@ test("PDF files render in the shared viewer and keep the original download", asy
   const popup = await popupPromise;
   const standalone = popup.locator("[data-file-viewer]");
   await expect(standalone.locator(".file-viewer-pdf-page")).toHaveCount(1);
+  const standaloneSelection = await standalone
+    .locator(".textLayer")
+    .evaluate((layer) => {
+      const range = document.createRange();
+      range.selectNodeContents(layer);
+      const selection = window.getSelection();
+      selection?.removeAllRanges();
+      selection?.addRange(range);
+      return selection?.toString() ?? "";
+    });
+  expect(standaloneSelection).toContain("PDF preview works");
   await expect(
     standalone.getByRole("link", { name: "Download", exact: true }),
   ).toHaveAttribute(

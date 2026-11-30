@@ -1,6 +1,6 @@
 // The file viewer shows rendered Markdown, HTML or PDF, or raw text.
 
-import { GlobalWorkerOptions, getDocument } from "pdfjs-dist";
+import { GlobalWorkerOptions, TextLayer, getDocument } from "pdfjs-dist";
 import type { PDFDocumentLoadingTask } from "pdfjs-dist";
 import { button, el } from "./dom";
 import {
@@ -87,6 +87,7 @@ export class FileViewer {
   readonly #frame: HTMLIFrameElement;
   readonly #pdf: HTMLElement;
   #pdfTask: PDFDocumentLoadingTask | null = null;
+  readonly #textLayers = new Set<TextLayer>();
   #abort: AbortController | null = null;
   #kind: ViewKind = "text";
 
@@ -280,16 +281,49 @@ export class FileViewer {
       for (let pageNumber = 1; pageNumber <= document.numPages; pageNumber++) {
         const page = await document.getPage(pageNumber);
         if (signal.aborted) return;
-        const viewport = page.getViewport({ scale: 1.25 });
+        const defaultViewport = page.getViewport({ scale: 1.25 });
+        const padding = getComputedStyle(this.#pdf);
+        const availableWidth =
+          this.#pdf.clientWidth -
+          Number.parseFloat(padding.paddingLeft) -
+          Number.parseFloat(padding.paddingRight);
+        const scale =
+          availableWidth > 0
+            ? Math.min(1.25, availableWidth / defaultViewport.width)
+            : 1.25;
+        const viewport = page.getViewport({ scale });
+        const pageElement = globalThis.document.createElement("div");
+        pageElement.className = "file-viewer-pdf-page";
+        pageElement.style.width = `${viewport.width}px`;
+        pageElement.style.height = `${viewport.height}px`;
+        pageElement.style.setProperty(
+          "--total-scale-factor",
+          String(viewport.scale),
+        );
         const canvas = globalThis.document.createElement("canvas");
-        canvas.className = "file-viewer-pdf-page";
+        canvas.className = "file-viewer-pdf-canvas";
         canvas.width = Math.ceil(viewport.width);
         canvas.height = Math.ceil(viewport.height);
         canvas.setAttribute("aria-label", `${name}, page ${pageNumber}`);
-        this.#pdf.append(canvas);
+        const textLayerElement = globalThis.document.createElement("div");
+        textLayerElement.className = "textLayer";
+        pageElement.append(canvas, textLayerElement);
+        this.#pdf.append(pageElement);
         const canvasContext = canvas.getContext("2d");
         if (!canvasContext) throw new Error("Canvas rendering is unavailable");
         await page.render({ canvasContext, viewport }).promise;
+        if (signal.aborted) return;
+        const textLayer = new TextLayer({
+          textContentSource: page.streamTextContent(),
+          container: textLayerElement,
+          viewport,
+        });
+        this.#textLayers.add(textLayer);
+        try {
+          await textLayer.render();
+        } finally {
+          this.#textLayers.delete(textLayer);
+        }
       }
     } catch (error) {
       if (signal.aborted) return;
@@ -301,6 +335,8 @@ export class FileViewer {
   #clearPdf(): void {
     const task = this.#pdfTask;
     this.#pdfTask = null;
+    for (const textLayer of this.#textLayers) textLayer.cancel();
+    this.#textLayers.clear();
     this.#pdf.replaceChildren();
     this.#pdf.hidden = true;
     if (task) void task.destroy();
