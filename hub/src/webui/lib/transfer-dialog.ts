@@ -1,5 +1,5 @@
-// The Send to host dialog: destination picker, plan view with the project
-// conflict box, and progress with recovery. All state logic (step machine,
+// The Send to host dialog: destination picker, plan view with the session
+// files, and progress with recovery. All state logic (step machine,
 // button enabling, label text, recovery mapping, handoff matching) is in
 // pure functions exported for tests; `TransferDialog` only builds DOM and
 // runs requests. Closing the dialog never cancels the worker: progress
@@ -15,7 +15,6 @@ import {
   type TransferDestination,
   type TransferErrorKind,
   type TransferPlanView,
-  type TransferProjectMode,
   type TransferRecoverAction,
   type TransferState,
   type TransferView,
@@ -93,35 +92,6 @@ export function formatDuration(ms: number): string {
 }
 
 // ---------------------------------------------------------------------------
-// Project conflict box
-// ---------------------------------------------------------------------------
-
-export const CONFLICT_CHOICES = ["update", "session-only", "cancel"] as const;
-export type ConflictChoice = (typeof CONFLICT_CHOICES)[number];
-export const DEFAULT_CONFLICT_CHOICE: ConflictChoice = "session-only";
-export const CONFLICT_LABELS: Record<ConflictChoice, string> = {
-  update: "Update project",
-  "session-only": "Send the session only",
-  cancel: "Cancel",
-};
-export const CONFLICT_HINTS: Record<ConflictChoice, string> = {
-  update: "Copies new and changed files. Other files there stay.",
-  "session-only": "The project there stays as it is.",
-  cancel: "Nothing changes on either host.",
-};
-
-/** The project mode a choice commits, or null when it commits nothing. */
-export function modeForChoice(
-  destinationExists: boolean,
-  choice: ConflictChoice,
-): TransferProjectMode | null {
-  if (!destinationExists) return "create";
-  if (choice === "update") return "update";
-  if (choice === "session-only") return "session-only";
-  return null;
-}
-
-// ---------------------------------------------------------------------------
 // Step machine
 // ---------------------------------------------------------------------------
 
@@ -134,7 +104,6 @@ export type DialogStep =
 
 export interface PendingPlan {
   seq: number;
-  projectMode?: TransferProjectMode;
 }
 
 export interface DialogState {
@@ -154,7 +123,6 @@ export interface DialogState {
   /** The source session's project path; the base of the default destination path. */
   sourceCwd: string;
   plan: TransferPlanView | null;
-  choice: ConflictChoice;
   acceptIncomplete: boolean;
   /** A plan request that has not been answered; `seq` rejects stale answers. */
   pendingPlan: PendingPlan | null;
@@ -174,7 +142,6 @@ export function initialDialogState(sourceCwd = ""): DialogState {
     home: "",
     sourceCwd,
     plan: null,
-    choice: DEFAULT_CONFLICT_CHOICE,
     acceptIncomplete: false,
     pendingPlan: null,
     planSeq: 0,
@@ -189,14 +156,8 @@ export type DialogEvent =
   | { type: "select-destination"; hostId: string }
   | { type: "edit-path"; path: string }
   | { type: "commit-path" }
-  | {
-      type: "plan-loaded";
-      seq: number;
-      plan: TransferPlanView;
-      requested?: TransferProjectMode;
-    }
+  | { type: "plan-loaded"; seq: number; plan: TransferPlanView }
   | { type: "plan-failed"; seq: number; message: string }
-  | { type: "choose"; choice: ConflictChoice }
   | { type: "replan" }
   | { type: "set-accept-incomplete"; value: boolean }
   | { type: "commit-requested"; agentBusy: boolean }
@@ -205,24 +166,10 @@ export type DialogEvent =
   | { type: "attach"; operationId: string }
   | { type: "back" };
 
-/** What the plan view must be in for the current choice, or null. */
-function wantedMode(state: DialogState): TransferProjectMode | null {
-  return state.plan
-    ? modeForChoice(state.plan.destinationExists, state.choice)
-    : null;
-}
-
-/** Ask for a plan in `projectMode`; any older request becomes stale. */
-function requestPlan(
-  state: DialogState,
-  projectMode?: TransferProjectMode,
-): DialogState {
+/** Ask for a plan; any older request becomes stale. */
+function requestPlan(state: DialogState): DialogState {
   const seq = state.planSeq + 1;
-  return {
-    ...state,
-    planSeq: seq,
-    pendingPlan: { seq, ...(projectMode ? { projectMode } : {}) },
-  };
+  return { ...state, planSeq: seq, pendingPlan: { seq } };
 }
 
 /** Changes in what an incomplete archive lacks invalidate a prior acceptance. */
@@ -269,7 +216,6 @@ export function reduceDialog(
         step: "planning",
         destination: target.hostId,
         plan: null,
-        choice: DEFAULT_CONFLICT_CHOICE,
         acceptIncomplete: false,
         path: defaultDestinationPath(state.sourceCwd, target.home ?? ""),
         pathEdited: false,
@@ -306,7 +252,6 @@ export function reduceDialog(
         ...state,
         step: "planning",
         plan: null,
-        choice: DEFAULT_CONFLICT_CHOICE,
         acceptIncomplete: false,
         path,
         pathEdited: typed !== "",
@@ -320,7 +265,7 @@ export function reduceDialog(
       const keepAccept =
         state.plan !== null &&
         incompleteSignature(state.plan) === incompleteSignature(plan);
-      const next: DialogState = {
+      return {
         ...state,
         step: "plan",
         plan,
@@ -329,17 +274,8 @@ export function reduceDialog(
         path: plan.destinationPath || state.path,
         home: plan.destinationHome || state.home,
         acceptIncomplete: keepAccept && state.acceptIncomplete,
-        error:
-          event.requested && plan.mode !== event.requested
-            ? "The preview does not match your choice. Plan again."
-            : null,
+        error: null,
       };
-      // The first answer carries the host's own default mode; align it with
-      // the selected choice before the user can confirm.
-      const wanted = wantedMode(next);
-      return event.requested === undefined && wanted && plan.mode !== wanted
-        ? requestPlan(next, wanted)
-        : next;
     }
     case "plan-failed": {
       if (event.seq !== state.planSeq || !state.pendingPlan) return state;
@@ -352,32 +288,16 @@ export function reduceDialog(
           pendingPlan: null,
           error: event.message,
         };
-      // A failed preview falls back to the choice the shown plan matches.
       return {
         ...state,
         step: "plan",
         pendingPlan: null,
-        choice: state.plan.mode === "update" ? "update" : "session-only",
         error: event.message,
       };
     }
-    case "choose": {
-      if (state.step !== "plan" || !state.plan) return state;
-      const next = { ...state, choice: event.choice, error: null };
-      const wanted = wantedMode(next);
-      if (!wanted || wanted === state.plan.mode)
-        // The shown plan already fits; drop any request for another mode.
-        return state.pendingPlan
-          ? { ...next, pendingPlan: null, planSeq: state.planSeq + 1 }
-          : next;
-      return requestPlan(next, wanted);
-    }
     case "replan": {
       if (state.step !== "plan" || !state.plan) return state;
-      return requestPlan(
-        { ...state, error: null },
-        wantedMode(state) ?? undefined,
-      );
+      return requestPlan({ ...state, error: null });
     }
     case "set-accept-incomplete":
       return { ...state, acceptIncomplete: event.value };
@@ -413,7 +333,6 @@ export function reduceDialog(
         plan: null,
         pendingPlan: null,
         planSeq: state.planSeq + 1,
-        choice: DEFAULT_CONFLICT_CHOICE,
         acceptIncomplete: false,
         path: "",
         pathEdited: false,
@@ -439,7 +358,7 @@ export function incompleteReasons(plan: TransferPlanView): string[] {
 }
 
 export function requiresIncompleteAcceptance(plan: TransferPlanView): boolean {
-  return incompleteReasons(plan).length > 0;
+  return plan.acceptIncompleteRequired || incompleteReasons(plan).length > 0;
 }
 
 /** Why the plan cannot be committed yet; empty when it can. */
@@ -452,29 +371,23 @@ export function commitBlockers(
   const reasons: string[] = [];
   if (agentBusy) reasons.push(REASON_BUSY);
   if (state.pathDirty) reasons.push("The path changed. Planning again.");
-  if (state.pendingPlan) reasons.push("Loading the project preview.");
-  const mode = modeForChoice(plan.destinationExists, state.choice);
-  if (mode === null) reasons.push("Cancel is selected.");
-  else if (!state.pendingPlan && plan.mode !== mode)
-    reasons.push("The preview does not match your choice.");
-  if (plan.project.conflicts.length > 0)
-    reasons.push(
-      `Fix ${plural(plan.project.conflicts.length, "project conflict")} on the destination, then plan again.`,
-    );
+  if (state.pendingPlan) reasons.push("Planning is not finished.");
   reasons.push(...plan.blockers);
+  if (plan.existing.length > 0 && plan.blockers.length === 0)
+    reasons.push("Some files already exist on the destination.");
   if (requiresIncompleteAcceptance(plan) && !state.acceptIncomplete)
     reasons.push("Accept the missing items to continue.");
   return reasons;
 }
 
 export interface PrimaryAction {
-  kind: "none" | "close" | "commit";
+  kind: "none" | "commit";
   label: string;
   disabled: boolean;
   reasons: string[];
 }
 
-/** The plan step's main button: send, or close when Cancel is chosen. */
+/** The plan step's main button: send to the chosen host. */
 export function primaryAction(
   state: DialogState,
   agentBusy: boolean,
@@ -483,17 +396,13 @@ export function primaryAction(
   if (state.step !== "plan" || !plan)
     return { kind: "none", label: "", disabled: true, reasons: [] };
   const destination = destinationLabel(state.destinations, state.destination);
-  if (plan.destinationExists && state.choice === "cancel")
-    return { kind: "close", label: "Cancel", disabled: false, reasons: [] };
-  const mode = modeForChoice(plan.destinationExists, state.choice);
-  const label =
-    mode === "update"
-      ? `Update project and send to ${destination}`
-      : mode === "session-only"
-        ? `Send session only to ${destination}`
-        : `Send to ${destination}`;
   const reasons = commitBlockers(state, agentBusy);
-  return { kind: "commit", label, disabled: reasons.length > 0, reasons };
+  return {
+    kind: "commit",
+    label: `Send to ${destination}`,
+    disabled: reasons.length > 0,
+    reasons,
+  };
 }
 
 /** The plan request the dialog must send next, or null. */
@@ -501,9 +410,6 @@ export function pendingPlanRequest(state: DialogState): PlanRequest | null {
   if (!state.pendingPlan || !state.destination) return null;
   return {
     destination: state.destination,
-    ...(state.pendingPlan.projectMode
-      ? { projectMode: state.pendingPlan.projectMode }
-      : {}),
     // Only a path the user typed is sent; otherwise the host maps the default.
     ...(state.pathEdited && state.path ? { destinationPath: state.path } : {}),
   };
@@ -586,7 +492,9 @@ export function planFacts(
     ["Nested histories", plan.children === null ? "" : String(plan.children)],
     [
       "Session size",
-      plan.archiveBytes === null ? "" : formatBytes(plan.archiveBytes),
+      plan.archiveBytes === null
+        ? ""
+        : `${formatBytes(plan.archiveBytes)}${plan.archiveEstimated ? " (estimate)" : ""}`,
     ],
     [
       "Destination runtime",
@@ -595,27 +503,39 @@ export function planFacts(
         : "",
     ],
     [
-      "Git state",
-      plan.gitDirty === null
-        ? ""
-        : plan.gitDirty
-          ? "Uncommitted changes there"
-          : "Clean",
+      "Free space there",
+      plan.freeBytes === null ? "" : formatBytes(plan.freeBytes),
     ],
   ];
   return rows.filter((row): row is [string, string] => !!row[1]);
 }
 
-/** One line for the update preview. */
-export function changePreviewSummary(plan: TransferPlanView): string {
-  const p = plan.project;
+/** One line per group of session files the transfer copies. */
+export function planFileLines(plan: TransferPlanView): string[] {
+  return plan.files.map((file) => {
+    const size = formatBytes(file.bytes);
+    if (file.kind === "artifacts")
+      return `${file.name}/ (${plural(file.count, "file")}, ${size})`;
+    if (file.kind === "images") return `Images (${file.count}, ${size})`;
+    return `${file.name} (${size})`;
+  });
+}
+
+/** Where the files go on the destination; folders with no files are left out. */
+export function landingLines(plan: TransferPlanView): string[] {
+  const kinds = new Set(plan.files.map((file) => file.kind));
   return [
-    `${plural(p.adds, "addition")}`,
-    `${plural(p.replacements, "replacement")}`,
-    `${plural(p.modeChanges, "mode change")}`,
-    `${plural(p.destinationOnly, "destination-only entry", "destination-only entries")} kept`,
-    `${formatBytes(p.totalBytes)} to copy`,
-  ].join(", ");
+    plan.landing.journal,
+    kinds.has("artifacts") ? plan.landing.artifacts : "",
+    kinds.has("images") ? plan.landing.blobs : "",
+  ]
+    .filter((dir) => dir !== "")
+    .map((dir) => `Goes to: ${dir}`);
+}
+
+/** One line per destination path that already exists. */
+export function existingLines(plan: TransferPlanView): string[] {
+  return plan.existing.map((path) => `${path} already exists`);
 }
 
 // ---------------------------------------------------------------------------
@@ -626,9 +546,9 @@ export const STATE_LABELS: Record<TransferState, string> = {
   prepared: "Prepared",
   "source-stopping": "Stopping the source session",
   "source-stopped": "Source session stopped",
-  staged: "Session and project staged on the destination",
+  staged: "Session staged on the destination",
   publishing: "Publishing on the destination",
-  published: "Session and project placed on the destination",
+  published: "Session placed on the destination",
   "destination-starting": "Starting the destination session",
   completed: "Completed",
   aborting: "Stopping the transfer",
@@ -773,16 +693,11 @@ const RECOVER_TEXT: Record<
   rollback: {
     label: "Roll back transfer",
     description:
-      "Removes what this transfer placed on the destination. Refused once the destination has started.",
-  },
-  "restore-project": {
-    label: "Restore project",
-    description:
-      "Undoes the project update. Files edited since are left alone.",
+      "Removes the session files this transfer placed on the destination. Refused once the destination has started.",
   },
   cleanup: {
     label: "Clean up",
-    description: "Removes temporary files on both hosts. Backups stay.",
+    description: "Removes temporary files on both hosts.",
   },
 };
 
@@ -791,21 +706,16 @@ export function recoverOptions(transfer: TransferView): RecoverOption[] {
   const actions: TransferRecoverAction[] = [];
   const { state } = transfer;
   if (transfer.error && !isSettled(transfer)) {
-    if (BEFORE_PUBLISH.includes(state))
+    if (BEFORE_PUBLISH.includes(state) || state === "publishing")
       actions.push("resume", "rollback", "cleanup");
-    else if (state === "publishing") {
-      actions.push("resume");
-      if (transfer.projectMode === "update") actions.push("restore-project");
-      actions.push("rollback", "cleanup");
-    } else if (state === "published" || state === "destination-starting")
+    else if (state === "published" || state === "destination-starting")
       actions.push("retry-launch", "rollback");
     else if (state === "aborting") actions.push("rollback", "cleanup");
-  } else if (!transfer.finished) {
-    if (state === "rolled-back") {
-      if (transfer.projectMode === "update") actions.push("restore-project");
-      actions.push("cleanup");
-    } else if (state === "completed") actions.push("cleanup");
-  }
+  } else if (
+    !transfer.finished &&
+    (state === "rolled-back" || state === "completed")
+  )
+    actions.push("cleanup");
   return actions.map((action) => ({
     action,
     ...RECOVER_TEXT[action],
@@ -845,7 +755,7 @@ export function cancelInfo(transfer: TransferView): CancelInfo {
       available: true,
       label: "Cancel transfer",
       explanation:
-        "Nothing is published yet. Cancelling removes the temporary files.",
+        "Nothing is published yet. The worker stops at its next safe point.",
       pending,
     };
   if (state === "publishing")
@@ -1443,7 +1353,6 @@ export class TransferDialog {
           type: "plan-loaded" as const,
           seq,
           plan,
-          ...(request.projectMode ? { requested: request.projectMode } : {}),
         }),
         (error: Error) => ({
           type: "plan-failed" as const,
@@ -1461,8 +1370,6 @@ export class TransferDialog {
     const session = this.#session;
     const { plan, destination } = this.#state;
     if (!session || !plan || !destination) return;
-    const mode = modeForChoice(plan.destinationExists, this.#state.choice);
-    if (!mode) return;
     this.#dispatch({
       type: "commit-requested",
       agentBusy: this.hooks.isBusy(session),
@@ -1484,7 +1391,6 @@ export class TransferDialog {
           destination,
           planId: plan.planId,
           planDigest: plan.digest,
-          projectMode: mode,
           acceptIncomplete: this.#state.acceptIncomplete,
           ...(this.#state.pathEdited && this.#state.path
             ? { destinationPath: this.#state.path }
@@ -1731,7 +1637,7 @@ export class TransferDialog {
     this.#body.append(
       notice(
         "info",
-        `Checking ${destinationLabel(this.#state.destinations, this.#state.destination)}. Large projects take longer…`,
+        `Checking ${destinationLabel(this.#state.destinations, this.#state.destination)}…`,
       ),
     );
     const back = button("Back");
@@ -1757,6 +1663,7 @@ export class TransferDialog {
     }
     this.#body.append(facts);
 
+    this.#renderFiles(plan);
     for (const blocker of plan.blockers)
       this.#body.append(notice("error", blocker));
     if (plan.runtimeCompatible === false)
@@ -1768,46 +1675,7 @@ export class TransferDialog {
       );
     for (const warning of plan.warnings)
       this.#body.append(notice("warning", warning));
-    if (plan.knownUsers.length > 0) {
-      this.#body.append(
-        notice("warning", "Others using the project there:"),
-        listLines(plan.knownUsers),
-      );
-    }
-    if (plan.project.secretFiles.length > 0)
-      this.#body.append(
-        notice("warning", "These files may hold secrets and will be copied:"),
-        listLines(plan.project.secretFiles),
-      );
-    const otherWarnings = plan.project.warnings.filter(
-      (w) => w.kind !== "possible-secret-file",
-    );
-    if (otherWarnings.length > 0)
-      this.#body.append(
-        notice("warning", "Project warnings:"),
-        listLines(
-          otherWarnings.map(
-            (w) => `${w.kind}: ${w.path}${w.detail ? ` (${w.detail})` : ""}`,
-          ),
-        ),
-      );
     this.#renderIncomplete(plan);
-    this.#renderProject(plan);
-
-    if (plan.project.conflicts.length > 0) {
-      this.#body.append(
-        notice(
-          "error",
-          `Fix ${plural(plan.project.conflicts.length, "project conflict")} on the destination, then plan again.`,
-        ),
-        listLines(
-          plan.project.conflicts.map(
-            (c) =>
-              `${c.path}: ${c.reason || `${c.sourceKind} over ${c.destinationKind}`}`,
-          ),
-        ),
-      );
-    }
 
     const back = button("Back");
     back.disabled = committing;
@@ -1822,10 +1690,7 @@ export class TransferDialog {
       const go = button(committing ? "Starting…" : primary.label);
       go.disabled = primary.disabled || committing;
       if (primary.reasons.length > 0) go.title = primary.reasons.join(" ");
-      go.onclick = () => {
-        if (primary.kind === "close") this.#dialog.close();
-        else void this.#commit();
-      };
+      go.onclick = () => void this.#commit();
       this.#footer.append(go);
       if (primary.disabled && primary.reasons.length > 0 && !committing)
         this.#body.append(
@@ -1871,78 +1736,19 @@ export class TransferDialog {
     this.#body.append(box);
   }
 
-  #renderProject(plan: TransferPlanView): void {
-    const state = this.#state;
-    const section = el("section", { className: "transfer-project" });
-    if (!plan.destinationExists) {
+  #renderFiles(plan: TransferPlanView): void {
+    const lines = planFileLines(plan);
+    const section = el("section", { className: "transfer-files" });
+    if (lines.length > 0)
       section.append(
-        el("h3", { text: "Project" }),
-        el("p", {
-          text: `The project will be created at ${plan.destinationProject || "the destination path"} (${formatBytes(plan.project.totalBytes)}).`,
-        }),
+        el("h3", { text: "Session files" }),
+        listLines(lines, lines.length),
       );
-      this.#body.append(section);
-      return;
-    }
-    const box = el("fieldset", { className: "transfer-conflict-box" });
-    box.append(
-      el("legend", {
-        text: `The project already exists at ${plan.destinationProject || "the destination path"}`,
-      }),
-    );
-    const locked = state.step === "committing";
-    for (const choice of CONFLICT_CHOICES) {
-      const label = el("label", { className: "transfer-choice" });
-      const radio = document.createElement("input");
-      radio.type = "radio";
-      radio.name = "transfer-project-choice";
-      radio.value = choice;
-      radio.checked = state.choice === choice;
-      radio.disabled = locked;
-      radio.onchange = () => this.#dispatch({ type: "choose", choice });
-      const text = el("span");
-      text.append(
-        el("strong", { text: CONFLICT_LABELS[choice] }),
-        el("small", { text: CONFLICT_HINTS[choice] }),
-      );
-      label.append(radio, text);
-      box.append(label);
-    }
-    section.append(box);
-    if (state.pendingPlan)
-      section.append(notice("info", "Loading the project preview…"));
-    else if (state.choice === "update" && plan.mode === "update")
-      section.append(this.#changePreview(plan));
+    for (const line of landingLines(plan))
+      section.append(el("p", { text: line }));
+    if (plan.existing.length > 0)
+      section.append(listLines(existingLines(plan), plan.existing.length));
     this.#body.append(section);
-  }
-
-  #changePreview(plan: TransferPlanView): HTMLElement {
-    const preview = el("div", { className: "transfer-preview" });
-    preview.append(
-      el("h3", { text: "Change preview" }),
-      el("p", { text: changePreviewSummary(plan) }),
-    );
-    if (plan.project.entries.length > 0) {
-      const details = document.createElement("details");
-      details.append(
-        el("summary", {
-          text: `Show ${plural(plan.project.entries.length, "entry", "entries")}`,
-        }),
-        listLines(
-          plan.project.entries.map((e) => `${e.action}: ${e.path}`),
-          plan.project.entries.length,
-        ),
-      );
-      if (plan.project.entriesOmitted > 0)
-        details.append(
-          el("p", {
-            className: "empty",
-            text: `${plan.project.entriesOmitted} more not listed`,
-          }),
-        );
-      preview.append(details);
-    }
-    return preview;
   }
 
   #renderProgress(): void {

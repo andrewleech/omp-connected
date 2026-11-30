@@ -51,19 +51,17 @@ import {
   SESSION_RPC_ERRORS,
   SESSION_TRANSFER_FEATURE,
   TRANSFER_DEST_FEATURE,
-  TRANSFER_PROJECT_MODES,
   TRANSFER_RECOVER_ACTIONS,
   TRANSFER_STATES,
   type TransferCommand,
   type TransferEventPayload,
   type TransferPlanParams,
-  type TransferProjectMode,
   type TransferRecoverAction,
   type TransferState,
   type TransferView,
 } from "./types";
 
-/** Deadlines per call; plan inspects and hashes both project trees, and a
+/** Deadlines per call; plan inspects the session and the destination, and a
  *  helper call may run as long as the extension lets the helper run. */
 const HELPER_TIMEOUT_MS = 11 * 60_000;
 const PUT_TIMEOUT_MS = 60_000;
@@ -143,10 +141,6 @@ function isBoundedString(value: unknown, max: number): value is string {
   return typeof value === "string" && value !== "" && value.length <= max;
 }
 
-function isProjectMode(value: unknown): value is TransferProjectMode {
-  return TRANSFER_PROJECT_MODES.includes(value as TransferProjectMode);
-}
-
 /** The token of an `Authorization: Bearer <token>` header. */
 function bearerToken(header: string | undefined): string {
   return /^Bearer (\S+)$/.exec(header ?? "")?.[1] ?? "";
@@ -177,15 +171,12 @@ function destinationProblem(
 
 /** The plan request, or a 400 message. */
 function parsePlanBody(body: unknown): PlanRequest | string {
-  const { destination, projectMode, destinationPath }: Record<string, unknown> =
+  const { destination, destinationPath }: Record<string, unknown> =
     bodyObject(body) ?? {};
   const problem = destinationProblem(destination, destinationPath);
   if (problem) return problem;
-  if (projectMode !== undefined && !isProjectMode(projectMode))
-    return "Invalid project option.";
   return {
     destination: destination as string,
-    ...(projectMode === undefined ? {} : { projectMode }),
     ...(destinationPath === undefined
       ? {}
       : { destinationPath: destinationPath as string }),
@@ -197,7 +188,6 @@ interface CommitRequest {
   destinationPath?: string;
   planId: string;
   planDigest: string;
-  projectMode: TransferProjectMode;
   acceptIncomplete: boolean;
 }
 
@@ -208,14 +198,12 @@ function parseCommitBody(body: unknown): CommitRequest | string {
     destinationPath,
     planId,
     planDigest,
-    projectMode,
     acceptIncomplete,
   }: Record<string, unknown> = bodyObject(body) ?? {};
   const problem = destinationProblem(destination, destinationPath);
   if (problem) return problem;
   if (!isBoundedString(planId, MAX_ID) || !isBoundedString(planDigest, MAX_ID))
     return "The plan is missing. Plan again.";
-  if (!isProjectMode(projectMode)) return "Invalid project option.";
   if (acceptIncomplete !== undefined && typeof acceptIncomplete !== "boolean")
     return "Invalid incomplete-archive choice.";
   return {
@@ -225,7 +213,6 @@ function parseCommitBody(body: unknown): CommitRequest | string {
       : { destinationPath: destinationPath as string }),
     planId,
     planDigest,
-    projectMode,
     acceptIncomplete: acceptIncomplete === true,
   };
 }
@@ -550,7 +537,6 @@ export function transferRoutes(
         destination: parsed.destination,
         destinationAgent: dest.agent,
         planDigest: parsed.planDigest,
-        projectMode: parsed.projectMode,
       });
     } catch (err) {
       if (err instanceof AgentCallError) return fail(set, rpcFailure(err));
@@ -568,7 +554,6 @@ export function transferRoutes(
           ...(parsed.destinationPath === undefined
             ? {}
             : { destinationPath: parsed.destinationPath }),
-          projectMode: parsed.projectMode,
           acceptIncomplete: parsed.acceptIncomplete,
           operation: {
             id,

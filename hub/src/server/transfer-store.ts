@@ -28,14 +28,12 @@ import {
 import { dirname, join } from "node:path";
 import {
   TRANSFER_ABANDON_AFTER_MS,
-  TRANSFER_PROJECT_MODES,
   TRANSFER_RETENTION_MS,
   TRANSFER_STATES,
   TRANSFER_TERMINAL_STATES,
   TRANSFER_TOKEN_TTL_MS,
   type TransferCommand,
   type TransferEventPayload,
-  type TransferProjectMode,
   type TransferRecord,
   type TransferState,
   type TransferView,
@@ -90,7 +88,6 @@ export interface NewTransfer {
   /** The destination host's agent that relays this operation's calls. */
   destinationAgent: string;
   planDigest: string;
-  projectMode: TransferProjectMode;
 }
 
 /** The secrets of a new operation; they exist only in this return value. */
@@ -154,7 +151,6 @@ function parseRecord(value: unknown): value is TransferRecord {
     strings.every((key) => isStringField(value, key)) &&
     isState(value.state) &&
     isState(value.lastConfirmedState) &&
-    TRANSFER_PROJECT_MODES.includes(value.projectMode as TransferProjectMode) &&
     typeof value.tokenExpiresAt === "number" &&
     typeof value.finished === "boolean" &&
     typeof value.workerStarted === "boolean" &&

@@ -597,17 +597,10 @@ export const TRANSFER_TERMINAL_STATES: readonly TransferState[] = [
   "completed",
   "rolled-back",
 ];
-export const TRANSFER_PROJECT_MODES = [
-  "create",
-  "session-only",
-  "update",
-] as const;
-export type TransferProjectMode = (typeof TRANSFER_PROJECT_MODES)[number];
 export const TRANSFER_RECOVER_ACTIONS = [
   "resume",
   "retry-launch",
   "rollback",
-  "restore-project",
   "cleanup",
 ] as const;
 export type TransferRecoverAction = (typeof TRANSFER_RECOVER_ACTIONS)[number];
@@ -655,7 +648,6 @@ export interface TransferRecord {
   history: TransferHistoryEntry[];
   error?: TransferError;
   planDigest: string;
-  projectMode: TransferProjectMode;
   /** Latest worker progress report; free-form, bounded in size. */
   progress?: Record<string, unknown>;
   /** True once the worker has reported any event. */
@@ -736,17 +728,15 @@ export interface TransferPlanCredential {
 export interface TransferPlanParams {
   /** Destination host id. */
   destination: string;
-  projectMode?: TransferProjectMode;
   /** Absolute, or `~/...` relative to the destination home. */
   destinationPath?: string;
   planCredential: TransferPlanCredential;
 }
-/** `plan` and `preflight` are produced by the extension and shown by the
- *  dashboard; the hub does not interpret them. */
+/** `preflight` is produced by the extension and shown by the dashboard; the
+ *  hub does not interpret it. */
 export interface TransferPlanResult {
   planId: string;
   digest: string;
-  plan: unknown;
   preflight: unknown;
   /** The default or validated destination project path. */
   destinationPath: string;
@@ -758,7 +748,6 @@ export interface TransferCommitParams {
   /** Destination host id. */
   destination: string;
   destinationPath?: string;
-  projectMode: TransferProjectMode;
   acceptIncomplete: boolean;
   operation: {
     id: string;

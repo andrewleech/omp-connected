@@ -101,7 +101,6 @@ const defaults: Handlers = {
   "transfer.plan": (params) => ({
     planId: "plan-1",
     digest: "digest-1",
-    plan: { entries: [] },
     preflight: { ok: true },
     destinationPath: params.destinationPath ?? "/home/user/project",
     destinationHome: "/home/user",
@@ -231,7 +230,6 @@ const commitBody = {
   destination: DEST_HOST,
   planId: "plan-1",
   planDigest: "digest-1",
-  projectMode: "session-only",
 };
 
 function sessionPost(
@@ -326,14 +324,12 @@ describe("transfer-routes: forwarding and gates", () => {
     const env = setup();
     const plan = await sessionPost(env, "plan", {
       destination: DEST_HOST,
-      projectMode: "update",
       destinationPath: "~/project",
     });
     expect(plan.status).toBe(200);
     expect(await json(plan)).toEqual({
       planId: "plan-1",
       digest: "digest-1",
-      plan: { entries: [] },
       preflight: { ok: true },
       destinationPath: "~/project",
       destinationHome: "/home/user",
@@ -343,7 +339,6 @@ describe("transfer-routes: forwarding and gates", () => {
         method: "transfer.plan",
         params: {
           destination: DEST_HOST,
-          projectMode: "update",
           destinationPath: "~/project",
           planCredential: {
             id: expect.stringMatching(/^plan-/),
@@ -361,7 +356,6 @@ describe("transfer-routes: forwarding and gates", () => {
     for (const body of [
       {},
       { destination: "a b" },
-      { destination: DEST_HOST, projectMode: "overwrite" },
       { destination: DEST_HOST, destinationPath: "bad\u0000path" },
       { destination: DEST_HOST, destinationPath: "relative/path" },
       { destination: DEST_HOST, destinationPath: "~other/path" },
@@ -370,7 +364,6 @@ describe("transfer-routes: forwarding and gates", () => {
       expect((await sessionPost(env, "plan", body)).status).toBe(400);
     for (const body of [
       { ...commitBody, planId: "" },
-      { ...commitBody, projectMode: "x" },
       { ...commitBody, destination: "a b" },
       { ...commitBody, destinationPath: "relative/path" },
       { ...commitBody, acceptIncomplete: "yes" },
@@ -428,7 +421,6 @@ describe("transfer-routes: commit", () => {
       planDigest: "digest-1",
       destination: DEST_HOST,
       destinationPath: "~/project",
-      projectMode: "session-only",
       acceptIncomplete: true,
       operation: {
         id,
@@ -452,7 +444,6 @@ describe("transfer-routes: commit", () => {
       state: "prepared",
       lastConfirmedState: "prepared",
       planDigest: "digest-1",
-      projectMode: "session-only",
       finished: false,
       commands: [],
     });
@@ -931,20 +922,18 @@ describe("transfer-routes: commands", () => {
       ),
     ).toEqual([1]);
     const recover = await post(env, started.id, "recover", {
-      action: "restore-project",
+      action: "rollback",
     });
     expect(recover.status).toBe(200);
 
     expect(await json(await commands(env, started))).toEqual({
       commands: [
         { seq: 1, type: "cancel", payload: {} },
-        { seq: 2, type: "recover", payload: { action: "restore-project" } },
+        { seq: 2, type: "recover", payload: { action: "rollback" } },
       ],
     });
     expect(await json(await commands(env, started, 1))).toEqual({
-      commands: [
-        { seq: 2, type: "recover", payload: { action: "restore-project" } },
-      ],
+      commands: [{ seq: 2, type: "recover", payload: { action: "rollback" } }],
     });
 
     const ack = await worker(env, started.id, "commands/1/ack", {
@@ -959,9 +948,7 @@ describe("transfer-routes: commands", () => {
       ).status,
     ).toBe(200);
     expect(await json(await commands(env, started))).toEqual({
-      commands: [
-        { seq: 2, type: "recover", payload: { action: "restore-project" } },
-      ],
+      commands: [{ seq: 2, type: "recover", payload: { action: "rollback" } }],
     });
     expect(env.store.view(started.id)?.commands[0]?.ackedAt).toBeString();
     expect(env.store.view(started.id)?.commands[1]?.ackedAt).toBeUndefined();
@@ -1030,13 +1017,7 @@ describe("transfer-routes: commands", () => {
       ).toBe(404);
   });
 
-  test.each([
-    "resume",
-    "retry-launch",
-    "rollback",
-    "restore-project",
-    "cleanup",
-  ])(
+  test.each(["resume", "retry-launch", "rollback", "cleanup"])(
     "recover accepts the %s action and queues it for the worker",
     async (action) => {
       const env = setup();

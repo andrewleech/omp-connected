@@ -9,9 +9,6 @@ import {
 import {
   ABANDON_CONFIRM,
   ABANDON_EXPLANATION,
-  CONFLICT_CHOICES,
-  CONFLICT_LABELS,
-  DEFAULT_CONFLICT_CHOICE,
   type DialogState,
   type Handoff,
   NO_DESTINATION_MESSAGE,
@@ -21,7 +18,6 @@ import {
   UPDATE_HOST_HELP,
   abandonInfo,
   cancelInfo,
-  changePreviewSummary,
   commitBlockers,
   commitOutcomeUnknown,
   defaultDestinationPath,
@@ -29,6 +25,7 @@ import {
   destinationOptionText,
   downtimeNotice,
   dropHandoff,
+  existingLines,
   findActiveTransfer,
   findDestinationSession,
   formatBytes,
@@ -39,12 +36,13 @@ import {
   initialDialogState,
   isNewer,
   isPendingHandoff,
-  modeForChoice,
+  landingLines,
   nextPollDelay,
   pathInputState,
   pendingHandoffId,
   pendingPlanRequest,
   planFacts,
+  planFileLines,
   primaryAction,
   promoteHandoff,
   readHandoffs,
@@ -95,50 +93,35 @@ function planned(plan: TransferPlanView = makePlan()): DialogState {
   return reduceDialog(chosen(), { type: "plan-loaded", seq: 1, plan });
 }
 
-function makePlan(
-  over: Partial<Omit<TransferPlanView, "project">> & {
-    project?: Partial<TransferPlanView["project"]>;
-  } = {},
-): TransferPlanView {
-  const { project, ...rest } = over;
+function makePlan(over: Partial<TransferPlanView> = {}): TransferPlanView {
   return {
     planId: "plan-1",
     digest: "digest-1",
-    mode: "create",
-    project: {
-      adds: 0,
-      replacements: 0,
-      modeChanges: 0,
-      unchanged: 0,
-      destinationOnly: 0,
-      totalBytes: 0,
-      entries: [],
-      entriesOmitted: 0,
-      conflicts: [],
-      warnings: [],
-      secretFiles: [],
-      ...project,
-    },
-    sourceProject: "/home/user/project",
-    destinationProject: "/home/user/project",
     destinationPath: "/home/user/project",
     destinationHome: "/home/user",
-    destinationExists: false,
+    sourceProject: "/home/user/project",
+    destinationProject: "/home/user/project",
     sessionId: "session-1",
     title: "Fix the build",
     launcherName: "project",
     children: null,
     archiveBytes: null,
+    archiveEstimated: false,
+    live: false,
+    projectExists: null,
+    files: [],
+    landing: { journal: "", artifacts: "", blobs: "" },
+    existing: [],
     missingBlobs: [],
     externalReferences: [],
     skippedSymlinks: [],
-    gitDirty: null,
-    knownUsers: [],
+    acceptIncompleteRequired: false,
     warnings: [],
     blockers: [],
     runtimeVersion: "",
     runtimeCompatible: null,
-    ...rest,
+    freeBytes: null,
+    ...over,
   };
 }
 
@@ -172,7 +155,6 @@ function makeView(over: Partial<TransferView> = {}): TransferView {
     lastConfirmedState: "prepared",
     history: [{ state: "prepared", at: at(0) }],
     planDigest: "digest-1",
-    projectMode: "session-only",
     workerStarted: true,
     createdAt: at(0),
     updatedAt: at(0),
@@ -271,125 +253,41 @@ describe("sendToHostMenuState", () => {
   });
 });
 
-describe("conflict box", () => {
-  test("offers exactly the three choices with the specified labels", () => {
-    expect([...CONFLICT_CHOICES]).toEqual(["update", "session-only", "cancel"]);
-    expect(CONFLICT_LABELS).toEqual({
-      update: "Update project",
-      "session-only": "Send the session only",
-      cancel: "Cancel",
-    });
-  });
-
-  test("session-only is the default", () => {
-    expect(DEFAULT_CONFLICT_CHOICE).toBe("session-only");
-    expect(initialDialogState().choice).toBe("session-only");
-  });
-
-  test("modeForChoice maps choices to project modes", () => {
-    expect(modeForChoice(false, "session-only")).toBe("create");
-    expect(modeForChoice(false, "update")).toBe("create");
-    expect(modeForChoice(true, "update")).toBe("update");
-    expect(modeForChoice(true, "session-only")).toBe("session-only");
-    expect(modeForChoice(true, "cancel")).toBeNull();
-  });
-
-  test("Cancel turns the primary button into a close action", () => {
-    const state = planState(
-      makePlan({ destinationExists: true, mode: "session-only" }),
-      {
-        choice: "cancel",
-      },
-    );
-    expect(primaryAction(state, false)).toEqual({
-      kind: "close",
-      label: "Cancel",
+describe("primary action", () => {
+  test("sends to the chosen host once the plan is ready", () => {
+    expect(primaryAction(planState(makePlan()), false)).toEqual({
+      kind: "commit",
+      label: "Send to worker",
       disabled: false,
       reasons: [],
     });
   });
 
-  test("session-only sends without a project preview", () => {
-    const state = planState(
-      makePlan({ destinationExists: true, mode: "session-only" }),
-    );
-    const action = primaryAction(state, false);
-    expect(action.kind).toBe("commit");
-    expect(action.label).toBe("Send session only to worker");
-    expect(action.disabled).toBe(false);
-  });
-
-  test("update cannot be confirmed until its own preview is shown", () => {
-    const sessionOnlyPlan = makePlan({
-      destinationExists: true,
-      mode: "session-only",
-    });
-    const waiting = planState(sessionOnlyPlan, { choice: "update" });
-    const action = primaryAction(waiting, false);
-    expect(action.disabled).toBe(true);
-    expect(action.reasons).toContain("The preview does not match your choice.");
-    const loading = planState(sessionOnlyPlan, {
-      choice: "update",
-      pendingPlan: { seq: 2, projectMode: "update" },
+  test("planning in progress blocks the send", () => {
+    const loading = planState(makePlan(), {
+      pendingPlan: { seq: 2 },
       planSeq: 2,
     });
-    expect(primaryAction(loading, false).reasons).toContain(
-      "Loading the project preview.",
-    );
-    const ready = planState(
-      makePlan({ destinationExists: true, mode: "update" }),
-      {
-        choice: "update",
-      },
-    );
-    const go = primaryAction(ready, false);
-    expect(go.disabled).toBe(false);
-    expect(go.label).toBe("Update project and send to worker");
-  });
-
-  test("a new project is created without the box", () => {
-    const action = primaryAction(planState(makePlan()), false);
-    expect(action.label).toBe("Send to worker");
-    expect(action.disabled).toBe(false);
-  });
-
-  test("the update preview line lists the counts", () => {
-    expect(
-      changePreviewSummary(
-        makePlan({
-          project: {
-            adds: 3,
-            replacements: 1,
-            destinationOnly: 12,
-            totalBytes: 2048,
-          },
-        }),
-      ),
-    ).toBe(
-      "3 additions, 1 replacement, 0 mode changes, 12 destination-only entries kept, 2.0 KiB to copy",
-    );
+    const action = primaryAction(loading, false);
+    expect(action.disabled).toBe(true);
+    expect(action.reasons).toContain("Planning is not finished.");
   });
 });
 
 describe("commit enabling", () => {
-  test("conflicts block the commit", () => {
-    const plan = makePlan({
-      project: {
-        conflicts: [
-          {
-            path: "src",
-            sourceKind: "file",
-            destinationKind: "dir",
-            reason: "non-empty directory",
-          },
-        ],
-      },
-    });
-    const reasons = commitBlockers(planState(plan), false);
-    expect(reasons).toEqual([
-      "Fix 1 project conflict on the destination, then plan again.",
+  test("existing destination paths block the commit", () => {
+    const plan = makePlan({ existing: ["/d/x.jsonl"] });
+    expect(commitBlockers(planState(plan), false)).toEqual([
+      "Some files already exist on the destination.",
     ]);
     expect(primaryAction(planState(plan), false).disabled).toBe(true);
+    const worded = makePlan({
+      existing: ["/d/x.jsonl"],
+      blockers: ["This session already exists on the destination."],
+    });
+    expect(commitBlockers(planState(worded), false)).toEqual([
+      "This session already exists on the destination.",
+    ]);
   });
 
   test("an incomplete archive needs the explicit checkbox", () => {
@@ -492,127 +390,50 @@ describe("step machine", () => {
     expect(state.error).toBe("no helper");
   });
 
-  test("the host's own default mode is aligned with the default choice", () => {
-    const state = reduceDialog(started(), {
-      type: "plan-loaded",
-      seq: 1,
-      plan: makePlan({ destinationExists: true, mode: "update" }),
-    });
-    expect(state.pendingPlan).toEqual({ seq: 2, projectMode: "session-only" });
-    expect(primaryAction(state, false).disabled).toBe(true);
-  });
-
-  test("an answer in another mode than requested is flagged", () => {
-    const state = reduceDialog(
-      reduceDialog(started(), {
-        type: "plan-loaded",
-        seq: 1,
-        plan: makePlan({ destinationExists: true, mode: "session-only" }),
-      }),
-      { type: "choose", choice: "update" },
-    );
-    const next = reduceDialog(state, {
-      type: "plan-loaded",
-      seq: 2,
-      requested: "update",
-      plan: makePlan({ destinationExists: true, mode: "session-only" }),
-    });
-    expect(next.error).toContain("The preview does not match your choice.");
-    expect(commitBlockers(next, false)).toContain(
-      "The preview does not match your choice.",
-    );
-  });
-
-  test("choosing update requests the update preview and keeps the old plan shown", () => {
-    const shown = reduceDialog(started(), {
-      type: "plan-loaded",
-      seq: 1,
-      plan: makePlan({ destinationExists: true, mode: "session-only" }),
-    });
-    const state = reduceDialog(shown, { type: "choose", choice: "update" });
-    expect(state.choice).toBe("update");
-    expect(state.pendingPlan).toEqual({ seq: 2, projectMode: "update" });
-    expect(pendingPlanRequest(state)).toEqual({
-      destination: "worker-host",
-      projectMode: "update",
-    });
-    expect(state.plan?.mode).toBe("session-only");
-    const loaded = reduceDialog(state, {
-      type: "plan-loaded",
-      seq: 2,
-      requested: "update",
-      plan: makePlan({ destinationExists: true, mode: "update" }),
-    });
-    expect(loaded.pendingPlan).toBeNull();
-    expect(primaryAction(loaded, false).disabled).toBe(false);
-  });
-
   test("a stale plan answer is ignored", () => {
     const shown = reduceDialog(started(), {
       type: "plan-loaded",
       seq: 1,
-      plan: makePlan({ destinationExists: true, mode: "session-only" }),
+      plan: makePlan(),
     });
-    const pending = reduceDialog(shown, { type: "choose", choice: "update" });
-    const back = reduceDialog(pending, {
-      type: "choose",
-      choice: "session-only",
+    const replanning = reduceDialog(shown, { type: "replan" });
+    expect(replanning.pendingPlan).toEqual({ seq: 2 });
+    const edited = reduceDialog(replanning, {
+      type: "edit-path",
+      path: "/home/user/b",
     });
-    expect(back.pendingPlan).toBeNull();
-    const late = reduceDialog(back, {
+    expect(edited.pendingPlan).toBeNull();
+    const late = reduceDialog(edited, {
       type: "plan-loaded",
       seq: 2,
-      requested: "update",
-      plan: makePlan({ destinationExists: true, mode: "update" }),
+      plan: makePlan(),
     });
-    expect(late).toBe(back);
+    expect(late).toBe(edited);
     expect(
-      reduceDialog(back, { type: "plan-failed", seq: 2, message: "x" }),
-    ).toBe(back);
+      reduceDialog(edited, { type: "plan-failed", seq: 2, message: "x" }),
+    ).toBe(edited);
   });
 
-  test("a failed update preview falls back to the shown plan's choice", () => {
+  test("a failed re-plan keeps the shown plan with the error", () => {
     const shown = reduceDialog(started(), {
       type: "plan-loaded",
       seq: 1,
-      plan: makePlan({ destinationExists: true, mode: "session-only" }),
+      plan: makePlan(),
     });
-    const pending = reduceDialog(shown, { type: "choose", choice: "update" });
+    const pending = reduceDialog(shown, { type: "replan" });
     const state = reduceDialog(pending, {
       type: "plan-failed",
       seq: 2,
-      message: "preview failed",
+      message: "plan failed",
     });
     expect(state.step).toBe("plan");
-    expect(state.choice).toBe("session-only");
-    expect(state.error).toBe("preview failed");
-    expect(state.plan?.mode).toBe("session-only");
+    expect(state.error).toBe("plan failed");
+    expect(state.plan?.planId).toBe("plan-1");
   });
 
-  test("Cancel as a choice requests nothing", () => {
-    const shown = planState(
-      makePlan({ destinationExists: true, mode: "session-only" }),
-    );
-    const state = reduceDialog(shown, { type: "choose", choice: "cancel" });
-    expect(state.choice).toBe("cancel");
-    expect(state.pendingPlan).toBeNull();
-  });
-
-  test("choices are ignored outside the plan step", () => {
-    const state = initialDialogState();
-    expect(reduceDialog(state, { type: "choose", choice: "update" })).toBe(
-      state,
-    );
-  });
-
-  test("replan re-requests the plan for the selected mode", () => {
-    const state = reduceDialog(
-      planState(makePlan({ destinationExists: true, mode: "update" }), {
-        choice: "update",
-      }),
-      { type: "replan" },
-    );
-    expect(state.pendingPlan).toEqual({ seq: 1, projectMode: "update" });
+  test("replan asks for a new plan", () => {
+    const state = reduceDialog(planState(makePlan()), { type: "replan" });
+    expect(state.pendingPlan).toEqual({ seq: 1 });
   });
 
   test("acceptance survives a re-plan of the same archive but not a changed one", () => {
@@ -685,8 +506,7 @@ describe("step machine", () => {
 
   test("back returns to the picker and discards the plan", () => {
     const state = reduceDialog(
-      planState(makePlan({ destinationExists: true }), {
-        choice: "update",
+      planState(makePlan(), {
         acceptIncomplete: true,
       }),
       { type: "back" },
@@ -694,7 +514,6 @@ describe("step machine", () => {
     expect(state.step).toBe("destination");
     expect(state.plan).toBeNull();
     expect(state.destination).toBeNull();
-    expect(state.choice).toBe("session-only");
     expect(state.acceptIncomplete).toBe(false);
   });
 
@@ -708,16 +527,16 @@ describe("step machine", () => {
 });
 
 describe("plan facts", () => {
-  test("lists the session and project facts and leaves empty ones out", () => {
+  test("lists the session facts and leaves empty ones out", () => {
     const rows = planFacts(
       makePlan({
         children: 2,
         archiveBytes: 2048,
         title: "Fix the build",
         launcherName: "project.review",
-        gitDirty: true,
         runtimeVersion: "1.2.3",
         runtimeCompatible: false,
+        freeBytes: 1024 * 1024,
       }),
       DESTINATION,
     );
@@ -731,15 +550,70 @@ describe("plan facts", () => {
       ["Nested histories", "2"],
       ["Session size", "2.0 KiB"],
       ["Destination runtime", "1.2.3 (incompatible)"],
-      ["Git state", "Uncommitted changes there"],
+      ["Free space there", "1.0 MiB"],
     ]);
+  });
+
+  test("marks an estimated session size", () => {
+    const rows = planFacts(
+      makePlan({ archiveBytes: 2048, archiveEstimated: true }),
+      DESTINATION,
+    );
+    expect(rows).toContainEqual(["Session size", "2.0 KiB (estimate)"]);
   });
 
   test("omits unknown values", () => {
     const labels = planFacts(makePlan(), undefined).map(([label]) => label);
     expect(labels).not.toContain("Nested histories");
-    expect(labels).not.toContain("Git state");
+    expect(labels).not.toContain("Free space there");
     expect(labels).not.toContain("Destination host");
+  });
+
+  test("lists the session files by kind", () => {
+    const plan = makePlan({
+      files: [
+        { kind: "journal", name: "2026_abc.jsonl", bytes: 2048, count: 1 },
+        { kind: "artifacts", name: "2026_abc", bytes: 1536, count: 3 },
+        { kind: "images", name: "blobs", bytes: 5 * 1024 * 1024, count: 2 },
+      ],
+    });
+    expect(planFileLines(plan)).toEqual([
+      "2026_abc.jsonl (2.0 KiB)",
+      "2026_abc/ (3 files, 1.5 KiB)",
+      "Images (2, 5.0 MiB)",
+    ]);
+  });
+
+  test("shows where the files go, leaving out folders with no files", () => {
+    const landing = {
+      journal: "/d/sessions/x.jsonl",
+      artifacts: "/d/sessions/x",
+      blobs: "/d/blobs",
+    };
+    const only = makePlan({
+      landing,
+      files: [{ kind: "journal", name: "x.jsonl", bytes: 1, count: 1 }],
+    });
+    expect(landingLines(only)).toEqual(["Goes to: /d/sessions/x.jsonl"]);
+    const all = makePlan({
+      landing,
+      files: [
+        { kind: "journal", name: "x.jsonl", bytes: 1, count: 1 },
+        { kind: "artifacts", name: "x", bytes: 1, count: 1 },
+        { kind: "images", name: "blobs", bytes: 1, count: 1 },
+      ],
+    });
+    expect(landingLines(all)).toEqual([
+      "Goes to: /d/sessions/x.jsonl",
+      "Goes to: /d/sessions/x",
+      "Goes to: /d/blobs",
+    ]);
+  });
+
+  test("existing destination paths are listed", () => {
+    expect(existingLines(makePlan({ existing: ["/d/x.jsonl"] }))).toEqual([
+      "/d/x.jsonl already exists",
+    ]);
   });
 
   test("formats sizes and durations", () => {
@@ -772,16 +646,12 @@ describe("recover actions", () => {
       expect(actions(failed(state))).toEqual(["resume", "rollback", "cleanup"]);
   });
 
-  test("a failed publication offers project restore only for an update", () => {
-    expect(actions(failed("publishing", { projectMode: "update" }))).toEqual([
+  test("a failed publication offers resume, rollback and cleanup", () => {
+    expect(actions(failed("publishing"))).toEqual([
       "resume",
-      "restore-project",
       "rollback",
       "cleanup",
     ]);
-    expect(
-      actions(failed("publishing", { projectMode: "session-only" })),
-    ).toEqual(["resume", "rollback", "cleanup"]);
   });
 
   test("resume is offered only before the destination is touched or while publishing", () => {
@@ -808,17 +678,12 @@ describe("recover actions", () => {
     expect(actions(failed("aborting"))).toEqual(["rollback", "cleanup"]);
   });
 
-  test("finished operations offer cleanup or restore until the worker finishes", () => {
+  test("finished operations offer cleanup until the worker finishes", () => {
     expect(actions(makeView({ state: "completed" }))).toEqual(["cleanup"]);
     expect(actions(makeView({ state: "completed", finished: true }))).toEqual(
       [],
     );
-    expect(
-      actions(makeView({ state: "rolled-back", projectMode: "update" })),
-    ).toEqual(["restore-project", "cleanup"]);
-    expect(
-      actions(makeView({ state: "rolled-back", projectMode: "session-only" })),
-    ).toEqual(["cleanup"]);
+    expect(actions(makeView({ state: "rolled-back" }))).toEqual(["cleanup"]);
   });
 
   test("every option carries a label and description", () => {
@@ -1397,7 +1262,9 @@ describe("destination path", () => {
     expect(defaultDestinationPath("/Users/anl/src/foo", "/home/bob/")).toBe(
       "/home/bob/src/foo",
     );
-    expect(defaultDestinationPath("/home/alice", "/home/bob")).toBe("/home/bob");
+    expect(defaultDestinationPath("/home/alice", "/home/bob")).toBe(
+      "/home/bob",
+    );
     expect(defaultDestinationPath("/srv/app", "/home/bob")).toBe("/srv/app");
     expect(defaultDestinationPath("/home/alice/src/foo", "")).toBe(
       "/home/alice/src/foo",
@@ -1466,7 +1333,6 @@ describe("destination path", () => {
     expect(state.plan).toBeNull();
     expect(state.pathDirty).toBe(false);
     expect(state.path).toBe("/home/user/x");
-    expect(state.choice).toBe("session-only");
     expect(pendingPlanRequest(state)).toEqual({
       destination: "worker-host",
       destinationPath: "/home/user/x",
@@ -1542,12 +1408,7 @@ describe("destination path", () => {
     expect(fixed.error).toBeNull();
   });
 
-  test("an edited path is kept for the project-mode re-plan", () => {
-    const existing = makePlan({
-      destinationExists: true,
-      mode: "session-only",
-      destinationPath: "/home/user/x",
-    });
+  test("an edited path is kept for a re-plan", () => {
     const planning = reduceDialog(
       reduceDialog(planned(), { type: "edit-path", path: "/home/user/x" }),
       { type: "commit-path" },
@@ -1555,12 +1416,11 @@ describe("destination path", () => {
     const shown = reduceDialog(planning, {
       type: "plan-loaded",
       seq: planning.planSeq,
-      plan: existing,
+      plan: makePlan({ destinationPath: "/home/user/x" }),
     });
-    const state = reduceDialog(shown, { type: "choose", choice: "update" });
+    const state = reduceDialog(shown, { type: "replan" });
     expect(pendingPlanRequest(state)).toEqual({
       destination: "worker-host",
-      projectMode: "update",
       destinationPath: "/home/user/x",
     });
   });

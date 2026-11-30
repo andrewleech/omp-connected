@@ -16,13 +16,11 @@ export const HELPER_OPS: readonly string[] = [
   "stage-dir",
   "stage-status",
   "import-session",
-  "publish-project",
   "rollback",
   "launch",
   "cancel-launch",
   "verify-arrival",
   "status",
-  "restore-project",
   "complete",
   "cleanup",
 ];

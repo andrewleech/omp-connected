@@ -1,4 +1,4 @@
-import { type Locator, type Page, expect, test } from "@playwright/test";
+import { type Page, expect, test } from "@playwright/test";
 
 const PLAN_URL = "**/api/hosts/writer/sessions/writer-room/transfer/plan";
 
@@ -14,7 +14,7 @@ async function openTransferMenu(page: Page) {
   return page.getByRole("button", { name: "Send to host", exact: true });
 }
 
-/** Opens the dialog, picks the destination and waits for the conflict box. */
+/** Opens the dialog, picks the destination and waits for the plan. */
 async function planToBuildbox(page: Page) {
   const item = await openTransferMenu(page);
   await expect(item).toBeVisible();
@@ -23,14 +23,14 @@ async function planToBuildbox(page: Page) {
   const dialog = page.locator("dialog[data-transfer-dialog]");
   await expect(dialog).toBeVisible();
   await dialog.locator("select.transfer-host").selectOption("buildbox-host");
-  await expect(dialog.locator(".transfer-conflict-box")).toBeVisible();
+  await expect(dialog.locator(".transfer-files")).toBeVisible();
   return dialog;
 }
 
-const choice = (dialog: Locator, value: string) =>
-  dialog.locator(`input[name="transfer-project-choice"][value="${value}"]`);
+const FILE = "2026-01-01T00-00-00-000Z_sess-fixture-1";
+const DIR = "/home/dev/.omp/agent/sessions/-home-dev-writer";
 
-test("the conflict box offers three choices and gates Update on its preview", async ({
+test("the plan lists the session files, where they go and the notes", async ({
   page,
 }) => {
   const planRequests: unknown[] = [];
@@ -38,94 +38,40 @@ test("the conflict box offers three choices and gates Update on its preview", as
     if (request.url().endsWith("/transfer/plan"))
       planRequests.push(request.postDataJSON());
   });
-  // Hold the Update plan so the loading state can be observed.
-  const { promise: gate, resolve: release } = Promise.withResolvers<void>();
-  await page.route(PLAN_URL, async (route) => {
-    const body = route.request().postDataJSON() as { projectMode?: string };
-    if (body.projectMode === "update") await gate;
-    await route.continue();
-  });
-
   const dialog = await planToBuildbox(page);
   await expect(dialog.locator("h2")).toContainText("to another host");
-  await expect(dialog.locator(".transfer-conflict-box legend")).toHaveText(
-    "The project already exists at /home/dev/writer",
-  );
 
-  const labels = dialog.locator(".transfer-choice");
-  await expect(labels).toHaveCount(3);
-  await expect(labels.nth(0)).toContainText("Update project");
-  await expect(labels.nth(1)).toContainText("Send the session only");
-  await expect(labels.nth(2)).toContainText("Cancel");
-  await expect(choice(dialog, "session-only")).toBeChecked();
-  await expect(choice(dialog, "update")).not.toBeChecked();
-  await expect(choice(dialog, "cancel")).not.toBeChecked();
-  await expect(dialog.locator(".transfer-preview")).toHaveCount(0);
-  const actions = dialog.locator(".transfer-actions");
-  await expect(
-    actions.getByRole("button", {
-      name: "Send session only to buildbox",
-      exact: true,
-    }),
-  ).toBeEnabled();
-
-  await choice(dialog, "update").click();
-  const update = actions.getByRole("button", {
-    name: "Update project and send to buildbox",
-    exact: true,
-  });
-  await expect(dialog.locator(".transfer-project .transfer-note")).toHaveText(
-    "Loading the project preview…",
-  );
-  await expect(dialog.locator(".transfer-preview")).toHaveCount(0);
-  await expect(update).toBeDisabled();
-
-  release();
-  const preview = dialog.locator(".transfer-preview");
-  await expect(preview).toBeVisible();
-  await expect(preview).toContainText("Change preview");
-  await expect(preview).toContainText(
-    "2 additions, 1 replacement, 0 mode changes, 3 destination-only entries kept, 1.5 KiB to copy",
-  );
-  await expect(choice(dialog, "update")).toBeChecked();
-  await expect(update).toBeEnabled();
-  expect(planRequests).toEqual([
-    { destination: "buildbox-host" },
-    { destination: "buildbox-host", projectMode: "update" },
+  const files = dialog.locator(".transfer-files");
+  await expect(files.locator("li")).toHaveText([
+    `${FILE}.jsonl (1.0 MiB)`,
+    `${FILE}/ (4 files, 512 KiB)`,
+    "Images (2, 512 KiB)",
   ]);
+  await expect(files.locator("p")).toHaveText([
+    `Goes to: ${DIR}/${FILE}.jsonl`,
+    `Goes to: ${DIR}/${FILE}`,
+    "Goes to: /home/dev/.omp/agent/blobs",
+  ]);
+  await expect(dialog.locator(".transfer-note.warning")).toHaveText([
+    "The original stays where it is.",
+  ]);
+  await expect(dialog.locator(".transfer-note.error")).toHaveCount(0);
+  await expect(
+    dialog
+      .locator(".transfer-actions")
+      .getByRole("button", { name: "Send to buildbox", exact: true }),
+  ).toBeEnabled();
+  expect(planRequests).toEqual([{ destination: "buildbox-host" }]);
 });
 
-test("choosing Cancel closes the dialog without committing", async ({
-  page,
-}) => {
-  const commits: string[] = [];
-  page.on("request", (request) => {
-    if (request.url().endsWith("/transfer/commit")) commits.push(request.url());
-  });
-  const dialog = await planToBuildbox(page);
-
-  await choice(dialog, "cancel").click();
-  await expect(choice(dialog, "cancel")).toBeChecked();
-  await dialog
-    .locator(".transfer-actions")
-    .getByRole("button", { name: "Cancel", exact: true })
-    .click();
-
-  await expect(dialog).toBeHidden();
-  expect(commits).toEqual([]);
-  expect(await (await page.request.get("/api/transfers")).json()).toEqual([]);
-});
-
-test("committing an update shows progress until the transfer completes", async ({
+test("committing shows progress until the transfer completes", async ({
   page,
 }) => {
   test.setTimeout(60_000);
   const dialog = await planToBuildbox(page);
 
-  await choice(dialog, "update").click();
-  await expect(dialog.locator(".transfer-preview")).toBeVisible();
   const send = dialog.locator(".transfer-actions").getByRole("button", {
-    name: "Update project and send to buildbox",
+    name: "Send to buildbox",
     exact: true,
   });
   await expect(send).toBeEnabled();
@@ -138,7 +84,6 @@ test("committing an update shows progress until the transfer completes", async (
     destination: "buildbox-host",
     planId: expect.stringMatching(/^plan-\d+$/),
     planDigest: expect.stringMatching(/^digest-\d+$/),
-    projectMode: "update",
     acceptIncomplete: false,
   });
 
@@ -148,7 +93,7 @@ test("committing an update shows progress until the transfer completes", async (
   await expect(timeline.locator('li[aria-current="step"]')).toContainText(
     "Stopping the source session",
   );
-  await expect(dialog).toContainText("Copying project");
+  await expect(dialog).toContainText("Copying session files");
 
   const completed = timeline.locator("li", { hasText: "Completed" });
   await expect(completed).toHaveAttribute("data-status", "done", {
@@ -159,7 +104,7 @@ test("committing an update shows progress until the transfer completes", async (
   await expect(dialog).toContainText(
     "The session now runs on the destination.",
   );
-  await expect(dialog).not.toContainText("Copying project");
+  await expect(dialog).not.toContainText("Copying session files");
 });
 
 test("handoff waits for observed order and retries a failed reorder before moving the group", async ({
@@ -226,13 +171,10 @@ test("handoff waits for observed order and retries a failed reorder before movin
   await page.getByRole("button", { name: "Send to host", exact: true }).click();
   const dialog = page.locator("dialog[data-transfer-dialog]");
   await dialog.locator("select.transfer-host").selectOption("viewer");
-  await expect(dialog.locator(".transfer-conflict-box")).toBeVisible();
+  await expect(dialog.locator(".transfer-files")).toBeVisible();
   await dialog
     .locator(".transfer-actions")
-    .getByRole("button", {
-      name: "Send session only to viewer",
-      exact: true,
-    })
+    .getByRole("button", { name: "Send to viewer", exact: true })
     .click();
   await expect(dialog.locator("li", { hasText: "Completed" })).toHaveAttribute(
     "data-status",
@@ -364,10 +306,12 @@ test("the destination path is pre-filled, shows the home and re-plans when edite
   expect(planRequests).toEqual([{ destination: "buildbox-host" }]);
 
   await path.fill("/home/dev/other");
-  await expect(dialog.locator(".transfer-project")).toContainText(
-    "The project will be created at /home/dev/other",
+  await expect(dialog.locator(".transfer-note.warning").first()).toContainText(
+    "The project folder does not exist on the destination",
   );
-  await expect(dialog.locator(".transfer-conflict-box")).toHaveCount(0);
+  await expect(dialog.locator(".transfer-files")).toContainText(
+    "Goes to: /home/dev/.omp/agent/sessions/-home-dev-other/",
+  );
   await expect(path).toHaveValue("/home/dev/other");
   expect(planRequests).toEqual([
     { destination: "buildbox-host" },
@@ -386,7 +330,6 @@ test("the destination path is pre-filled, shows the home and re-plans when edite
     destinationPath: "/home/dev/other",
     planId: expect.stringMatching(/^plan-\d+$/),
     planDigest: expect.stringMatching(/^digest-\d+$/),
-    projectMode: "create",
     acceptIncomplete: false,
   });
   await expect(dialog.locator("h2")).toHaveText("Sending to buildbox");
@@ -425,10 +368,26 @@ test("an invalid path shows the hub's error and can be corrected", async ({
   );
   await expect(path).toHaveValue("elsewhere");
   await expect(path).toBeEnabled();
-  await expect(dialog.locator(".transfer-conflict-box")).toHaveCount(0);
 
   await path.fill("/home/dev/writer");
-  await expect(dialog.locator(".transfer-conflict-box")).toBeVisible();
+  await expect(dialog.locator(".transfer-files")).toBeVisible();
+});
+
+test("an existing session on the destination blocks the send", async ({
+  page,
+}) => {
+  const dialog = await planToBuildbox(page);
+  await dialog.locator(".transfer-path").fill("/home/dev/taken");
+  const files = dialog.locator(".transfer-files");
+  await expect(files).toContainText(".jsonl already exists");
+  await expect(dialog.locator(".transfer-note.error")).toHaveText(
+    "This session already exists on the destination.",
+  );
+  await expect(
+    dialog
+      .locator(".transfer-actions")
+      .getByRole("button", { name: "Send to buildbox", exact: true }),
+  ).toBeDisabled();
 });
 
 test("the path box is filled even when planning fails", async ({ page }) => {
@@ -466,17 +425,17 @@ test("a late plan answer for an older path is dropped", async ({ page }) => {
       request.postDataJSON()?.destinationPath === "/home/dev/first",
   );
   await path.fill("/home/dev/second");
-  await expect(dialog.locator(".transfer-project")).toContainText(
-    "/home/dev/second",
+  await expect(dialog.locator(".transfer-files")).toContainText(
+    "-home-dev-second",
   );
   release();
   // The held answer for the first path arrives after the second one.
   await page.waitForTimeout(500);
   await expect(path).toHaveValue("/home/dev/second");
-  await expect(dialog.locator(".transfer-project")).toContainText(
-    "/home/dev/second",
+  await expect(dialog.locator(".transfer-files")).toContainText(
+    "-home-dev-second",
   );
-  await expect(dialog.locator(".transfer-project")).not.toContainText(
-    "/home/dev/first",
+  await expect(dialog.locator(".transfer-files")).not.toContainText(
+    "-home-dev-first",
   );
 });

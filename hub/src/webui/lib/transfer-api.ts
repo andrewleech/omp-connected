@@ -1,9 +1,9 @@
 // Client for the hub's send-to-host routes. Session scoped calls
 // (`destinations`, `plan`, `commit`) go to
 // `/api/hosts/:host/sessions/:instance/transfer/...`; operation calls to
-// `/api/transfers`. Wire types mirror hub/src/server/types.ts. `plan` and
-// `preflight` are produced by the extension, so they are normalised here and
-// every field the dashboard shows is optional on the wire.
+// `/api/transfers`. Wire types mirror hub/src/server/types.ts. `preflight`
+// is produced by the extension, so it is normalised here and every field
+// the dashboard shows is optional on the wire.
 
 import { ApiError, sessionApiBase } from "./session-api";
 
@@ -24,12 +24,10 @@ export const TRANSFER_STATES = [
   "rolled-back",
 ] as const;
 export type TransferState = (typeof TRANSFER_STATES)[number];
-export type TransferProjectMode = "create" | "session-only" | "update";
 export const TRANSFER_RECOVER_ACTIONS = [
   "resume",
   "retry-launch",
   "rollback",
-  "restore-project",
   "cleanup",
 ] as const;
 export type TransferRecoverAction = (typeof TRANSFER_RECOVER_ACTIONS)[number];
@@ -64,7 +62,6 @@ export interface TransferView {
   history: { state: TransferState; at: string; detail?: string }[];
   error?: { code: string; message: string; at: string };
   planDigest: string;
-  projectMode: TransferProjectMode;
   progress?: Record<string, unknown>;
   workerStarted: boolean;
   createdAt: string;
@@ -75,7 +72,6 @@ export interface TransferView {
 
 export interface PlanRequest {
   destination: string;
-  projectMode?: TransferProjectMode;
   destinationPath?: string;
 }
 
@@ -83,75 +79,53 @@ export interface CommitRequest {
   destination: string;
   planId: string;
   planDigest: string;
-  projectMode: TransferProjectMode;
   acceptIncomplete: boolean;
   /** Sent only when the user edited the path. */
   destinationPath?: string;
 }
 
-export interface ProjectWarning {
-  kind: string;
-  path: string;
-  detail?: string;
-}
-
-export interface PlanConflict {
-  path: string;
-  sourceKind: string;
-  destinationKind: string;
-  reason: string;
-}
-
-export interface PlanEntry {
-  path: string;
-  action: "add" | "replace" | "mode-change";
-  kind: string;
+/** One group of session files the transfer copies. */
+export interface PlanFile {
+  kind: "journal" | "artifacts" | "images";
+  name: string;
   bytes: number;
+  count: number;
 }
-
-/** Entries kept for display; the counts always cover every entry. */
-export const MAX_LISTED_ENTRIES = 200;
 
 /** What the plan dialog shows, normalised from the extension's answer. */
 export interface TransferPlanView {
   planId: string;
   digest: string;
-  mode: TransferProjectMode;
-  project: {
-    adds: number;
-    replacements: number;
-    modeChanges: number;
-    unchanged: number;
-    destinationOnly: number;
-    totalBytes: number;
-    entries: PlanEntry[];
-    entriesOmitted: number;
-    conflicts: PlanConflict[];
-    warnings: ProjectWarning[];
-    secretFiles: string[];
-  };
-  sourceProject: string;
-  destinationProject: string;
-  /** The destination project path the plan was made for. */
+  /** The full project path on the destination the plan was made for. */
   destinationPath: string;
   /** Home directory on the destination host; empty when unknown. */
   destinationHome: string;
-  /** True when the destination project directory already exists. */
-  destinationExists: boolean;
+  sourceProject: string;
+  destinationProject: string;
   sessionId: string;
   title: string;
   launcherName: string;
   children: number | null;
   archiveBytes: number | null;
+  archiveEstimated: boolean;
+  /** The source session is still running. */
+  live: boolean;
+  /** Whether the project folder exists on the destination; null when unknown. */
+  projectExists: boolean | null;
+  files: PlanFile[];
+  /** Absolute destination paths of the journal, artifacts folder and images folder. */
+  landing: { journal: string; artifacts: string; blobs: string };
+  /** Destination paths that already exist; any of them blocks the transfer. */
+  existing: string[];
   missingBlobs: string[];
   externalReferences: string[];
   skippedSymlinks: string[];
-  gitDirty: boolean | null;
-  knownUsers: string[];
+  acceptIncompleteRequired: boolean;
   warnings: string[];
   blockers: string[];
   runtimeVersion: string;
   runtimeCompatible: boolean | null;
+  freeBytes: number | null;
 }
 
 export type TransferErrorKind =
@@ -268,54 +242,40 @@ function objects(value: unknown): Record<string, unknown>[] {
   return Array.isArray(value) ? value.filter(isObject) : [];
 }
 
-const PROJECT_MODES: readonly string[] = ["create", "session-only", "update"];
-const ENTRY_ACTIONS: readonly string[] = ["add", "replace", "mode-change"];
+const FILE_KINDS: readonly string[] = ["journal", "artifacts", "images"];
 
 /**
  * The plan dialog's view of a `transfer.plan` answer. Throws a
- * `TransferApiError` of kind `invalid` when the answer lacks a plan id,
- * digest or project mode, since a commit cannot be bound to such a plan.
+ * `TransferApiError` of kind `invalid` when the answer lacks a plan id or
+ * digest, since a commit cannot be bound to such a plan.
  */
 export function parsePlanResult(raw: unknown): TransferPlanView {
   const result = isObject(raw) ? raw : {};
-  const plan = isObject(result.plan) ? result.plan : {};
   const pre = isObject(result.preflight) ? result.preflight : {};
   const planId = str(result.planId);
   const digest = str(result.digest);
-  if (!planId || !digest || !PROJECT_MODES.includes(str(plan.mode)))
+  if (!planId || !digest)
     throw new TransferApiError(
       "The host sent an incomplete plan.",
       502,
       "invalid",
     );
-  const mode = plan.mode as TransferProjectMode;
-  const entries = objects(plan.entries)
-    .filter(
-      (entry) =>
-        typeof entry.path === "string" &&
-        ENTRY_ACTIONS.includes(str(entry.action)),
-    )
+  const landing = isObject(pre.landing) ? pre.landing : {};
+  const files = objects(pre.files)
+    .filter((file) => FILE_KINDS.includes(str(file.kind)))
     .map(
-      (entry): PlanEntry => ({
-        path: str(entry.path),
-        action: entry.action as PlanEntry["action"],
-        kind: str(entry.kind),
-        bytes: num(entry.bytes) ?? 0,
+      (file): PlanFile => ({
+        kind: file.kind as PlanFile["kind"],
+        name: str(file.name),
+        bytes: num(file.bytes) ?? 0,
+        count: num(file.count) ?? 0,
       }),
     );
-  const warnings = objects(plan.warnings).map(
-    (warning): ProjectWarning => ({
-      kind: str(warning.kind),
-      path: str(warning.path),
-      ...(typeof warning.detail === "string" ? { detail: warning.detail } : {}),
-    }),
-  );
-  const destinationExists =
-    typeof pre.destinationExists === "boolean"
-      ? pre.destinationExists
-      : mode !== "create";
-  // The mapped or validated destination project path; the extension may
-  // report it beside the plan or in the preflight.
+  const missingBlobs = strings(pre.missingBlobs);
+  const externalReferences = strings(pre.externalReferences);
+  const skippedSymlinks = strings(pre.skippedSymlinks);
+  // The full project path on the destination; the extension may report it
+  // beside the preflight or inside it.
   const destinationPath =
     str(result.destinationPath) ||
     str(pre.destinationPath) ||
@@ -323,51 +283,42 @@ export function parsePlanResult(raw: unknown): TransferPlanView {
   return {
     planId,
     digest,
-    mode,
-    project: {
-      adds: entries.filter((entry) => entry.action === "add").length,
-      replacements: entries.filter((entry) => entry.action === "replace")
-        .length,
-      modeChanges: entries.filter((entry) => entry.action === "mode-change")
-        .length,
-      unchanged: num(plan.unchanged) ?? 0,
-      destinationOnly: num(plan.destinationOnly) ?? 0,
-      totalBytes: num(plan.totalBytes) ?? 0,
-      entries: entries.slice(0, MAX_LISTED_ENTRIES),
-      entriesOmitted: Math.max(0, entries.length - MAX_LISTED_ENTRIES),
-      conflicts: objects(plan.conflicts).map(
-        (conflict): PlanConflict => ({
-          path: str(conflict.path),
-          sourceKind: str(conflict.sourceKind),
-          destinationKind: str(conflict.destinationKind),
-          reason: str(conflict.reason),
-        }),
-      ),
-      warnings,
-      secretFiles: warnings
-        .filter((warning) => warning.kind === "possible-secret-file")
-        .map((warning) => warning.path),
-    },
-    sourceProject: str(pre.sourceProject),
-    destinationProject: str(pre.destinationProject) || destinationPath,
     destinationPath,
     destinationHome: str(result.destinationHome) || str(pre.destinationHome),
-    destinationExists,
+    sourceProject: str(pre.sourceProject),
+    destinationProject: str(pre.destinationProject) || destinationPath,
     sessionId: str(pre.sessionId),
     title: str(pre.title),
     launcherName: str(pre.launcherName),
     children: num(pre.children),
     archiveBytes: num(pre.archiveBytes),
-    missingBlobs: strings(pre.missingBlobs),
-    externalReferences: strings(pre.externalReferences),
-    skippedSymlinks: strings(pre.skippedSymlinks),
-    gitDirty: typeof pre.gitDirty === "boolean" ? pre.gitDirty : null,
-    knownUsers: strings(pre.knownUsers),
+    archiveEstimated: pre.archiveEstimated === true,
+    live: pre.live === true,
+    projectExists:
+      typeof pre.projectExists === "boolean" ? pre.projectExists : null,
+    files,
+    landing: {
+      journal: str(landing.journal),
+      artifacts: str(landing.artifacts),
+      blobs: str(landing.blobs),
+    },
+    existing: strings(pre.existing),
+    missingBlobs,
+    externalReferences,
+    skippedSymlinks,
+    acceptIncompleteRequired:
+      typeof pre.acceptIncompleteRequired === "boolean"
+        ? pre.acceptIncompleteRequired
+        : missingBlobs.length +
+            externalReferences.length +
+            skippedSymlinks.length >
+          0,
     warnings: strings(pre.warnings),
     blockers: strings(pre.blockers),
     runtimeVersion: str(pre.runtimeVersion),
     runtimeCompatible:
       typeof pre.runtimeCompatible === "boolean" ? pre.runtimeCompatible : null,
+    freeBytes: num(pre.freeBytes),
   };
 }
 
@@ -474,9 +425,6 @@ export function createTransferApi(
       return parsePlanResult(
         await post(scoped(host, instance, "plan"), {
           destination: request.destination,
-          ...(request.projectMode === undefined
-            ? {}
-            : { projectMode: request.projectMode }),
           ...(request.destinationPath === undefined
             ? {}
             : { destinationPath: request.destinationPath }),
@@ -488,7 +436,6 @@ export function createTransferApi(
         destination: request.destination,
         planId: request.planId,
         planDigest: request.planDigest,
-        projectMode: request.projectMode,
         acceptIncomplete: request.acceptIncomplete,
         ...(request.destinationPath === undefined
           ? {}

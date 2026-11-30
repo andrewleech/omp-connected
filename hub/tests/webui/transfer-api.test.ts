@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
   type FetchLike,
-  MAX_LISTED_ENTRIES,
   TransferApiError,
   createTransferApi,
   parsePlanResult,
@@ -58,81 +57,84 @@ const RAW_PLAN = {
   digest: "digest-1",
   destinationPath: "/home/user/project",
   destinationHome: "/home/user",
-  plan: {
-    mode: "update",
-    entries: [
-      { path: "a.txt", action: "add", kind: "file", bytes: 5 },
-      { path: "b.txt", action: "replace", kind: "file", bytes: 7 },
-      { path: "c.sh", action: "mode-change", kind: "file", bytes: 0 },
-    ],
-    unchanged: 4,
-    destinationOnly: 2,
-    conflicts: [],
-    totalBytes: 12,
-    warnings: [
-      { kind: "possible-secret-file", path: ".env" },
-      { kind: "submodule", path: "vendor/lib", detail: "not copied" },
-    ],
-    digest: "project-digest",
-  },
   preflight: {
-    sourceProject: "/home/user/project",
-    destinationProject: "/home/user/project",
-    destinationExists: true,
     sessionId: "session-1",
     title: "Fix the build",
     launcherName: "project.review",
+    sourceProject: "/home/user/project",
+    destinationProject: "/home/user/project",
+    destinationHostId: "worker-host",
+    destinationHome: "/home/user",
+    projectExists: false,
+    live: true,
     children: 2,
     archiveBytes: 4096,
+    archiveEstimated: true,
+    files: [
+      { kind: "journal", name: "2026_abc.jsonl", bytes: 2048, count: 1 },
+      { kind: "artifacts", name: "2026_abc", bytes: 1024, count: 3 },
+      { kind: "images", name: "blobs", bytes: 1024, count: 2 },
+      { kind: "other", name: "x", bytes: 1, count: 1 },
+    ],
+    landing: {
+      journal: "/home/user/.omp/agent/sessions/-project/2026_abc.jsonl",
+      artifacts: "/home/user/.omp/agent/sessions/-project/2026_abc",
+      blobs: "/home/user/.omp/agent/blobs",
+    },
+    existing: ["/home/user/.omp/agent/sessions/-project/2026_abc.jsonl"],
     missingBlobs: ["blob-1"],
     externalReferences: ["/home/user/other.jsonl"],
     skippedSymlinks: [],
-    gitDirty: true,
-    knownUsers: ["editor (pid 12)"],
-    warnings: ["model not configured"],
-    blockers: [],
+    acceptIncompleteRequired: true,
+    warnings: ["The original stays where it is."],
+    blockers: ["This session already exists on the destination."],
     runtimeVersion: "1.2.3",
     runtimeCompatible: true,
+    freeBytes: 1048576,
   },
 };
 
 describe("parsePlanResult", () => {
-  test("normalises plan and preflight for display", () => {
+  test("normalises the preflight for display", () => {
     const view = parsePlanResult(RAW_PLAN);
     expect(view.planId).toBe("plan-1");
     expect(view.digest).toBe("digest-1");
-    expect(view.mode).toBe("update");
-    expect(view.project.adds).toBe(1);
-    expect(view.project.replacements).toBe(1);
-    expect(view.project.modeChanges).toBe(1);
-    expect(view.project.destinationOnly).toBe(2);
-    expect(view.project.unchanged).toBe(4);
-    expect(view.project.secretFiles).toEqual([".env"]);
-    expect(view.project.warnings).toHaveLength(2);
-    expect(view.project.warnings[1]).toEqual({
-      kind: "submodule",
-      path: "vendor/lib",
-      detail: "not copied",
-    });
-    expect(view.destinationExists).toBe(true);
+    expect(view.sessionId).toBe("session-1");
     expect(view.sourceProject).toBe("/home/user/project");
     expect(view.launcherName).toBe("project.review");
     expect(view.children).toBe(2);
     expect(view.archiveBytes).toBe(4096);
+    expect(view.archiveEstimated).toBe(true);
+    expect(view.live).toBe(true);
+    expect(view.projectExists).toBe(false);
+    expect(view.landing).toEqual(RAW_PLAN.preflight.landing);
+    expect(view.existing).toEqual(RAW_PLAN.preflight.existing);
     expect(view.missingBlobs).toEqual(["blob-1"]);
     expect(view.externalReferences).toEqual(["/home/user/other.jsonl"]);
-    expect(view.gitDirty).toBe(true);
-    expect(view.knownUsers).toEqual(["editor (pid 12)"]);
+    expect(view.acceptIncompleteRequired).toBe(true);
+    expect(view.warnings).toEqual(["The original stays where it is."]);
+    expect(view.blockers).toEqual([
+      "This session already exists on the destination.",
+    ]);
     expect(view.runtimeCompatible).toBe(true);
+    expect(view.freeBytes).toBe(1048576);
     expect(view.destinationPath).toBe("/home/user/project");
     expect(view.destinationHome).toBe("/home/user");
+  });
+
+  test("lists the known file groups and drops others", () => {
+    const view = parsePlanResult(RAW_PLAN);
+    expect(view.files).toEqual([
+      { kind: "journal", name: "2026_abc.jsonl", bytes: 2048, count: 1 },
+      { kind: "artifacts", name: "2026_abc", bytes: 1024, count: 3 },
+      { kind: "images", name: "blobs", bytes: 1024, count: 2 },
+    ]);
   });
 
   test("the destination path falls back to the preflight project path", () => {
     const view = parsePlanResult({
       planId: "p",
       digest: "d",
-      plan: { mode: "create" },
       preflight: {
         destinationProject: "/home/user/mapped",
         destinationHome: "/home/user",
@@ -141,67 +143,39 @@ describe("parsePlanResult", () => {
     expect(view.destinationPath).toBe("/home/user/mapped");
     expect(view.destinationProject).toBe("/home/user/mapped");
     expect(view.destinationHome).toBe("/home/user");
-    const bare = parsePlanResult({
-      planId: "p",
-      digest: "d",
-      plan: { mode: "create" },
-    });
+    const bare = parsePlanResult({ planId: "p", digest: "d" });
     expect(bare.destinationPath).toBe("");
     expect(bare.destinationHome).toBe("");
   });
 
-  test("caps the listed entries but counts every one", () => {
-    const entries = Array.from({ length: MAX_LISTED_ENTRIES + 50 }, (_, i) => ({
-      path: `f${i}`,
-      action: "add",
-      kind: "file",
-      bytes: 1,
-    }));
-    const view = parsePlanResult({
-      planId: "p",
-      digest: "d",
-      plan: { mode: "create", entries },
-      preflight: {},
-    });
-    expect(view.project.entries).toHaveLength(MAX_LISTED_ENTRIES);
-    expect(view.project.entriesOmitted).toBe(50);
-    expect(view.project.adds).toBe(MAX_LISTED_ENTRIES + 50);
-  });
-
-  test("destination existence falls back to the plan mode", () => {
-    const base = { planId: "p", digest: "d", preflight: {} };
+  test("incomplete acceptance falls back to the missing items", () => {
+    const base = { planId: "p", digest: "d" };
     expect(
-      parsePlanResult({ ...base, plan: { mode: "create" } }).destinationExists,
-    ).toBe(false);
-    expect(
-      parsePlanResult({ ...base, plan: { mode: "session-only" } })
-        .destinationExists,
+      parsePlanResult({ ...base, preflight: { missingBlobs: ["b"] } })
+        .acceptIncompleteRequired,
     ).toBe(true);
+    expect(
+      parsePlanResult({ ...base, preflight: {} }).acceptIncompleteRequired,
+    ).toBe(false);
   });
 
   test("tolerates missing preflight fields", () => {
-    const view = parsePlanResult({
-      planId: "p",
-      digest: "d",
-      plan: { mode: "create" },
-    });
+    const view = parsePlanResult({ planId: "p", digest: "d" });
     expect(view.children).toBeNull();
     expect(view.archiveBytes).toBeNull();
-    expect(view.gitDirty).toBeNull();
+    expect(view.freeBytes).toBeNull();
+    expect(view.projectExists).toBeNull();
+    expect(view.live).toBe(false);
     expect(view.runtimeCompatible).toBeNull();
+    expect(view.files).toEqual([]);
+    expect(view.landing).toEqual({ journal: "", artifacts: "", blobs: "" });
+    expect(view.existing).toEqual([]);
     expect(view.missingBlobs).toEqual([]);
     expect(view.blockers).toEqual([]);
   });
 
-  test("a plan without id, digest or a known mode cannot be committed", () => {
-    for (const raw of [
-      null,
-      {},
-      { planId: "p", plan: { mode: "create" } },
-      { digest: "d", plan: { mode: "create" } },
-      { planId: "p", digest: "d", plan: { mode: "mirror" } },
-      { planId: "p", digest: "d" },
-    ]) {
+  test("a plan without id or digest cannot be committed", () => {
+    for (const raw of [null, {}, { planId: "p" }, { digest: "d" }]) {
       let error: unknown;
       try {
         parsePlanResult(raw);
@@ -291,14 +265,12 @@ describe("transfer API requests", () => {
     await api.plan("h", "i", { destination: "worker" });
     await api.plan("h", "i", {
       destination: "worker",
-      projectMode: "update",
       destinationPath: "/home/user/elsewhere",
     });
     expect(calls[0]?.url).toBe("/api/hosts/h/sessions/i/transfer/plan");
     expect(calls[0]?.body).toEqual({ destination: "worker" });
     expect(calls[1]?.body).toEqual({
       destination: "worker",
-      projectMode: "update",
       destinationPath: "/home/user/elsewhere",
     });
   });
@@ -309,16 +281,15 @@ describe("transfer API requests", () => {
       destination: "worker",
     });
     expect(view.planId).toBe("plan-1");
-    expect(view.project.adds).toBe(1);
+    expect(view.files).toHaveLength(3);
   });
 
-  test("commit body carries destination, plan binding, mode and the incomplete decision", async () => {
+  test("commit body carries destination, plan binding and the incomplete decision", async () => {
     const { fetch, calls } = fakeFetch(json({ operationId: "op-1" }));
     const result = await createTransferApi(fetch).commit("h", "i", {
       destination: "worker",
       planId: "plan-1",
       planDigest: "digest-1",
-      projectMode: "session-only",
       acceptIncomplete: true,
     });
     expect(result).toEqual({ operationId: "op-1" });
@@ -328,7 +299,6 @@ describe("transfer API requests", () => {
       destination: "worker",
       planId: "plan-1",
       planDigest: "digest-1",
-      projectMode: "session-only",
       acceptIncomplete: true,
     });
   });
@@ -343,7 +313,6 @@ describe("transfer API requests", () => {
       destination: "worker-host",
       planId: "p",
       planDigest: "d",
-      projectMode: "create" as const,
       acceptIncomplete: false,
     };
     await api.commit("h", "i", request);
@@ -365,7 +334,6 @@ describe("transfer API requests", () => {
         destination: "worker",
         planId: "p",
         planDigest: "d",
-        projectMode: "create",
         acceptIncomplete: false,
       })
       .catch((caught: TransferApiError) => caught);
@@ -439,7 +407,6 @@ describe("transfer API requests", () => {
         destination: "worker",
         planId: "p",
         planDigest: "d",
-        projectMode: "create",
         acceptIncomplete: false,
       })
       .catch((caught: TransferApiError) => caught);
@@ -470,7 +437,6 @@ describe("transfer API error mapping", () => {
         destination: "worker",
         planId: "p",
         planDigest: "d",
-        projectMode: "create",
         acceptIncomplete: false,
       })
       .then(
