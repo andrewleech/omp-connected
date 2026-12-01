@@ -197,6 +197,32 @@ export function supportsSessionUsage(session: {
   return session.features?.includes(USAGE_FEATURE) ?? false;
 }
 
+export const TODOS_FEATURE = "session.todos.v1";
+
+export type TodoStatus = "pending" | "in_progress" | "completed" | "abandoned";
+
+export interface TodoItem {
+  content: string;
+  status: TodoStatus;
+}
+
+export interface TodoPhase {
+  name: string;
+  tasks: TodoItem[];
+}
+
+export interface SessionTodos {
+  phases: TodoPhase[];
+}
+
+export function todosApiUrl(hostId: string, instanceId: string): string {
+  return `${sessionApiBase(hostId, instanceId)}/todos`;
+}
+
+export function supportsTodos(session: { features?: string[] }): boolean {
+  return session.features?.includes(TODOS_FEATURE) ?? false;
+}
+
 export const AUTH_FEATURE = "session.auth.v1";
 
 export interface AuthAccount {

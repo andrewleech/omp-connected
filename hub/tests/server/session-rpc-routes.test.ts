@@ -10,6 +10,7 @@ import {
   FILES_TEMP_UPLOAD_FEATURE,
   MODEL_ROLES_FEATURE,
   SESSION_FORK_FEATURE,
+  TODOS_FEATURE,
   USAGE_FEATURE,
 } from "@/server/types";
 const HOST = "user@hub-host";
@@ -169,6 +170,33 @@ test("usage route forwards reports only to sessions advertising the feature", as
   registerSessionAgent(unsupported, () => usage, { features: ["session.v1"] });
   const failure = await sessionRpcRoutes(unsupported).handle(
     new Request(`${BASE}/inst-1/usage`),
+  );
+  expect(failure.status).toBe(501);
+});
+
+test("todos route forwards the list only to sessions advertising the feature", async () => {
+  const registry = new AgentRegistry();
+  const todos = {
+    phases: [
+      { name: "Build", tasks: [{ content: "Add RPC", status: "completed" }] },
+    ],
+  };
+  const calls = registerSessionAgent(
+    registry,
+    (method) => (method === "session.todos" ? todos : {}),
+    { features: ["session.v1", TODOS_FEATURE] },
+  );
+  const response = await sessionRpcRoutes(registry).handle(
+    new Request(`${BASE}/inst-1/todos`),
+  );
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual(todos);
+  expect(calls).toEqual([{ method: "session.todos", params: {} }]);
+
+  const unsupported = new AgentRegistry();
+  registerSessionAgent(unsupported, () => todos, { features: ["session.v1"] });
+  const failure = await sessionRpcRoutes(unsupported).handle(
+    new Request(`${BASE}/inst-1/todos`),
   );
   expect(failure.status).toBe(501);
 });

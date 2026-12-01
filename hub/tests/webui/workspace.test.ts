@@ -311,6 +311,16 @@ describe("fleet dashboard workspace", () => {
     expect(readWorkspace(storage).inspector).toBe("agents");
   });
 
+  test("round-trips the todo inspector pane through storage", () => {
+    const storage = new MemoryStorage();
+    writeWorkspace(storage, {
+      version: 1,
+      selected: null,
+      inspector: "todo",
+    });
+    expect(readWorkspace(storage).inspector).toBe("todo");
+  });
+
   test("falls back to the default inspector pane for an unknown stored value", () => {
     const storage = new MemoryStorage();
     storage.value = JSON.stringify({

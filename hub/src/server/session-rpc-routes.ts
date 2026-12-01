@@ -31,6 +31,7 @@ import {
   type SessionMethod,
   type SessionMethodParams,
   type SessionMethodResult,
+  TODOS_FEATURE,
   USAGE_FEATURE,
 } from "./types";
 
@@ -371,6 +372,11 @@ export function sessionRpcRoutes(
       const resolved = target(params.id, params.instanceId, USAGE_FEATURE);
       if (!("agentId" in resolved)) return fail(set, resolved);
       return forward(set, resolved.agentId, "session.usage", {});
+    })
+    .get("/:id/sessions/:instanceId/todos", ({ params, set }) => {
+      const resolved = target(params.id, params.instanceId, TODOS_FEATURE);
+      if (!("agentId" in resolved)) return fail(set, resolved);
+      return forward(set, resolved.agentId, "session.todos", {});
     })
 
     .post("/:id/sessions/:instanceId/abort", ({ params, set }) =>

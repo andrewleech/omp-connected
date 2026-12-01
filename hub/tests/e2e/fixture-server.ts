@@ -33,6 +33,7 @@ const sessions = {
       "session.model_roles.v1",
       "session.agent_roles.v1",
       "session.usage.v1",
+      "session.todos.v1",
       "files.temp_upload.v1",
       "session.auth.v1",
       "session.transfer.v1",
@@ -223,6 +224,19 @@ function agentRolesInfo() {
   };
 }
 const files = new Map<string, Uint8Array | "dir">();
+// The writer's todo list: one phase with every status, one with none done.
+const writerTodos = [
+  {
+    name: "Build",
+    tasks: [
+      { content: "Add the RPC", status: "completed" },
+      { content: "Add the pane", status: "in_progress" },
+      { content: "Write the tests", status: "pending" },
+      { content: "Keep the old path", status: "abandoned" },
+    ],
+  },
+  { name: "Ship", tasks: [{ content: "Cut the release", status: "pending" }] },
+];
 const scheduled: {
   id: string;
   text: string;
@@ -620,6 +634,7 @@ async function writerSessionApi(
     writerExited = true;
     return json({ ok: true });
   }
+  if (route === "/todos") return json({ phases: writerTodos });
   if (route === "/info") return json(writerInfo);
   if (route === "/auth" && request.method === "GET") {
     return json({

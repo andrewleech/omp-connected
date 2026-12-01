@@ -123,6 +123,10 @@ textarea { min-height: 7rem; resize: vertical; }
 .tabs { display: flex; flex-wrap: wrap; gap: .35rem; margin-bottom: .8rem; }.tabs button { background: transparent; border: 0; border-bottom: .15rem solid transparent; border-radius: 0; padding: .35rem .2rem; }.tabs button.active { border-bottom-color: #65b9e8; }
 .model-roles-pane { display: grid; gap: .55rem; }
 .role-list { display: grid; gap: .25rem; }
+.todo-pane, .todo-list { display: grid; gap: .55rem; }.todo-phase h3 { align-items: baseline; display: flex; gap: .5rem; justify-content: space-between; margin: .4rem 0 .3rem; }.todo-phase-name { min-width: 0; overflow-wrap: anywhere; }.todo-count { color: #8fa1b1; flex: none; font-weight: 400; letter-spacing: 0; text-transform: none; }
+.todo-tasks { display: grid; gap: .25rem; list-style: none; margin: 0; padding: 0; }.todo-task { align-items: baseline; display: grid; font-size: .86rem; gap: .5rem; grid-template-columns: 1.1rem minmax(0, 1fr); line-height: 1.4; }.todo-marker { color: #8fa1b1; text-align: center; }.todo-content { overflow-wrap: anywhere; }
+.todo-task[data-todo-status="in_progress"] .todo-marker { color: #65b9e8; }.todo-task[data-todo-status="in_progress"] .todo-content { font-weight: 600; }.todo-task[data-todo-status="completed"] .todo-marker { color: #8fd19e; }.todo-task[data-todo-status="completed"] .todo-content { color: #acbac7; }.todo-task[data-todo-status="abandoned"] .todo-marker, .todo-task[data-todo-status="abandoned"] .todo-content { color: #8fa1b1; }.todo-task[data-todo-status="abandoned"] .todo-content { text-decoration: line-through; }
+.todo-status-text { clip-path: inset(50%); height: 1px; overflow: hidden; position: absolute; white-space: nowrap; width: 1px; }
 .role-row { background: transparent; border-color: transparent; display: grid; gap: .15rem; text-align: left; width: 100%; }
 .role-row:hover:not(:disabled), .role-row.selected { background: #1d2a36; border-color: #65b9e8; }
 .role-name { color: #e8edf2; font-size: .88rem; }

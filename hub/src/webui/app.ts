@@ -43,6 +43,7 @@ import {
   MENU_LABEL,
   TransferDialog,
   dropHandoff,
+import { TodoPane } from "./lib/todo-pane";
   findDestinationSession,
   readHandoffs,
   sendToHostMenuState,
@@ -421,6 +422,7 @@ function createDashboard(root: HTMLElement): void {
   function isCompactLayout(): boolean {
     return window.matchMedia("(max-width: 768px)").matches;
   }
+  const todoPane = new TodoPane();
 
   function setDrawer(
     drawer: "left" | "right",
@@ -1484,6 +1486,7 @@ function createDashboard(root: HTMLElement): void {
     modelRolesPane.setSession(state.selectedSession);
     modelRolesPane.setView(inspector === "agents" ? "agents" : "roles");
     modelRolesPane.setActive(inspector === "models" || inspector === "agents");
+    todo: "Todo",
     filesPane.setActive(inspector === "files");
     authPane.setSession(state.selectedSession);
     authPane.setActive(inspector === "auth");
@@ -1492,9 +1495,11 @@ function createDashboard(root: HTMLElement): void {
         ? sessionPane.element
         : inspector === "files"
           ? filesPane.element
-          : inspector === "auth"
-            ? authPane.element
-            : modelRolesPane.element;
+          : inspector === "todo"
+            ? todoPane.element
+            : inspector === "auth"
+              ? authPane.element
+              : modelRolesPane.element;
     if (body.firstElementChild !== pane || body.childElementCount !== 1)
       body.replaceChildren(pane);
   }
@@ -1541,6 +1546,8 @@ function createDashboard(root: HTMLElement): void {
         attachUnsupportedFileDrop(doc, {
           apiBase: sessionApiBase(session.host_id, session.instanceId),
           canUpload: frameIsCurrent,
+    todoPane.setSession(state.selectedSession);
+    todoPane.setActive(inspector === "todo");
           onError: (message) => showStatus(message, "warning"),
         });
       customizeCollabFrame(doc, localStorage);

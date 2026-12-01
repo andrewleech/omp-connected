@@ -8,6 +8,7 @@ const WORKSPACE_VERSION = 1;
 export const INSPECTOR_PANES = [
   "session",
   "files",
+  "todo",
   "agents",
   "models",
   "auth",

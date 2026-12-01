@@ -397,6 +397,24 @@ export const EXIT_FEATURE = "session.exit.v1";
 export const SESSION_FORK_FEATURE = "session.fork.v1";
 /** Advertised by sessions that expose provider quota reports to control guests. */
 export const USAGE_FEATURE = "session.usage.v1";
+/** Advertised by sessions that serve `session.todos`; either access level may read it. */
+export const TODOS_FEATURE = "session.todos.v1";
+
+export type TodoStatus = "pending" | "in_progress" | "completed" | "abandoned";
+
+export interface TodoItem {
+  content: string;
+  status: TodoStatus;
+}
+
+export interface TodoPhase {
+  name: string;
+  tasks: TodoItem[];
+}
+
+export interface SessionTodosResult {
+  phases: TodoPhase[];
+}
 /** Advertised by sessions that serve the session.auth_* provider login and
  *  logout methods. */
 export const AUTH_FEATURE = "session.auth.v1";
@@ -795,6 +813,7 @@ export interface SessionMethodParams {
   "session.agent_roles": Record<string, never>;
   "session.set_model_role": SetModelRoleParams;
   "session.usage": Record<string, never>;
+  "session.todos": Record<string, never>;
   "terminal.open": { ticket: string; relayUrl: string };
   "transfer.helper": TransferHelperParams;
   "transfer.put": TransferPutParams;
@@ -828,6 +847,7 @@ export interface SessionMethodResult {
   "session.model_roles": ModelRolesInfo;
   "session.agent_roles": AgentRolesInfo;
   "session.usage": SessionUsageResult;
+  "session.todos": SessionTodosResult;
   "session.set_model_role": ModelRolesInfo;
   "terminal.open": { ok: true; directUrl?: string; directTicket?: string };
   "transfer.helper": Record<string, unknown>;
