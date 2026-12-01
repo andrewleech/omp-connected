@@ -55,8 +55,9 @@ const sessions = {
 // the page's own state, fed by input events, and Send is disabled while it
 // is blank; Send logs the prompt into [data-sent]. The stub also provides
 // the guest's embed API, window.ompCollabGuest: tests drive window.guestStub
-// (sideRequests, failWith) from the page; a successful submitSideRequest()
-// logs the draft into [data-side] and clears the composer like the real guest.
+// (sideRequests, hostQuestion, failWith) from the page. Like the real guest,
+// sideRequests reads false while a host question is pending; a successful
+// submitSideRequest() logs the draft into [data-side] and clears the composer.
 const guest = `<!doctype html><html><body style="margin:0;background:#111;color:#fff;font:14px system-ui"><aside data-native-status-bar style="float:right;margin:12px;padding:8px;border:1px solid #65b9e8">project · main · active · model · context · 42 tok/s</aside><main style="padding:64px 12px">Collab control fixture<ol data-sent></ol><ol data-side></ol></main>
 <div class="sh-composer" style="position:fixed;left:0;right:0;bottom:0;padding:10px"><div class="sh-composer-inner" style="display:flex;gap:8px"><textarea class="sh-composer-input" aria-label="prompt" style="flex:1"></textarea><div class="sh-composer-actions"><button type="button" class="sh-btn sh-btn-primary">Send</button></div></div></div>
 <script>
@@ -91,12 +92,12 @@ composer.addEventListener("drop", (event) => {
     Number(imageAttachments.dataset.imageAttachments) + count,
   );
 });
-const guestStub = { sideRequests: false, failWith: "", calls: 0 };
+const guestStub = { sideRequests: false, hostQuestion: false, failWith: "", calls: 0 };
 window.guestStub = guestStub;
 window.ompCollabGuest = {
-  get sideRequests() { return guestStub.sideRequests; },
+  get sideRequests() { return guestStub.sideRequests && !guestStub.hostQuestion; },
   async submitSideRequest() {
-    if (!guestStub.sideRequests) throw new Error("Side requests are not available.");
+    if (!window.ompCollabGuest.sideRequests) throw new Error("Side requests are not available.");
     if (text.trim() === "") throw new Error("Type a request first.");
     guestStub.calls += 1;
     const sent = text;

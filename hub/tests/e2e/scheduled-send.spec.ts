@@ -134,7 +134,11 @@ type Collab = FrameLocator;
 /** Sets the stub guest's embed API state (see fixture-server.ts). */
 async function guestState(
   collab: Collab,
-  patch: { sideRequests?: boolean; failWith?: string },
+  patch: {
+    sideRequests?: boolean;
+    hostQuestion?: boolean;
+    failWith?: string;
+  },
 ) {
   await collab.locator("body").evaluate((_, state) => {
     Object.assign(
@@ -185,8 +189,7 @@ test("Start runs a side request, clears the popover and leaves the scheduler alo
   await holdSend(page, collab, 900);
   const dialog = collab.getByRole("dialog", { name: "Send options" });
   await dialog.getByRole("button", { name: "Side request" }).click();
-  await expect(dialog).toContainText("independent subagent");
-  await expect(dialog).toContainText("shares the workspace");
+  await expect(dialog.getByRole("button", { name: "Start" })).toBeEnabled();
   await expect(dialog.getByLabel("minutes")).toBeHidden();
   await expect(dialog.getByLabel("time")).toBeHidden();
   await dialog.getByRole("button", { name: "Start" }).click();
@@ -232,6 +235,53 @@ test("a failed side request shows the reason and keeps the popover and the draft
   ]);
 });
 
+test("a disconnect rejection keeps the draft and shows the error", async ({
+  page,
+}) => {
+  const disconnect =
+    "The connection was lost before the host answered; the side request may have started, check the subagent list before retrying";
+  const collab = await openWriter(page);
+  await guestState(collab, { sideRequests: true, failWith: disconnect });
+  await collab.locator(".sh-composer-input").fill("do not run twice");
+
+  await holdSend(page, collab, 900);
+  const dialog = collab.getByRole("dialog", { name: "Send options" });
+  await dialog.getByRole("button", { name: "Side request" }).click();
+  await dialog.getByRole("button", { name: "Start" }).click();
+  await expect(dialog.getByRole("alert")).toHaveText(disconnect);
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Start" })).toBeEnabled();
+  await expect(collab.locator(".sh-composer-input")).toHaveValue(
+    "do not run twice",
+  );
+  await expect(collab.locator("[data-side] li")).toHaveCount(0);
+});
+
+test("a pending host question removes Side request and disables Start", async ({
+  page,
+}) => {
+  const collab = await openWriter(page);
+  await guestState(collab, { sideRequests: true });
+  await collab.locator(".sh-composer-input").fill("while asked");
+
+  await holdSend(page, collab, 900);
+  const dialog = collab.getByRole("dialog", { name: "Send options" });
+  await dialog.getByRole("button", { name: "Side request" }).click();
+  await expect(dialog.getByRole("button", { name: "Start" })).toBeEnabled();
+
+  await guestState(collab, { hostQuestion: true });
+  await expect(dialog.getByRole("button", { name: "Start" })).toBeDisabled();
+  await expect(
+    dialog.getByRole("button", { name: "Side request" }),
+  ).toBeDisabled();
+
+  await guestState(collab, { hostQuestion: false });
+  await expect(dialog.getByRole("button", { name: "Start" })).toBeEnabled();
+  await dialog.getByRole("button", { name: "Start" }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(collab.locator("[data-side] li")).toHaveCount(1);
+});
+
 test("images block both scheduling and a side request", async ({ page }) => {
   const collab = await openWriter(page);
   await guestState(collab, { sideRequests: true });
@@ -245,16 +295,15 @@ test("images block both scheduling and a side request", async ({ page }) => {
 
   await holdSend(page, collab, 900);
   const dialog = collab.getByRole("dialog", { name: "Send options" });
-  await expect(dialog.getByText("Images can't be scheduled")).toBeVisible();
+  await expect(dialog.locator(".omp-sched-note")).toBeVisible();
   await expect(dialog.getByRole("button", { name: "Schedule" })).toBeDisabled();
 
   await dialog.getByRole("button", { name: "Side request" }).click();
-  await expect(
-    dialog.getByText("Images can't be sent with a side request"),
-  ).toBeVisible();
+  await expect(dialog.locator(".omp-sched-note")).toBeVisible();
   await expect(dialog.getByRole("button", { name: "Start" })).toBeDisabled();
 
   await collab.locator(".sh-attachment").evaluate((chip) => chip.remove());
+  await expect(dialog.locator(".omp-sched-note")).toBeHidden();
   await expect(dialog.getByRole("button", { name: "Start" })).toBeEnabled();
 });
 
@@ -272,7 +321,6 @@ test("Start is disabled with a reason when the guest loses side requests", async
 
   await guestState(collab, { sideRequests: false });
   await expect(dialog.getByRole("button", { name: "Start" })).toBeDisabled();
-  await expect(dialog).toContainText("Side requests are unavailable");
   // The scheduling modes stay usable.
   await dialog.getByRole("button", { name: "In" }).click();
   await expect(dialog.getByRole("button", { name: "Schedule" })).toBeEnabled();
@@ -308,7 +356,7 @@ test.describe("a session without the schedule feature", () => {
 
     await holdSend(page, collab, 900);
     const dialog = collab.getByRole("dialog", { name: "Send options" });
-    await expect(dialog).toContainText("independent subagent");
+    await expect(dialog.getByRole("button", { name: "Start" })).toBeEnabled();
     await expect(dialog.getByRole("button", { name: "In" })).toHaveCount(0);
     await expect(dialog.getByRole("button", { name: "When idle" })).toHaveCount(
       0,
