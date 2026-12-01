@@ -186,6 +186,40 @@ Observation: the notice text still shows in the first bubble of the child transc
 
 Cleanup for this re-run: the hub (by PID), the three tmux servers (by their temp `TMUX_TMPDIR`) and the omp daemon workers under the temp home were stopped; the auth copy was deleted. Artifacts remain under `/tmp/side-smoke/fleet2`.
 
+## Re-run after review fixes (final-3)
+
+Date: 2026-12-02. Local only; same isolation as the earlier runs (hub on `127.0.0.1` demo ports, temp `HOME`, temp `OMP_HUB_STATE_DIR`, temp `TMUX_TMPDIR`; auth copy deleted afterwards).
+
+Environment:
+
+- Host: `fleet-v19.1.1-side-request-final-3` binary `dist/omp` (omp/19.1.1, sha256 `31c9431a...09a1e2`), started with `ompc -d` and `OMP_BIN`, with the real `extension/` of omp-connected main loaded through `omp plugin link`.
+- Guest: `.collab-guest.87X1SPaz` of that worktree, copied to `dist/webui/collab` of a temp copy of the hub.
+- Hub and extension: `git archive HEAD` of omp-connected main (not the working tree). Two edits were needed in the temp copy only, see "Blockers found on main" below.
+- Model: anthropic `claude-haiku-5-5`, thinking `low`. Three host sessions (`fsA`, `fsB`, `fsC`). Browser: Playwright headless Chromium, desktop 1440x900. Parent task: bash `sleep` calls; side task: "run `echo side-ok` and reply with the output only".
+
+### Blockers found on main
+
+1. Host registration fails. The extension advertises 17 features on this build (session, files.temp_upload, schedule, exit, fork, host.sessions, reserved-labels, folders, usage, todos, auth = 11; transfer send and destination = 2; terminal and terminal.split = 2; model_roles and agent_roles = 2), and `AGENT_FEATURES_MAX` in `hub/src/server/types.ts` is 16. The hub answers `agent.register missing or invalid params` and closes the socket, the host retries, the extension's `session_start` handler times out after 30 s, and the session never appears. Before the temp hub's limit was raised to 32 no session registered; after, both did. Introduced when the `session.todos.v1` feature was added (commit "Hub: Todo tab in the inspector pane" and its RPC commit).
+2. The dashboard does not build. In commit "Hub: Todo tab in the inspector pane", `hub/src/webui/app.ts` has `import { TodoPane } from "./lib/todo-pane";` inside the multi-line `import { type Handoff, MENU_LABEL, ... }` block (line 46), and the two lines `todoPane.setSession(...)` / `todoPane.setActive(...)` sit inside the options of `attachUnsupportedFileDrop` (about line 1549). `bun run scripts/build-webui.ts` stops with a syntax error. In the temp copy the import was moved above the block and the two lines were moved beside `filesPane.setActive(...)`.
+
+### Results
+
+| # | Check | Result | Observed |
+|---|---|---|---|
+| 1 | Parent goes idle while a child still works (P1) | Pass | Parent: one `sleep 25` bash call, then a side request 3 s later whose child ran `sleep 100`. The parent finished its turn ("done") about 24 s after the side request started. From that point the hub's agent list and the Collab registry both reported `busy: false`, `waiting: false` for the parent, and the guest composer showed no Stop button. The child's bash call was still running at that time (its result arrived 36 s after the parent's "done"). Checked for 60 s after the parent finished: it stayed idle |
+| 2a | Snapshot cut, 14 children across mid-turn offsets | Pass: 0 of 14 touched the parent's work | Parent: three `sleep 20` bash calls then "done"; side task start (via `submitSideRequest()`): 24 s after the prompt (first round done, second running; 5 children), 47 s (second round done, third running; 5 children), and 24 to 26 s with a second, unanswered prompt queued 1.5 s earlier (4 children). Per child, from its session file: the only tool call was `echo side-ok`; none of that trial's parent words (three echo words, queued prompt word) appears in the child's history before the notice or anywhere after it. Seven children per session in two sessions, run in parallel |
+| 2b | Completed-turn parent still gives the child the completed context | Pass | Parent finished a turn "Remember this code word: ZEBRA-4417", then started a `sleep 40` bash task; a side request 3 s later asked for the code word without tools. The child answered with the code word and made no tool call |
+| 3a | Hold-Send popover flow | Pass | 700 ms hold: In / At / When idle / Side request; the preview shows the shared-workspace warning; Start created the child and cleared the draft |
+| 3b | Follow-up in the child | Pass | A follow-up in the child panel was answered by the same child |
+| 3c | Cap of 8 | Pass | A session with 3 children took 5 more, then `submitSideRequest()` returned "Too many side request subagents are running (limit 8)". Through the popover the same text appeared inline, the popover stayed open and the draft was kept |
+| 4 | Disconnect while Start is pending | Pass | The guest's relay socket was closed in the same tick as the call, both for `submitSideRequest()` and for the popover Start. Both showed: "the connection to the host was lost before it answered the side request; the side request may have started, check the subagent list before retrying". The draft was kept and the popover stayed open. In this run the host created no child (no session file contains the test text), so the "may have started" wording was not contradicted or confirmed by a started child |
+
+Counts for item 2a by shape: first round done and second running 5, second round done and third running 5, queued unanswered prompt 4; clean 14, touched 0. The earlier fleet runs counted 1 of 12 touched (final) and 0 of 29 (final-2); this run adds 14 children with a finished tool round in the parent's open turn, which the final-2 run did not cover in rapid trials.
+
+Not covered here: mobile viewport and image chips (unchanged by the review fixes; not re-run), and parent completion for the 14 children of 2a (the script stopped each parent turn about 10 s after the start).
+
+Cleanup: the hub (by PID), the three tmux servers (by their temp `TMUX_TMPDIR`) and the omp daemon workers under the temp home were stopped; the auth copy was deleted. Artifacts remain under `/tmp/side-smoke/fleet3`.
+
 ## Cleanup
 
 Only processes started for this run were stopped: the hub (by PID), the host omp sessions (by killing the temp tmux server created with a unique socket name) and the browser scripts. Copies of the auth database in the temp homes were deleted (again after the re-run, which also stopped its own hub, host sessions and daemon worker by PID). Session files, screenshots and scripts remain under `/tmp/side-smoke`.
