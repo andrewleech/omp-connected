@@ -15,6 +15,7 @@ import {
   customizeCollabFrame,
 } from "./lib/collab-frame";
 import { collabFrameUrl } from "./lib/collab-link";
+import { ensureCollabName } from "./lib/collab-name";
 import { CollabTailViewer } from "./lib/collab-tail";
 import { copyText, el } from "./lib/dom";
 import { type EdgeSwipeOptions, attachEdgeSwipe } from "./lib/edge-swipe";
@@ -774,6 +775,10 @@ function createDashboard(root: HTMLElement): void {
     const session = state.selectedSession;
     const selectedKey = session && sessionKey(session);
     if (!session || !selectedKey || !canRequestAccess(session, access)) return;
+    if (access === "control") {
+      await ensureCollabName();
+      if (request !== collabRequest) return;
+    }
     showStatus(`Requesting ${access} access…`);
     try {
       const result = await json<{ access: string; url: string }>(

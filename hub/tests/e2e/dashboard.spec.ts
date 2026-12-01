@@ -22,7 +22,17 @@ test("opens writable sessions in Collab control by default", async ({
 });
 
 test.describe("without a picked session", () => {
-  test.use({ storageState: { cookies: [], origins: [] } });
+  test.use({
+    storageState: {
+      cookies: [],
+      origins: [
+        {
+          origin: "http://127.0.0.1:4173",
+          localStorage: [{ name: "omp.collab.name", value: "e2e" }],
+        },
+      ],
+    },
+  });
 
   test("opens no session until the user picks one", async ({ page }) => {
     await page.goto("/");

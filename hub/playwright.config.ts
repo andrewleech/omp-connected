@@ -18,6 +18,7 @@ export default defineConfig({
         {
           origin: "http://127.0.0.1:4173",
           localStorage: [
+            { name: "omp.collab.name", value: "e2e" },
             {
               name: "omp-hub-dashboard/v1",
               value: JSON.stringify({

@@ -6,6 +6,7 @@
 
 import { customizeCollabFrame } from "./lib/collab-frame";
 import { collabFrameUrl } from "./lib/collab-link";
+import { ensureCollabName } from "./lib/collab-name";
 import {
   type ShareCandidate,
   type ShareTarget,
@@ -83,6 +84,7 @@ async function run(target: ShareTarget): Promise<void> {
   let mayLaunch = true;
 
   async function attach(session: LiveSession): Promise<void> {
+    await ensureCollabName();
     const result = await api<{ access: string; url: string }>(
       `${hostPath}/collab/${encodeURIComponent(session.instanceId)}/link`,
       {
