@@ -447,6 +447,21 @@ test("PDF files render in the shared viewer and keep the original download", asy
   await expect
     .poll(() => canvas.evaluate((node) => node.getBoundingClientRect().width))
     .toBeCloseTo(initialSize.cssWidth, 0);
+  await viewer.getByRole("button", { name: "Zoom out" }).click();
+  await expect
+    .poll(() => canvas.evaluate((node) => node.getBoundingClientRect().width))
+    .toBeLessThan(initialSize.cssWidth);
+  const centeredOffset = await canvas.evaluate((node) => {
+    const page = node.getBoundingClientRect();
+    const viewer = node.closest(".file-viewer-pdf");
+    if (!viewer) throw new Error("PDF viewer container not found");
+    const viewerRect = viewer.getBoundingClientRect();
+    return (
+      page.left + page.width / 2 - (viewerRect.left + viewerRect.width / 2)
+    );
+  });
+  expect(Math.abs(centeredOffset)).toBeLessThan(2);
+  await viewer.getByRole("button", { name: "Fit width" }).click();
   const pdf = viewer.locator(".file-viewer-pdf");
   await pdf.dispatchEvent("pointerdown", {
     pointerType: "touch",
