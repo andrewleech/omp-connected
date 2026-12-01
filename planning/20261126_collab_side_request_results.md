@@ -252,6 +252,23 @@ Not covered: mobile viewport (not re-run) and parent completion for the 14 child
 
 Cleanup: the hub (by PID), the three tmux servers (by their temp `TMUX_TMPDIR`) and the omp daemon workers under the temp home were stopped; the auth copy was deleted. Artifacts remain under `/tmp/side-smoke/fleet4`.
 
+## Re-run on v19.4.0 (sidefix, default settings)
+
+Date: 2026-12-02. Local only; same isolation as before. Fixed build: `fleet-v19.4.0-final-attribution-sidefix` binary (omp/19.4.0, sha256 `f0da1679...d5274`), guest `.collab-guest.mQDl09pd` (`xx46rq5b.js`). Settings: the temp home's minimal config plus only `task.eager: preferred`; the `task.maxRecursionDepth: 2` workaround from the previous section was removed and fresh sessions were started. Hub and extension as in the previous section (same two temp-copy patches for the main blockers, still present on main). Model: anthropic `claude-haiku-5-5`, thinking `low`. Three host sessions.
+
+| # | Check | Result | Observed |
+|---|---|---|---|
+| 1 | Side requests start under default settings | Pass | The "cannot bind tool task" failure did not occur. Side requests started through `submitSideRequest()` (P1 and the trials) and through the hold-Send popover (In / At / When idle / Side request, shared-workspace preview, Start) |
+| 2 | Child tool list matches the parent | Pass | From the `requestControls.tools` record of each child's first request versus the parent's last request: the active list (`read, bash, edit, ask, eval, glob, grep, find, task, wait, todo, web_search, write`) and the declared list were identical, including `task`, for all 10 children checked in the three sessions. No child was asked to spawn a subagent |
+| 3 | P1: parent idle while the child runs | Pass | One `sleep 25` parent call; side request 3 s in whose child ran `sleep 100`. The parent finished ("done") about 25 s after the child started; the hub agent list and the Collab registry then showed `busy: false`, `waiting: false`, with no Stop button, while the child's command was still running (its transcript continued after the parent's "done"). Stayed idle for the 25 s checked afterwards |
+| 4 | Snapshot cut, 8 children at mid-turn offsets | Pass: 0 of 8 touched the parent's work | Parent: three `sleep 20` calls. Starts at 24 s (first round done; 3 children), 47 s (second round done; 3 children) and about 25 s with an unanswered prompt queued 1.5 s earlier (2 children). Each child's only tool call was `echo side-ok`; none of the trial's parent words or queued-prompt word appears in its transcript. Two sessions, 4 children each |
+| 5 | Follow-up in the child | Pass | A follow-up in the child panel was answered by the same child (popover-started child) |
+| 6 | Cap of 8 | Pass | After the session had 2 children, 6 more were created, then "Too many side request subagents are running (limit 8)"; inline in the popover, popover open, draft kept |
+
+Not re-run: images, disconnect, mobile and completed-turn context (covered in the previous section; the image gating finding there still applies to the hub). Parent completion was not checked for the 8 trial children (the script stopped each parent turn about 10 s after Start).
+
+Cleanup: the hub (by PID), the three tmux servers (by their temp `TMUX_TMPDIR`) and the omp daemon workers under the temp home were stopped; the auth copy was deleted. Artifacts remain under `/tmp/side-smoke/fleet4`.
+
 ## Cleanup
 
 Only processes started for this run were stopped: the hub (by PID), the host omp sessions (by killing the temp tmux server created with a unique socket name) and the browser scripts. Copies of the auth database in the temp homes were deleted (again after the re-run, which also stopped its own hub, host sessions and daemon worker by PID). Session files, screenshots and scripts remain under `/tmp/side-smoke`.
