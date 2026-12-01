@@ -387,6 +387,18 @@ test("a view-only session answers session.info but refuses every other method as
 	expect(await fs.readdir(root)).toEqual([]);
 });
 
+test("session.todos returns the branch's latest todo list to view and control shares", async () => {
+	const phases = [{ name: "Build", tasks: [{ content: "Add RPC", status: "completed" }] }];
+	const branch = [
+		{ type: "message", message: { role: "toolResult", toolName: "todo", isError: false, details: { op: "init", phases } } },
+		{ type: "message", message: { role: "toolResult", toolName: "todo", isError: false, details: { op: "view", phases: [] } } },
+	];
+	for (const access of ["view", "control"] as const) {
+		expect(await harness({ access, branch }).handle("session.todos", {})).toEqual({ phases });
+	}
+	expect(await harness({ access: "view" }).handle("session.todos", {})).toEqual({ phases: [] });
+});
+
 test("exit requires a live control-shared owner session", async () => {
 	const { handle } = harness();
 	expect(await handle("session.exit", {})).toEqual({ ok: true });

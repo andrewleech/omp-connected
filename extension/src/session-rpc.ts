@@ -14,6 +14,7 @@ import {
 import type { FileService } from "./files-rpc.js";
 import { RpcCode, RpcError, paramsRecord } from "./protocol.js";
 import { type PromptScheduler, ScheduleError, type ScheduledPrompt } from "./scheduled-prompts.js";
+import { type TodoPhase, latestTodoPhases } from "./todo-rpc.js";
 import type { DestService } from "./transfer/dest-service.js";
 import type { TransferHandlers } from "./transfer/rpc.js";
 
@@ -30,6 +31,8 @@ export const MODEL_ROLES_FEATURE = "session.model_roles.v1";
 export const AGENT_ROLES_FEATURE = "session.agent_roles.v1";
 /** Advertised by sessions that expose provider quota reports to control guests. */
 export const USAGE_FEATURE = "session.usage.v1";
+/** Advertised by sessions that serve `session.todos`, readable with either access level. */
+export const TODOS_FEATURE = "session.todos.v1";
 /** Advertised by sessions that can fork their current transcript into a new ompc session. */
 export const SESSION_FORK_FEATURE = "session.fork.v1";
 /** Advertised by sessions that can log providers in and out for the dashboard. */
@@ -539,6 +542,9 @@ export function createSessionRpc(deps: SessionRpcDeps): SessionRequestHandler {
 			if (!api) throw new RpcError(RpcCode.MethodNotFound, "this OMP version does not support model roles");
 			return { ...(await api.roles()), access: await deps.access.current() };
 		},
+		"session.todos"(): { phases: TodoPhase[] } {
+			return { phases: latestTodoPhases(requireContext().sessionManager.getBranch()) };
+		},
 		async "session.agent_roles"(): Promise<AgentRolesInfo> {
 			return loadAgentRoles(requireContext());
 		},
@@ -596,6 +602,7 @@ export function createSessionRpc(deps: SessionRpcDeps): SessionRequestHandler {
 		if (!handler) throw new RpcError(RpcCode.MethodNotFound, `unknown method '${method}'`);
 		if (
 			method !== "session.info" &&
+			method !== "session.todos" &&
 			method !== "session.model_roles" &&
 			method !== "session.agent_roles" &&
 			!DEST_METHODS.includes(method) &&
