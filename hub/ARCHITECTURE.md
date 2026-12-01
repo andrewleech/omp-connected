@@ -180,7 +180,7 @@ Without `whenIdle`, `delayMs` is a whole number of milliseconds up to 7 days. Th
 
 Holding the Collab guest's Send button opens a popover on the same-origin guest document. The scheduling modes (In, At, When idle) use the `session.schedule.v1` calls above and need that feature. The Side request mode needs no hub call: it uses the guest's embed API `window.ompCollabGuest` (`sideRequests` getter and `submitSideRequest()`), which starts an independent subagent over the Collab protocol and owns the draft. `sideRequests` is true only while the guest is live, writable, the host advertises support and no host question is pending. The popover reads it live: the mode is offered only when it is true on open, Start is disabled with a message when it turns false while the popover is open, and it is checked again on submit. Success closes the popover; a rejection shows the message inline, keeps the popover open and leaves the draft untouched. The subagent shares the working directory with the session.
 
-`attachScheduledSend` is attached to every control-access frame. A session without `session.schedule.v1` gets no strip and no polling, and the popover shows only Side request. If neither scheduling nor side requests are available, a held Send sends as usual. Attached images (`.sh-attachment`) disable Start in every mode.
+`attachScheduledSend` is attached to every control-access frame. A session without `session.schedule.v1` gets no strip and no polling, and the popover shows only Side request. If neither scheduling nor side requests are available, a held Send sends as usual. Attached images (`.sh-attachment`) disable the scheduling modes; a side request sends them with the draft.
 
 ### Host session history and launching (`host.sessions.v1`)
 

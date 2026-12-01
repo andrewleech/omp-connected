@@ -282,7 +282,7 @@ test("a pending host question removes Side request and disables Start", async ({
   await expect(collab.locator("[data-side] li")).toHaveCount(1);
 });
 
-test("images block both scheduling and a side request", async ({ page }) => {
+test("images block scheduling but not a side request", async ({ page }) => {
   const collab = await openWriter(page);
   await guestState(collab, { sideRequests: true });
   await collab.locator(".sh-composer-input").fill("what is in this picture");
@@ -299,12 +299,13 @@ test("images block both scheduling and a side request", async ({ page }) => {
   await expect(dialog.getByRole("button", { name: "Schedule" })).toBeDisabled();
 
   await dialog.getByRole("button", { name: "Side request" }).click();
-  await expect(dialog.locator(".omp-sched-note")).toBeVisible();
-  await expect(dialog.getByRole("button", { name: "Start" })).toBeDisabled();
-
-  await collab.locator(".sh-attachment").evaluate((chip) => chip.remove());
   await expect(dialog.locator(".omp-sched-note")).toBeHidden();
   await expect(dialog.getByRole("button", { name: "Start" })).toBeEnabled();
+  await dialog.getByRole("button", { name: "Start" }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(collab.locator("[data-side] li")).toHaveText([
+    "what is in this picture",
+  ]);
 });
 
 test("Start is disabled with a reason when the guest loses side requests", async ({

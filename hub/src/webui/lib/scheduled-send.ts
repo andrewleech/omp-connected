@@ -13,8 +13,8 @@
 // current conversation. It is offered only while the guest's embed API
 // `window.ompCollabGuest` reports `sideRequests: true` (connected, writable,
 // host supports it, no question pending), and submits through the guest's
-// `submitSideRequest()`, which owns the draft. The guest sends text only, so
-// attached images block Start, as they block the scheduling modes.
+// `submitSideRequest()`, which owns the draft and sends attached images with
+// it. Images block only the scheduling modes.
 //
 // Like lib/collab-frame.ts this works on the same-origin guest document
 // without patching it, and relies on these parts of the guest's markup:
@@ -226,8 +226,6 @@ export function availableModes(schedule: boolean, side: boolean): SendMode[] {
 
 const SCHEDULE_IMAGES_NOTE =
   "Images can't be scheduled. Remove them, or send this one now.";
-const SIDE_IMAGES_NOTE =
-  "Images can't be sent with a side request. Remove them first.";
 
 /** Why Start is disabled when the guest stops offering side requests while
  *  the popover is open. */
@@ -481,11 +479,10 @@ export function attachScheduledSend(
       const hasImages = doc.querySelector(ATTACHMENT) !== null;
       const blank = promptText().trim() === "";
       if (mode === "side") {
-        note.textContent = SIDE_IMAGES_NOTE;
-        note.hidden = !hasImages;
+        note.hidden = true;
         preview.textContent = side ? SIDE_PREVIEW : SIDE_UNAVAILABLE;
         confirm.textContent = "Start";
-        confirm.disabled = !side || hasImages || blank || submitting;
+        confirm.disabled = !side || blank || submitting;
         return;
       }
       note.textContent = SCHEDULE_IMAGES_NOTE;
