@@ -39,7 +39,7 @@ interface JsonRpcError { jsonrpc: "2.0"; id: string; error: { code: number; mess
 
 // Extension -> Server, once per connection, must be the first message
 // label: optional display label (ompc's tmux session name), /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/
-// features: optional capabilities the extension serves, at most 16 of /^[a-z][a-z0-9._-]{0,31}$/; absent means []
+// features: optional capabilities the extension serves, at most 32 of /^[a-z][a-z0-9._-]{0,31}$/; absent means []
 interface AgentRegisterParams { hostId: string; instanceId: string; pid: number; cwd: string; label?: string; features?: string[]; token: string; }
 interface AgentRegisterResult { ok: true; agent: AgentSummary }
 

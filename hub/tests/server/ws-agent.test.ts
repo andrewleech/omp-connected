@@ -303,7 +303,7 @@ describe("wsAgentPlugin — registration", () => {
     ["an uppercase entry", ["Session.v1"]],
     ["an entry starting with a digit", ["1session"]],
     ["an entry over 32 characters", [`a${"b".repeat(32)}`]],
-    ["more than 16 entries", Array.from({ length: 17 }, (_, i) => `f${i}`)],
+    ["more than 32 entries", Array.from({ length: 33 }, (_, i) => `f${i}`)],
   ])("features that are %s are rejected with -32602", async (_, features) => {
     const agentRegistry = new AgentRegistry();
     const { url } = start(agentRegistry);
@@ -325,10 +325,10 @@ describe("wsAgentPlugin — registration", () => {
     expect(agentRegistry.listAgents()).toHaveLength(0);
   });
 
-  test("exactly 16 valid features are accepted", async () => {
+  test("exactly 32 valid features are accepted", async () => {
     const agentRegistry = new AgentRegistry();
     const { url } = start(agentRegistry);
-    const features = Array.from({ length: 16 }, (_, i) => `f${i}`);
+    const features = Array.from({ length: 32 }, (_, i) => `f${i}`);
 
     const socket = await connectAndRegister(url, registerParams({ features }));
 

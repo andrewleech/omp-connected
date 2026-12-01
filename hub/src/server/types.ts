@@ -270,7 +270,7 @@ export interface AgentRegisterParams {
 export const AGENT_LABEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 
 export const AGENT_FEATURE_PATTERN = /^[a-z][a-z0-9._-]{0,31}$/;
-export const AGENT_FEATURES_MAX = 16;
+export const AGENT_FEATURES_MAX = 32;
 
 export interface AgentRegisterResult {
   ok: true;
