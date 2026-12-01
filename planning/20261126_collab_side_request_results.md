@@ -220,6 +220,38 @@ Not covered here: mobile viewport and image chips (unchanged by the review fixes
 
 Cleanup: the hub (by PID), the three tmux servers (by their temp `TMUX_TMPDIR`) and the omp daemon workers under the temp home were stopped; the auth copy was deleted. Artifacts remain under `/tmp/side-smoke/fleet3`.
 
+## Re-run on v19.4.0 (sidefix)
+
+Date: 2026-12-02. Local only; same isolation as the earlier runs (hub on `127.0.0.1` demo ports, temp `HOME`, temp `OMP_HUB_STATE_DIR`, temp `TMUX_TMPDIR`; auth copy deleted afterwards).
+
+Environment:
+
+- Host: `fleet-v19.4.0-final-attribution-sidefix` binary `dist/omp` (omp/19.4.0, sha256 `635b6c2b...33b22`), started with `ompc -d` and `OMP_BIN`, with the real `extension/` of omp-connected main linked in.
+- Guest: `.collab-guest.ODfkDF2p` of that worktree (`xx46rq5b.js`) in a temp copy of the hub.
+- Hub and extension: `git archive HEAD` of omp-connected main at `c9dc07f`. Main still had both blockers recorded in the final-3 section (`AGENT_FEATURES_MAX = 16` with 17 advertised features, and the `app.ts` Todo import and `todoPane` lines misplaced), so the same two temp-copy patches were applied.
+- Model: anthropic `claude-haiku-5-5`, thinking `low`. Three host sessions. Browser: Playwright headless Chromium, desktop 1440x900.
+
+### New blocker: side requests fail under default settings
+
+On this build every side request failed with `Side request cannot bind tool "task" in the new session` (host log: `collab side request failed`). It failed 3 of 3 times with a minimal config, and again with `task.eager: preferred` added (the setting the user's real config has). The parent was not affected. Cause, from the code: `bindToolDefinitions` in `side-request.ts` throws when the new session lacks a tool the parent advertises. The child runs at subagent depth 1, and `executor.ts` removes the `task` tool when `childDepth >= task.maxRecursionDepth` (default 1), while the parent's definitions include `task`. With `task.maxRecursionDepth: 2` in the temp config the same request succeeded, and all results below use that setting. The user's real `config.yml` has no `maxRecursionDepth` entry, so this needs a decision (raise the default, keep `task` out of the bound definitions for the child, or document the setting) before deploy. The final-3 build did not show this with the same minimal config.
+
+### Results (with `task.maxRecursionDepth: 2`)
+
+| # | Check | Result | Observed |
+|---|---|---|---|
+| 1 | Parent goes idle while a child still works | Pass | Parent: one `sleep 25` bash call; side request 5 s in whose child ran `sleep 100`. The parent finished ("done") about 27 s after the child started. The hub agent list and the Collab registry then showed `busy: false`, `waiting: false` for the parent, and there was no Stop button, while the child's command was still running (the child's own transcript continues after the parent's "done"). Stayed idle for the 40 s checked afterwards |
+| 2a | Snapshot cut, 14 children at mid-turn offsets | Pass: 0 of 14 touched the parent's work | Parent: three `sleep 20` calls. Starts at 24 s (first round done, second running; 5 children), 47 s (second round done, third running; 5 children) and about 25 s with an unanswered prompt queued 1.5 s earlier (4 children). Each child's only tool call was `echo side-ok`; none of that trial's parent words or queued-prompt word is in its transcript. Two sessions, 7 children each |
+| 2b | Completed-turn parent still gives context | Pass | A child started while the parent ran a `sleep 40` task answered "ZEBRA-4417" (a code word from an earlier completed turn) with no tool call |
+| 3a | Hold-Send popover | Pass | In / At / When idle / Side request; shared-workspace preview; Start cleared the draft |
+| 3b | Follow-up in the child | Pass | The same child answered it |
+| 3c | Cap of 8 | Pass | After the session had 5 children, 3 more were created, then "Too many side request subagents are running (limit 8)"; inline in the popover, popover open, draft kept |
+| 4 | Disconnect while Start is pending | Pass | `submitSideRequest()` and the popover Start both showed "the connection to the host was lost before it answered the side request; the side request may have started, check the subagent list before retrying"; draft kept. The host created no child in this run |
+| 5 | Image chip with a side request | Hub UI wrong for this build | With one image chip attached, the guest still reported `sideRequests: true` and the popover still offered Side request, but Start was disabled with "Images can't be sent with a side request. Remove them first." (the hub's DOM check on `.sh-attachment`). Calling `window.ompCollabGuest.submitSideRequest()` directly with the chip attached succeeded: the chip and draft were cleared and the child's session file has a user message with a `text` block and an `image` block; the child answered that it received an image and described it. So the guest and host now accept images and the hub popover should stop disabling Start on image chips for this build. Remaining question for the hub: whether to gate on a guest capability instead (the embed API had only `sideRequests` and `submitSideRequest`; no image capability flag is exposed) |
+
+Not covered: mobile viewport (not re-run) and parent completion for the 14 children of 2a (the script stopped each parent turn about 10 s after the start).
+
+Cleanup: the hub (by PID), the three tmux servers (by their temp `TMUX_TMPDIR`) and the omp daemon workers under the temp home were stopped; the auth copy was deleted. Artifacts remain under `/tmp/side-smoke/fleet4`.
+
 ## Cleanup
 
 Only processes started for this run were stopped: the hub (by PID), the host omp sessions (by killing the temp tmux server created with a unique socket name) and the browser scripts. Copies of the auth database in the temp homes were deleted (again after the re-run, which also stopped its own hub, host sessions and daemon worker by PID). Session files, screenshots and scripts remain under `/tmp/side-smoke`.
