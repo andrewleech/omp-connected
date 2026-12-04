@@ -14,6 +14,7 @@ import {
 	type SpawnResult,
 } from "../../../src/transfer/helper.js";
 import { OperationJournal } from "../../../src/transfer/journal.js";
+import { packProject } from "../../../src/transfer/project-archive.js";
 import {
 	blobsDir,
 	type Layout,
@@ -84,6 +85,7 @@ async function buildFixture(): Promise<Fixture> {
 	const notes = "artifact notes\n";
 	await mkdir(join(srcDir, stem, "sub"), { recursive: true });
 	await mkdir(blobsDir(srcLayout), { recursive: true });
+	await mkdir(srcCwd, { recursive: true });
 	await writeFile(join(srcDir, fileName), text);
 	await writeFile(join(srcDir, stem, "sub", "child.jsonl"), child);
 	await writeFile(join(srcDir, stem, "notes.txt"), notes);
@@ -175,6 +177,7 @@ async function stageArchive(op: string, archive?: Buffer): Promise<string> {
 	const target = staged.archivePath as string;
 	if (archive === undefined) await copyFile(fixture.archive, target);
 	else await writeFile(target, archive);
+	await packProject(join(root, "src-home", "work"), join(dirname(target), "project.tar"));
 	return target;
 }
 
@@ -259,7 +262,7 @@ describe("protocol and validation", () => {
 			ompVersion: "omp 1.2.3",
 			ompc: "/fake/ompc",
 			freeBytes: 1234,
-			transferProtocol: 2,
+			transferProtocol: HELPER_PROTOCOL,
 		});
 	});
 
@@ -565,7 +568,7 @@ describe("import-session", () => {
 		const reply = await ok({ op: "import-session", operationId: op, sessionId: SID, cwd });
 		expect(reply.sessionFile).toBe(placed(cwd).journal);
 		expect(await exists(placed(cwd).journal)).toBe(true);
-		expect(await exists(cwd)).toBe(false);
+		expect(await exists(cwd)).toBe(true);
 		expect(JSON.parse(((await readFile(placed(cwd).journal, "utf8")).split("\n")[1]) as string).cwd).toBe(cwd);
 	});
 
@@ -581,6 +584,14 @@ describe("import-session", () => {
 		expect(rolled).toMatchObject({ state: "rolled-back", importedRemoved: [where.journal, where.artifacts], importedCopyKept: false });
 		expect(await exists(where.journal)).toBe(false);
 		expect(await exists(where.artifacts)).toBe(false);
+	});
+
+	test("a session archive without its project archive cannot be imported", async () => {
+		const { request, op, cwd } = await stagedImport();
+		await rm(join(journalDir, op, "stage", "archive", "project.tar"));
+		expect(fail(await call(request)).code).toBe("project-archive-missing");
+		expect(await exists(cwd)).toBe(false);
+		expect(await listTree(dataRoot())).toEqual([]);
 	});
 
 	test("a missing archive, a foreign session id and a cwd inside the journal directory are refused", async () => {
@@ -868,45 +879,13 @@ describe("launch", () => {
 		expect(spawns).toHaveLength(0);
 	});
 
-	test("launch creates a missing project folder, empty, and spawns in it", async () => {
+	test("launch refuses when the imported project folder has disappeared", async () => {
 		const op = newOp();
-		await prepare(op);
-		await stageArchive(op);
-		const cwd = join(home, "not", "yet");
-		const imported = await ok({ op: "import-session", operationId: op, sessionId: SID, cwd });
-		expect(await exists(cwd)).toBe(false);
-		const reply = await ok(launchRequest(op, imported.sessionFile as string, cwd));
-		expect(reply).toMatchObject({ launched: true, state: "destination-starting" });
-		expect((await lstat(cwd)).isDirectory()).toBe(true);
-		expect(await readdir(cwd)).toEqual([]);
-		expect(spawns).toHaveLength(1);
-		expect(spawns[0]?.cwd).toBe(cwd);
-	});
-
-	test("a project folder that cannot be created fails with cwd-create-failed and leaves the operation as it was", async () => {
-		const op = newOp();
-		await prepare(op);
-		await stageArchive(op);
-		const cwd = join(home, "not", "yet");
-		const imported = await ok({ op: "import-session", operationId: op, sessionId: SID, cwd });
-		const sessionFile = imported.sessionFile as string;
-		const expected = { code: "cwd-create-failed", message: "Could not create the project folder." };
-
-		await writeFile(join(home, "not"), "x");
-		expect(fail(await call(launchRequest(op, sessionFile, cwd)))).toMatchObject(expected);
-		await writeFile(join(home, "a-file"), "x");
-		expect(fail(await call(launchRequest(op, sessionFile, join(home, "a-file"))))).toMatchObject(expected);
-		const record = await journal().load(op);
-		expect(record?.state).toBe("publishing");
-		expect(record?.launch).toBeUndefined();
+		const { sessionFile, cwd } = await importedOperation(op);
+		await rm(cwd, { recursive: true });
+		expect(fail(await call(launchRequest(op, sessionFile, cwd))).code).toBe("project-missing");
+		expect((await journal().load(op))?.launch).toBeUndefined();
 		expect(spawns).toHaveLength(0);
-		expect((await lstat(join(home, "not"))).isFile()).toBe(true);
-
-		await rm(join(home, "not"));
-		expect(await ok(launchRequest(op, sessionFile, cwd))).toMatchObject({ launched: true, state: "destination-starting" });
-		expect((await lstat(cwd)).isDirectory()).toBe(true);
-		expect(spawns).toHaveLength(1);
-		expect(spawns[0]?.cwd).toBe(cwd);
 	});
 
 	test("an ompc that exits non-zero fails the launch and records the error", async () => {
@@ -1243,7 +1222,7 @@ describe("main", () => {
 	}
 
 	test("one request in, exactly one JSON line out", async () => {
-		const { lines, reply } = await run(chunks('{"protocol":2,', '"op":"hello"}'));
+		const { lines, reply } = await run(chunks(`{"protocol":${HELPER_PROTOCOL},`, '"op":"hello"}'));
 		expect(lines).toHaveLength(1);
 		expect(JSON.parse(lines[0] as string)).toEqual(reply);
 		expect(reply.ok).toBe(true);
@@ -1258,7 +1237,7 @@ describe("main", () => {
 	});
 
 	test("oversize input is refused with request-too-large", async () => {
-		const big = `{"protocol":2,"op":"hello","pad":"${"x".repeat(1024 * 1024)}"}`;
+		const big = `{"protocol":${HELPER_PROTOCOL},"op":"hello","pad":"${"x".repeat(1024 * 1024)}"}`;
 		const { reply, lines } = await run(chunks(big.slice(0, 600_000), big.slice(600_000)));
 		expect(fail(reply).code).toBe("request-too-large");
 		expect(lines).toHaveLength(1);
@@ -1311,14 +1290,14 @@ describe("ompc-transfer-helper executable", () => {
 	}
 
 	test("hello prints exactly one JSON line even when omp writes diagnostics", async () => {
-		const result = await runBin('{"protocol":2,"op":"hello"}');
+		const result = await runBin(JSON.stringify({ protocol: HELPER_PROTOCOL, op: "hello" }));
 		expect(result.code).toBe(0);
 		const reply = singleReply(result.stdout);
-		expect(reply).toMatchObject({ ok: true, home: binHome, ompBin: stub, ompVersion: "omp 9.9.9", transferProtocol: 2 });
+		expect(reply).toMatchObject({ ok: true, home: binHome, ompBin: stub, ompVersion: "omp 9.9.9", transferProtocol: HELPER_PROTOCOL });
 	});
 
 	test("prepare through the executable writes the record under the state directory", async () => {
-		const request = { protocol: 2, op: "prepare", operationId: "bin-op", sessionId: SID, planDigest: "d" };
+		const request = { protocol: HELPER_PROTOCOL, op: "prepare", operationId: "bin-op", sessionId: SID, planDigest: "d" };
 		const result = await runBin(JSON.stringify(request));
 		expect(result.code).toBe(0);
 		expect(singleReply(result.stdout)).toMatchObject({ ok: true, state: "prepared" });
@@ -1720,11 +1699,14 @@ describe("session cwd", () => {
 		expect(await ok({ op: "launch", operationId: op, sessionFile, cwd, name: "moved", nonce: "pol-1" })).toMatchObject({ launched: true });
 	});
 
-	test("launch accepts any existing directory as cwd", async () => {
+	test("launch requires the imported project directory", async () => {
 		const op = newOp();
-		const { sessionFile } = await importedOperation(op);
-		expect(await ok({ op: "launch", operationId: op, sessionFile, cwd: home, name: "moved", nonce: "any-1" })).toMatchObject({ launched: true });
-		expect(spawns[0]?.cwd).toBe(home);
+		const { sessionFile, cwd } = await importedOperation(op);
+		const request = { op: "launch", operationId: op, sessionFile, name: "moved", nonce: "any-1" };
+		expect(fail(await call({ ...request, cwd: home })).code).toBe("project-not-imported");
+		expect(spawns).toHaveLength(0);
+		expect(await ok({ ...request, cwd })).toMatchObject({ launched: true });
+		expect(spawns[0]?.cwd).toBe(cwd);
 	});
 });
 

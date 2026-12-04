@@ -1750,6 +1750,21 @@ describe("transfer-routes: helper relay", () => {
     expect(env.calls.map((c) => c.method)).not.toContain("transfer.helper");
   });
 
+  test("allows project import longer than ordinary helper operations", async () => {
+    const env = setup();
+    const started = await start(env);
+    const spy = spyOn(env.registry, "callOnAgent");
+    for (const op of ["import-session", "status"]) {
+      const response = await relayPost(env, started.id, "helper", {
+        request: { op, operationId: started.id },
+      }, started.token);
+      expect(response.status).toBe(200);
+    }
+    const calls = spy.mock.calls.filter((call) => call[1] === "transfer.helper");
+    expect(calls.map((call) => call[3])).toEqual([31 * 60_000, 11 * 60_000]);
+    spy.mockRestore();
+  });
+
   test("needs the operation's Bearer token", async () => {
     const env = setup();
     const started = await start(env);

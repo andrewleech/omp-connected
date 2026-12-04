@@ -20,6 +20,7 @@ import {
 	type TransferState,
 } from "./journal.js";
 import { DestinationPathError, validateDestinationPath } from "./destination-path.js";
+import { extractProject, ProjectArchiveError } from "./project-archive.js";
 import {
 	blobsDir,
 	findSessionCopies,
@@ -30,7 +31,7 @@ import {
 	unpackSession,
 } from "./session-archive.js";
 
-export const HELPER_PROTOCOL = 2;
+export const HELPER_PROTOCOL = 3;
 export const MAX_REQUEST_BYTES = 1024 * 1024;
 
 const STDIN_TIMEOUT_MS = 60_000;
@@ -289,6 +290,7 @@ interface Ctx {
 const opDir = (ctx: Ctx, id: string) => path.join(ctx.deps.journalDir, id);
 const stageRoot = (ctx: Ctx, id: string) => path.join(opDir(ctx, id), "stage");
 const archivePathOf = (ctx: Ctx, id: string) => path.join(stageRoot(ctx, id), "archive", "session.tar");
+const projectArchivePathOf = (ctx: Ctx, id: string) => path.join(stageRoot(ctx, id), "archive", "project.tar");
 
 async function ensurePrivateDir(dir: string): Promise<void> {
 	await fs.mkdir(dir, { recursive: true, mode: 0o700 });
@@ -370,29 +372,19 @@ function layoutOf(deps: HelperDeps): Layout {
 
 async function recordFailure(ctx: Ctx, id: string, error: unknown): Promise<void> {
 	const known =
-		error instanceof HelperError || error instanceof DestinationPathError || error instanceof JournalError || error instanceof SessionArchiveError;
+		error instanceof HelperError || error instanceof DestinationPathError || error instanceof JournalError || error instanceof SessionArchiveError || error instanceof ProjectArchiveError;
 	const code = known ? (error as { code: string }).code : "internal";
 	const message = error instanceof Error ? error.message : String(error);
 	await ctx.journal.fail(id, { code, message: message.slice(0, 500) }).catch(() => {});
 }
 
-/**
- * Canonical path for a session working directory; a destination project recorded at prepare
- * time bounds it. With `create` the directory is made (empty) when it is missing.
- */
-async function checkCwd(ctx: Ctx, record: OperationRecord, raw: unknown, create: boolean): Promise<string> {
+/** Canonical path for a session working directory, bounded by the recorded project. */
+async function checkCwd(ctx: Ctx, record: OperationRecord, raw: unknown): Promise<string> {
 	const cwd = await validateDestinationPath(checkPath(raw, "cwd"), pathOptions(ctx.deps));
 	if (record.destinationProject !== undefined) {
 		const project = await validateDestinationPath(record.destinationProject, pathOptions(ctx.deps));
 		if (cwd !== project && !cwd.startsWith(`${project}${path.sep}`)) {
 			throw new HelperError("cwd-mismatch", "cwd is outside the operation's destination project");
-		}
-	}
-	if (create) {
-		try {
-			await fs.mkdir(cwd, { recursive: true });
-		} catch {
-			throw new HelperError("cwd-create-failed", "Could not create the project folder.");
 		}
 	}
 	return cwd;
@@ -576,13 +568,20 @@ async function opImportSession(ctx: Ctx): Promise<Record<string, unknown>> {
 	const record = await loadRecord(ctx, operationId);
 	if (record.sessionId !== sessionId) throw new HelperError("session-mismatch", "sessionId does not match the operation");
 	assertStateAtMost(record, "publishing");
-	const cwd = await checkCwd(ctx, record, req.cwd, false);
+	const cwd = await checkCwd(ctx, record, req.cwd);
 	const archive = archivePathOf(ctx, operationId);
-	const archiveStat = await fs.lstat(archive).catch(() => undefined);
+	const projectArchive = projectArchivePathOf(ctx, operationId);
+	const [archiveStat, projectStat] = await Promise.all([
+		fs.lstat(archive).catch(() => undefined),
+		fs.lstat(projectArchive).catch(() => undefined),
+	]);
 	if (!archiveStat?.isFile()) throw new HelperError("archive-missing", "no staged archive for this operation");
+	if (!projectStat?.isFile()) throw new HelperError("project-archive-missing", "no staged project archive for this operation");
 
 	await advanceTo(ctx.journal, operationId, "publishing", "import-session");
 	try {
+		await extractProject(projectArchive, cwd);
+		await writeJsonPrivate(path.join(opDir(ctx, operationId), "project-import.json"), { cwd });
 		const importFile = path.join(opDir(ctx, operationId), "import.json");
 		const attemptFile = path.join(opDir(ctx, operationId), "import-attempt.json");
 		const prior = await readJsonFile(importFile, MAX_ARRIVAL_BYTES).catch(() => undefined);
@@ -694,7 +693,10 @@ async function opLaunch(ctx: Ctx): Promise<Record<string, unknown>> {
 		if (imported.sessionFile !== sessionFileRaw) throw new HelperError("session-mismatch", "sessionFile is not the imported session");
 		const sessionFileStat = await fs.lstat(sessionFileRaw).catch(() => undefined);
 		if (!sessionFileStat?.isFile()) throw new HelperError("session-file-missing", "imported session file does not exist");
-		const cwd = await checkCwd(ctx, record, req.cwd, true);
+		const cwd = await checkCwd(ctx, record, req.cwd);
+		const projectImported = await readJsonFile(path.join(opDir(ctx, operationId), "project-import.json"), MAX_ARRIVAL_BYTES);
+		if (!isObject(projectImported) || projectImported.cwd !== cwd) throw new HelperError("project-not-imported", "no imported project recorded for this operation");
+		if (!(await fs.stat(cwd).catch(() => undefined))?.isDirectory()) throw new HelperError("project-missing", "the imported project folder no longer exists");
 		const ompc = deps.resolveOmpc();
 		if (!ompc) throw new HelperError("ompc-missing", "ompc is not installed on the destination");
 
@@ -1002,6 +1004,7 @@ function failureReply(error: unknown, log: (line: string) => void): HelperReply 
 		return { ok: false, code: error.code === "not-found" ? "operation-not-found" : error.code, message: error.message };
 	}
 	if (error instanceof SessionArchiveError) return { ok: false, code: error.code, message: error.message };
+	if (error instanceof ProjectArchiveError) return { ok: false, code: error.code, message: error.message };
 	const message = error instanceof Error ? error.message : String(error);
 	log(`internal error: ${error instanceof Error ? (error.stack ?? message) : message}`);
 	return { ok: false, code: "internal", message };

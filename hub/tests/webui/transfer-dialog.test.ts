@@ -319,21 +319,21 @@ describe("commit enabling", () => {
     expect(action.reasons).toEqual([]);
   });
 
-  test("the references summary says how many files are not copied", () => {
+  test("the references summary counts paths outside the session archive", () => {
     expect(externalReferenceSummary(makePlan())).toBe("");
     expect(
       externalReferenceSummary(makePlan({ externalReferences: ["/a"] })),
-    ).toBe("The session refers to 1 file that is not copied.");
+    ).toBe("The session refers to 1 file outside its archive.");
     expect(
       externalReferenceSummary(
         makePlan({ externalReferences: ["/a", "/b", "/c"] }),
       ),
-    ).toBe("The session refers to 3 files that are not copied.");
+    ).toBe("The session refers to 3 files outside its archive.");
   });
 
   test("the references explanation sits above the paths", () => {
     expect(EXTERNAL_REFERENCES_EXPLANATION).toBe(
-      "These are other files the conversation mentions, for example the session it was forked from. The session still resumes without them.",
+      "These paths are not rewritten. Files inside the project may be copied, but the references may still point to their original locations.",
     );
     expect(EXTERNAL_REFERENCES_SHOWN).toBe(5);
   });
@@ -694,6 +694,13 @@ describe("recover actions", () => {
       "rollback",
       "cleanup",
     ]);
+  });
+
+  test("rollback warns that copied project files remain", () => {
+    const rollback = recoverOptions(failed("publishing")).find(
+      (option) => option.action === "rollback",
+    );
+    expect(rollback?.description).toContain("leaves copied project files");
   });
 
   test("resume is offered only before the destination is touched or while publishing", () => {

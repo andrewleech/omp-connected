@@ -1,5 +1,5 @@
 // The Send to host dialog: destination picker, plan view with the session
-// files, and progress with recovery. All state logic (step machine,
+// and project files, and progress with recovery. All state logic (step machine,
 // button enabling, label text, recovery mapping, handoff matching) is in
 // pure functions exported for tests; `TransferDialog` only builds DOM and
 // runs requests. Closing the dialog never cancels the worker: progress
@@ -349,15 +349,15 @@ export function incompleteReasons(plan: TransferPlanView): string[] {
 /** Paths listed in the external references warning before "and N more". */
 export const EXTERNAL_REFERENCES_SHOWN = 5;
 
-/** The line above the paths of files the session refers to but does not copy. */
+/** Explains the session's references to paths outside the session archive. */
 export const EXTERNAL_REFERENCES_EXPLANATION =
-  "These are other files the conversation mentions, for example the session it was forked from. The session still resumes without them.";
+  "These paths are not rewritten. Files inside the project may be copied, but the references may still point to their original locations.";
 
-/** The warning line for files the session refers to that are not copied; empty when none. */
+/** The warning line for paths referenced outside the session archive; empty when none. */
 export function externalReferenceSummary(plan: TransferPlanView): string {
   const count = plan.externalReferences.length;
   if (count === 0) return "";
-  return `The session refers to ${plural(count, "file")} that ${count === 1 ? "is" : "are"} not copied.`;
+  return `The session refers to ${plural(count, "file")} outside its archive.`;
 }
 
 export interface PlanNotice {
@@ -718,7 +718,7 @@ const RECOVER_TEXT: Record<
   rollback: {
     label: "Roll back transfer",
     description:
-      "Removes the session files this transfer placed on the destination. Refused once the destination has started.",
+      "Removes the session files this transfer placed on the destination, but leaves copied project files. Refused once the destination has started.",
   },
   cleanup: {
     label: "Clean up",
@@ -1689,6 +1689,20 @@ export class TransferDialog {
     this.#body.append(facts);
 
     this.#renderFiles(plan);
+    const project = el("section", { className: "transfer-project" });
+    project.append(
+      el("h3", { text: "Project files" }),
+      el("p", {
+        text: "The project will be copied when you send. Its size and conflicts are not checked during planning.",
+      }),
+      el("p", {
+        text: "Existing destination files are not overwritten. Conflicting files cause the transfer to fail; project files already copied remain after rollback.",
+      }),
+      el("p", {
+        text: "The entire project is copied, including hidden files, untracked files, Git data and dependencies. It may be large or contain secrets.",
+      }),
+    );
+    this.#body.append(project);
     for (const { kind, text } of planNotices(plan))
       this.#body.append(notice(kind, text));
     this.#renderExternalReferences(plan);
@@ -1767,7 +1781,7 @@ export class TransferDialog {
     this.#body.append(section);
   }
 
-  /** Files the session mentions that are not copied: a warning, never a blocker. */
+  /** References outside the session archive are a warning, never a blocker. */
   #renderExternalReferences(plan: TransferPlanView): void {
     const summary = externalReferenceSummary(plan);
     if (!summary) return;
@@ -1836,7 +1850,10 @@ export class TransferDialog {
       );
     if (transfer.state === "rolled-back")
       this.#body.append(
-        notice("info", "Rolled back. The original session is unchanged."),
+        notice(
+          "info",
+          "Rolled back. The original session is unchanged; copied project files remain on the destination.",
+        ),
       );
 
     if (transfer.error) {

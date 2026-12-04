@@ -640,9 +640,9 @@ async function expectSessionArrived(env: Env): Promise<string> {
 	return file;
 }
 
-/** The session arrived and no project file was copied: the destination project folder is empty. */
+/** The session landed and the destination project matches the source. */
 async function expectArrived(env: Env): Promise<string> {
-	expect(await readdir(env.destProject)).toEqual([]);
+	expect(await readTree(env.destProject)).toEqual(await readTree(env.project));
 	return expectSessionArrived(env);
 }
 
@@ -830,7 +830,7 @@ describe("relay", () => {
 		});
 		expect(await relay.callHelper({ op: "hello" })).toEqual({ ok: true, value: 1 });
 		expect(await relay.callHelper({ op: "fail" })).toEqual({ ok: false, code: "nope", message: "refused" });
-		expect(seen[0]).toEqual({ request: { op: "hello", protocol: 2 } });
+		expect(seen[0]).toEqual({ request: { op: "hello", protocol: 3 } });
 	});
 
 	test("helper calls map hub failures and malformed answers", async () => {
@@ -960,8 +960,8 @@ describe("plan", () => {
 			expect(planned.preflight).not.toHaveProperty(gone);
 		}
 		// The stopped source session is not moved or marked, so it stays resumable; the plan says so.
-		expect(planned.preflight.warnings).toEqual(["The original stays where it is."]);
-		expect(planned.preflight.notes).toEqual(["The project folder already exists there."]);
+		expect(planned.preflight.warnings).toEqual(["Project contents and conflicts are checked during transfer, not planning.", "The original stays where it is."]);
+		expect(planned.preflight.notes).toEqual(["The project folder already exists there; existing files will not be overwritten."]);
 		const stored = JSON.parse(await readFile(join(env.journalDir, "plans", `${planned.planId}.json`), "utf8"));
 		expect(stored.digest).toBe(planned.digest);
 		expect(stored.bound).toMatchObject({ fileName, projectExists: true, existing: [] });
@@ -978,9 +978,53 @@ describe("plan", () => {
 		const planned = await planFor(env);
 		expect(planned.preflight.projectExists).toBe(false);
 		expect(planned.preflight.blockers).toEqual([]);
-		expect(planned.preflight.warnings).toEqual(["The original stays where it is."]);
+		expect(planned.preflight.warnings).toEqual(["Project contents and conflicts are checked during transfer, not planning.", "The original stays where it is."]);
 		expect(planned.preflight.notes).toEqual([]);
 		expect(existsSync(env.destProject)).toBe(false);
+	});
+
+	test("a missing source project blocks the plan", async () => {
+		const env = await setup();
+		await rm(env.project, { recursive: true });
+		const planned = await planFor(env);
+		expect(planned.preflight.blockers).toContain("The source project folder is missing or inaccessible.");
+		const operationId = await commit(env, planned);
+		expect(await run(operationId, env.ctx())).toMatchObject({ state: "rolled-back", error: { code: "blocked" } });
+		expect(helperOps(env)).not.toContain("prepare");
+	});
+
+	test("a source project removed after planning is refused before stopping", async () => {
+		const env = await setup();
+		const planned = await planFor(env);
+		await rm(env.project, { recursive: true });
+		const operationId = await commit(env, planned);
+		expect(await run(operationId, env.ctx())).toMatchObject({ state: "rolled-back", error: { code: "project-missing" } });
+		expect(helperOps(env)).not.toContain("prepare");
+	});
+
+	test("a source project containing the staging journal is blocked before stopping", async () => {
+		const env = await setup();
+		const alias = join(env.root, "source-alias");
+		await symlink(env.srcHome, alias);
+		const planned = await plan({
+			destination: "user@worker-host",
+			destinationPath: env.destProject,
+			planCredential: relayCredential(env),
+			session: { ...facts(env), cwd: alias },
+		}, env.ctx());
+		expect(planned.preflight.blockers).toContain("The source project contains the transfer staging directory.");
+	});
+
+	test("a session-only plan from an older version cannot authorize project copying", async () => {
+		const env = await setup();
+		const planned = await planFor(env);
+		const file = join(env.journalDir, "plans", `${planned.planId}.json`);
+		const stored = JSON.parse(await readFile(file, "utf8"));
+		stored.version = 2;
+		await writeFile(file, JSON.stringify(stored));
+		const operationId = await commit(env, planned);
+		expect(await run(operationId, env.ctx())).toMatchObject({ state: "rolled-back", error: { code: "plan-missing" } });
+		expect(helperOps(env)).not.toContain("prepare");
 	});
 
 	test("a missing blob is reported and requires acceptance", async () => {
@@ -1000,7 +1044,7 @@ describe("plan", () => {
 		expect(planned.preflight.missingBlobs).toEqual([]);
 		expect(planned.preflight.acceptIncompleteRequired).toBe(false);
 		expect(planned.preflight.blockers).toEqual([]);
-		expect(planned.preflight.warnings).toEqual(["The original stays where it is."]);
+		expect(planned.preflight.warnings).toEqual(["Project contents and conflicts are checked during transfer, not planning.", "The original stays where it is."]);
 		const operationId = await commit(env, planned, { acceptIncomplete: false });
 		expect((await run(operationId, env.ctx())).state).toBe("completed");
 		const file = await destinationSession(env);
@@ -1177,7 +1221,7 @@ describe("run", () => {
 		expect(ops.indexOf("import-session")).toBeGreaterThan(-1);
 		expect(ops.indexOf("import-session")).toBeLessThan(ops.indexOf("launch"));
 		expect(ops).not.toContain("publish-project");
-		expect(putCalls(env).map((entry) => entry.put.stagePath)).toEqual(["archive/session.tar"]);
+		expect(putCalls(env).map((entry) => entry.put.stagePath)).toEqual(["archive/session.tar", "archive/project.tar"]);
 		expect(ops.filter((op) => op === "launch")).toHaveLength(1);
 		const launch = relayLogEntries(env).find((entry) => entry.helper === "launch");
 		expect(launch?.request.name).toBe("chat");
@@ -1210,15 +1254,17 @@ describe("run", () => {
 		await expectSourceUntouched(env);
 	}, 90_000);
 
-	test("no project file is transferred and the destination project is left as it was", async () => {
+	test("project files arrive without removing destination-only files", async () => {
 		const env = await setup();
+		await writeFile(join(env.project, "source.txt"), "source contents\n");
 		await writeFile(join(env.destProject, "keep.txt"), "keep me\n");
 		const operationId = await commit(env, await planFor(env));
 		expect((await run(operationId, env.ctx())).state).toBe("completed");
-		expect((await readdir(env.destProject)).sort()).toEqual(["keep.txt"]);
+		expect((await readdir(env.destProject)).sort()).toEqual(["keep.txt", "source.txt"]);
 		expect(readFileSync(join(env.destProject, "keep.txt"), "utf8")).toBe("keep me\n");
+		expect(readFileSync(join(env.destProject, "source.txt"), "utf8")).toBe("source contents\n");
 		await expectSessionArrived(env);
-		expect(putCalls(env).map((entry) => entry.put.stagePath)).toEqual(["archive/session.tar"]);
+		expect(putCalls(env).map((entry) => entry.put.stagePath)).toEqual(["archive/session.tar", "archive/project.tar"]);
 	}, 90_000);
 
 	test("a project path with shell metacharacters and a hostile title transfers as plain data", async () => {
@@ -1739,7 +1785,7 @@ describe("launch failure and recovery", () => {
 		expect(outcome.error?.code).toBe("arrival-timeout");
 	}, 90_000);
 
-	test("a launch creates the project folder, empty, when it is missing", async () => {
+	test("the project folder is populated before launch when it is missing", async () => {
 		const env = await setup({ destProject: "missing" });
 		const planned = await planFor(env);
 		expect(planned.preflight.projectExists).toBe(false);
@@ -1751,23 +1797,20 @@ describe("launch failure and recovery", () => {
 		await expectSourceUntouched(env);
 	}, 90_000);
 
-	test("a project folder that cannot be created fails the launch as an ordinary launch failure and retry works once fixed", async () => {
-		const env = await setup({ destProject: "missing" });
-		// A regular file where the parent folder should be.
-		await writeFile(join(env.dstHome, "work"), "in the way\n");
-		const planned = await planFor(env);
-		const operationId = await commit(env, planned);
+	test("a project conflict fails without overwrite and can be resumed after resolution", async () => {
+		const env = await setup();
+		await writeFile(join(env.project, "same.txt"), "source\n");
+		await writeFile(join(env.destProject, "same.txt"), "destination\n");
+		const operationId = await commit(env, await planFor(env));
 		const outcome = await run(operationId, env.ctx());
-		expect(outcome.state).toBe("published");
-		expect(outcome.error).toMatchObject({ code: "cwd-create-failed", message: "Could not create the project folder." });
+		expect(outcome.state).toBe("publishing");
+		expect(outcome.error).toBeDefined();
+		expect(readFileSync(join(env.destProject, "same.txt"), "utf8")).toBe("destination\n");
 		expect(existsSync(join(env.dstHome, "ompc-calls.jsonl"))).toBe(false);
-
-		await rm(join(env.dstHome, "work"));
-		const retried = await recover(operationId, "retry-launch", env.ctx());
+		await rm(join(env.destProject, "same.txt"));
+		const retried = await recover(operationId, "resume", env.ctx());
 		expect(retried.state).toBe("completed");
-		expect(retried.error).toBeUndefined();
-		expect(helperOps(env).filter((op) => op === "launch")).toHaveLength(2);
-		await expectArrived(env);
+		expect(readFileSync(join(env.destProject, "same.txt"), "utf8")).toBe("source\n");
 		await expectSourceUntouched(env);
 	}, 90_000);
 
@@ -1878,7 +1921,7 @@ describe("plan blockers", () => {
 
 describe("helper timeouts and busy operations", () => {
 	test("long ops get a longer limit than short ones", () => {
-		expect(DEFAULT_TIMING.helperLongTimeoutMs).toBe(30 * 60_000);
+		expect(DEFAULT_TIMING.helperLongTimeoutMs).toBe(32 * 60_000);
 		expect(DEFAULT_TIMING.helperTimeoutMs).toBeLessThan(DEFAULT_TIMING.helperLongTimeoutMs);
 	});
 

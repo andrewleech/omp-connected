@@ -17,6 +17,8 @@ import { OPERATION_ID_PATTERN, OperationJournal, type OperationRecord, defaultJo
 export const MAX_PUT_CHUNK_BYTES = 256 * 1024;
 /** One helper call, from spawn to reply. */
 export const HELPER_TIMEOUT_MS = 10 * 60_000;
+/** Project extraction may span large trees; the hub and worker allow additional reply time. */
+export const PROJECT_IMPORT_TIMEOUT_MS = 30 * 60_000;
 export const MAX_HELPER_REPLY_BYTES = 4 * 1024 * 1024;
 /** The helper refuses larger requests. */
 export const MAX_HELPER_REQUEST_BYTES = 1024 * 1024;
@@ -323,7 +325,8 @@ export function createDestService(deps: DestServiceDeps): DestService {
 		if (operationId !== undefined) helpersByOperation.set(operationId, (helpersByOperation.get(operationId) ?? 0) + 1);
 		let result: HelperRunResult;
 		try {
-			result = await runHelper([helperPath], body, { timeoutMs: helperTimeoutMs, maxStdoutBytes: MAX_HELPER_REPLY_BYTES });
+			const timeoutMs = deps.helperTimeoutMs ?? (request.op === "import-session" ? PROJECT_IMPORT_TIMEOUT_MS : helperTimeoutMs);
+			result = await runHelper([helperPath], body, { timeoutMs, maxStdoutBytes: MAX_HELPER_REPLY_BYTES });
 		} finally {
 			helpersRunning -= 1;
 			if (operationId !== undefined) {
@@ -335,6 +338,7 @@ export function createDestService(deps: DestServiceDeps): DestService {
 		if (result.error) throw new RpcError(RpcCode.Internal, `could not start the transfer helper (${result.error})`);
 		if (result.timedOut) throw new RpcError(RpcCode.Internal, "the transfer helper timed out");
 		if (result.truncated) throw new RpcError(RpcCode.Internal, "the transfer helper reply is too large");
+		if (result.code !== 0) throw new RpcError(RpcCode.Internal, `the transfer helper exited with code ${result.code}`);
 		let reply: unknown;
 		try {
 			reply = JSON.parse(result.stdout);

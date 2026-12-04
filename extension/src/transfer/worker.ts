@@ -3,10 +3,10 @@
 // pack, stage, import, launch, verify) with every step recorded in the source
 // journal first and mirrored to the hub; `recover` performs the explicit
 // recovery actions. The destination is reached only through the hub relay (`relay.ts`).
-// Only the session files travel; the source files are only read and stay in place unchanged.
+// Session and project files travel through the relay; source files stay in place.
 
 import { createHash, randomBytes } from "node:crypto";
-import { appendFileSync, createReadStream, existsSync } from "node:fs";
+import { appendFileSync, constants as fsc, createReadStream, existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import { homedir } from "node:os";
 import * as path from "node:path";
@@ -22,6 +22,7 @@ import {
 	type TransferState,
 } from "./journal.js";
 import { inspectSession, type Layout, packSession, SessionArchiveError } from "./session-archive.js";
+import { packProject } from "./project-archive.js";
 import { createRelay, RelayError, type Relay, TRANSFER_PROTOCOL } from "./relay.js";
 
 // ---------------------------------------------------------------------------
@@ -91,7 +92,7 @@ export interface Preflight {
 	destinationProject: string;
 	destinationHostId: string;
 	destinationHome: string;
-	/** The project folder exists on the destination; when it is missing, launch creates it empty. */
+	/** The project folder exists on the destination; existing contents are preserved. */
 	projectExists: boolean;
 	/** The session process is running, so commit needs the stop handshake. */
 	live: boolean;
@@ -165,7 +166,7 @@ export const DEFAULT_TIMING: Readonly<WorkerTiming> = {
 	helperRetries: 2,
 	helperBackoffMs: 1000,
 	helperTimeoutMs: 120_000,
-	helperLongTimeoutMs: 30 * 60_000,
+	helperLongTimeoutMs: 32 * 60_000,
 	opBusyWaitMs: 30 * 60_000,
 	opBusyPollMs: 2000,
 	putRetries: 3,
@@ -259,8 +260,9 @@ const MAX_PLAN_AGE_MS = 24 * 60 * 60 * 1000;
 const RECOVER_DIR = "recover-requests";
 /** Helper ops that hash or move large files get the long timeout. */
 const LONG_HELPER_OPS: ReadonlySet<string> = new Set(["inspect", "import-session", "cleanup"]);
-/** Where the upload lands, relative to the operation's stage directory on the destination. */
+/** Where uploads land, relative to the operation's stage directory on the destination. */
 const ARCHIVE_STAGE_PATH = "archive/session.tar";
+const PROJECT_STAGE_PATH = "archive/project.tar";
 
 /** True while a live process holds the worker lock; reads the lock file without taking it. */
 async function workerLockActive(journalDir: string, operationId: string): Promise<boolean> {
@@ -602,7 +604,7 @@ class Target {
 // Plan store
 
 interface BoundFacts {
-	version: 2;
+	version: 3;
 	sessionId: string;
 	sessionFile: string;
 	/** Journal file name the destination files the session under. */
@@ -621,7 +623,7 @@ interface BoundFacts {
 }
 
 interface StoredPlan {
-	version: 2;
+	version: 3;
 	planId: string;
 	digest: string;
 	createdAt: string;
@@ -637,7 +639,7 @@ function boundDigest(bound: BoundFacts): string {
 
 async function loadStoredPlan(dir: string, planId: string): Promise<StoredPlan> {
 	const raw = await readJson(path.join(dir, `${planId}.json`));
-	if (!isRecord(raw) || raw.version !== 2 || !isRecord(raw.bound) || !isRecord(raw.preflight) || typeof raw.digest !== "string") {
+	if (!isRecord(raw) || raw.version !== 3 || !isRecord(raw.bound) || !isRecord(raw.preflight) || typeof raw.digest !== "string") {
 		throw new WorkerError("plan-missing", "the stored plan is missing or unreadable; plan again");
 	}
 	const stored = raw as unknown as StoredPlan;
@@ -693,6 +695,41 @@ async function mapProject(rt: Runtime, cwd: string, destinationHome: string, ove
 	}
 	return first as { sourceProject: string; destinationProject: string };
 }
+
+/** Check the project root without enumerating it during planning or pre-commit. */
+async function projectAvailable(project: string): Promise<boolean> {
+	try {
+		if (!(await fs.stat(project)).isDirectory()) return false;
+		await fs.access(project, fsc.R_OK | fsc.X_OK);
+		return true;
+	} catch {
+		return false;
+	}
+}
+/** Staging within the project would cause the archive to include its own output. */
+async function projectContainsJournal(project: string, journalDir: string): Promise<boolean> {
+	const contains = (root: string, target: string) => {
+		const relative = path.relative(root, target);
+		return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+	};
+	if (contains(path.resolve(project), path.resolve(journalDir))) return true;
+	let ancestor = path.resolve(journalDir);
+	const suffix: string[] = [];
+	for (;;) {
+		try {
+			const canonicalJournal = path.join(await fs.realpath(ancestor), ...suffix.reverse());
+			const canonicalProject = await fs.realpath(project).catch(() => path.resolve(project));
+			return contains(canonicalProject, canonicalJournal);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+			const parent = path.dirname(ancestor);
+			if (parent === ancestor) throw error;
+			suffix.push(path.basename(ancestor));
+			ancestor = parent;
+		}
+	}
+}
+
 
 async function sourceHead(file: string): Promise<string> {
 	const hash = createHash("sha256");
@@ -765,6 +802,8 @@ export async function plan(request: PlanRequest, ctx: WorkerContext = {}): Promi
 	if (!sessionStat?.isFile()) throw new WorkerError("session-missing", "the session journal does not exist");
 
 	const { sourceProject, destinationProject } = await mapProject(rt, session.cwd, hello.home, request.destinationPath);
+	if (!(await projectAvailable(sourceProject))) blockers.push("The source project folder is missing or inaccessible.");
+	if (await projectContainsJournal(sourceProject, rt.journalDir)) blockers.push("The source project contains the transfer staging directory.");
 
 	const live = sessionIsLive(session);
 	let archive: ArchiveFacts;
@@ -793,8 +832,9 @@ export async function plan(request: PlanRequest, ctx: WorkerContext = {}): Promi
 
 	const inspected = await target.inspect(destinationProject, session.sessionId, archive.fileName);
 	if (inspected.existing.length > 0) blockers.push("This session already exists on the destination.");
-	if (inspected.projectExists) notes.push("The project folder already exists there.");
+	if (inspected.projectExists) notes.push("The project folder already exists there; existing files will not be overwritten.");
 	if (live) warnings.push("The session is running. Its files are checked again after it stops.");
+	warnings.push("Project contents and conflicts are checked during transfer, not planning.");
 	warnings.push("The original stays where it is.");
 	if (archive.missingBlobs.length > 0) warnings.push(`${archive.missingBlobs.length} image(s) are missing and will not be copied.`);
 	if (archive.skippedSymlinks.length > 0) warnings.push(`${archive.skippedSymlinks.length} symlink(s) in the session are not copied.`);
@@ -803,7 +843,7 @@ export async function plan(request: PlanRequest, ctx: WorkerContext = {}): Promi
 	if (inspected.freeBytes !== null && inspected.freeBytes < needed) blockers.push("The destination has too little free space.");
 
 	const bound: BoundFacts = {
-		version: 2,
+		version: 3,
 		sessionId: session.sessionId,
 		sessionFile: session.sessionFile,
 		fileName: archive.fileName,
@@ -852,7 +892,7 @@ export async function plan(request: PlanRequest, ctx: WorkerContext = {}): Promi
 		runtimeCompatible: hello.transferProtocol === TRANSFER_PROTOCOL && hello.ompBin !== null,
 		freeBytes: inspected.freeBytes,
 	};
-	const stored: StoredPlan = { version: 2, planId, digest, createdAt: new Date().toISOString(), bound, preflight };
+	const stored: StoredPlan = { version: 3, planId, digest, createdAt: new Date().toISOString(), bound, preflight };
 	await writePrivateJson(path.join(plansDir(rt), `${planId}.json`), stored);
 	await pruneOldPlans(rt);
 	return { planId, digest, preflight, destinationPath: inspected.resolvedProject, destinationHome: hello.home };
@@ -1184,6 +1224,8 @@ class TransferRun {
 		if (stored.preflight.acceptIncompleteRequired && !request.acceptIncomplete) {
 			throw new WorkerError("incomplete-not-accepted", "the archive is incomplete and the plan was not confirmed as incomplete");
 		}
+		if (!(await projectAvailable(bound.sourceProject))) throw new WorkerError("project-missing", "The source project folder is missing or inaccessible.");
+		if (await projectContainsJournal(bound.sourceProject, this.#rt.journalDir)) throw new WorkerError("project-overlaps-staging", "The source project contains the transfer staging directory.");
 		await this.#recheckFacts(bound);
 		const title = request.session.title;
 		// biome-ignore lint/suspicious/noControlCharactersInRegex: rejecting control characters is the point
@@ -1319,6 +1361,11 @@ class TransferRun {
 		const outDir = path.join(this.#op.opDir, "out");
 		await fs.mkdir(outDir, { recursive: true, mode: 0o700 });
 		const localArchive = path.join(outDir, path.basename(ARCHIVE_STAGE_PATH));
+		const localProject = path.join(outDir, path.basename(PROJECT_STAGE_PATH));
+		if (!existsSync(localProject)) {
+			await this.#phase("packing-project");
+			await packProject(this.#bound().sourceProject, localProject);
+		}
 		if (!this.#progress.archive || !existsSync(localArchive)) {
 			await this.#phase("packing");
 			const packed = await packSession(session.sessionFile, localArchive, sessionLayout(this.#rt));
@@ -1341,22 +1388,24 @@ class TransferRun {
 		}
 
 		const archiveBytes = (await fs.stat(localArchive)).size;
-		// Always asked again: the helper keeps this idempotent, a cancel or cleanup may have removed the directory,
-		// and the declared total is checked by the destination and sizes its free-space check.
-		const staging = await this.#target.stageDir(this.#id, archiveBytes);
+		const projectBytes = (await fs.stat(localProject)).size;
+		// Redeclare both archives on every attempt, including after cleanup.
+		const staging = await this.#target.stageDir(this.#id, archiveBytes + projectBytes);
 		await this.#saveProgress({ staging });
 
 		await this.#phase("transferring-archive", { bytes: archiveBytes });
 		await this.#interruptible("archive transfer", (signal) => this.#upload(localArchive, ARCHIVE_STAGE_PATH, signal));
+		await this.#phase("transferring-project", { bytes: projectBytes });
+		await this.#interruptible("project transfer", (signal) => this.#upload(localProject, PROJECT_STAGE_PATH, signal));
 		await this.#transition("staged", "archive staged");
 	}
 
-	// ----- publishing: session import
+	// ----- publishing: project and session import
 
 	async #publish(): Promise<void> {
 		await this.#boundary("before session import");
 		await this.#importSession();
-		await this.#transition("published", "session placed on the destination");
+		await this.#transition("published", "project and session placed on the destination");
 	}
 
 	async #importSession(): Promise<void> {

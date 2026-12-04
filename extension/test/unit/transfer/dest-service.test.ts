@@ -143,6 +143,19 @@ describe("transfer.helper", () => {
 		expect(JSON.parse(calls[0].stdin)).toMatchObject({ protocol: 1, op: "hello" });
 	});
 
+	test("only project import receives the longer helper deadline", async () => {
+		const { service, calls } = setup();
+		await service.helper({ request: { protocol: 3, op: "import-session", operationId: OP } });
+		await service.helper({ request: { protocol: 3, op: "status", operationId: OP } });
+		expect(calls.map((call) => call.options.timeoutMs)).toEqual([30 * 60_000, 10 * 60_000]);
+	});
+
+	test("an injected deadline applies to project import too", async () => {
+		const { service, calls } = setup({ deps: { helperTimeoutMs: 123 } });
+		await service.helper({ request: { protocol: 3, op: "import-session", operationId: OP } });
+		expect(calls[0].options.timeoutMs).toBe(123);
+	});
+
 	test("the request is passed to the helper unchanged, without any policy", async () => {
 		const { service, calls } = setup();
 		await service.helper({
@@ -199,6 +212,9 @@ describe("transfer.helper", () => {
 		expect(await code(service.helper({ request }))).toBe(RpcCode.Internal);
 
 		setReply({ truncated: false, code: 1, stdout: "not json" });
+		expect(await code(service.helper({ request }))).toBe(RpcCode.Internal);
+
+		setReply({ code: 1, stdout: JSON.stringify({ ok: true }) });
 		expect(await code(service.helper({ request }))).toBe(RpcCode.Internal);
 
 		setReply({ code: 0, stdout: JSON.stringify([1, 2]) });

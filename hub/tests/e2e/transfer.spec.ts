@@ -52,6 +52,15 @@ test("the plan lists the session files, where they go and the notes", async ({
     `Goes to: ${DIR}/${FILE}`,
     "Goes to: /home/dev/.omp/agent/blobs",
   ]);
+  await expect(dialog.locator(".transfer-project")).toContainText(
+    "The project will be copied when you send. Its size and conflicts are not checked during planning.",
+  );
+  await expect(dialog.locator(".transfer-project")).toContainText(
+    "Existing destination files are not overwritten. Conflicting files cause the transfer to fail; project files already copied remain after rollback.",
+  );
+  await expect(dialog.locator(".transfer-project")).toContainText(
+    "The entire project is copied, including hidden files, untracked files, Git data and dependencies. It may be large or contain secrets.",
+  );
   await expect(dialog.locator(".transfer-note.warning")).toHaveText([
     "The original stays where it is.",
   ]);
@@ -346,12 +355,12 @@ test("files the session refers to are one collapsed warning that does not block 
   await dialog.locator(".transfer-path").fill("/home/dev/refs");
   const refs = dialog.locator("details.transfer-note.warning");
   await expect(refs.locator("summary")).toHaveText(
-    "The session refers to 7 files that are not copied.",
+    "The session refers to 7 files outside its archive.",
   );
   await expect(refs).not.toHaveAttribute("open", "");
   await refs.locator("summary").click();
   await expect(refs.locator("p")).toHaveText(
-    "These are other files the conversation mentions, for example the session it was forked from. The session still resumes without them.",
+    "These paths are not rewritten. Files inside the project may be copied, but the references may still point to their original locations.",
   );
   await expect(refs.locator("li")).toHaveCount(6);
   await expect(refs.locator("li").last()).toHaveText("and 2 more");

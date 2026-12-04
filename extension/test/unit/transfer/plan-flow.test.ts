@@ -95,7 +95,7 @@ beforeEach(async () => {
 						ompVersion: "1.0.0",
 						ompc: "/usr/bin/ompc",
 						rsync: false,
-						transferProtocol: 2,
+						transferProtocol: 3,
 					},
 				});
 			}

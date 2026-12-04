@@ -59,7 +59,7 @@ function paxRecord(key: string, value: string): Buffer {
 	return Buffer.from(`${length}${body}`, "utf8");
 }
 
-export type TarSource = { buffer: Buffer } | { path: string; size: number };
+export type TarSource = { buffer: Buffer } | { path: string; size: number } | { handle: FileHandle; size: number };
 
 /** Writes regular files to a tar file. Call `finish` once. */
 export class TarWriter {
@@ -107,7 +107,7 @@ export class TarWriter {
 		if ("buffer" in source) {
 			await this.#write(source.buffer);
 		} else {
-			const input = await open(source.path, "r");
+			const input = "handle" in source ? source.handle : await open(source.path, "r");
 			try {
 				const chunk = Buffer.allocUnsafe(Math.min(COPY_CHUNK, Math.max(size, 1)));
 				let remaining = size;
@@ -118,7 +118,7 @@ export class TarWriter {
 					remaining -= bytesRead;
 				}
 			} finally {
-				await input.close();
+				if (!("handle" in source)) await input.close();
 			}
 		}
 		await this.#write(Buffer.alloc((TAR_BLOCK - (size % TAR_BLOCK)) % TAR_BLOCK));

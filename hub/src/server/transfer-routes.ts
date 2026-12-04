@@ -64,6 +64,7 @@ import {
 /** Deadlines per call; plan inspects the session and the destination, and a
  *  helper call may run as long as the extension lets the helper run. */
 const HELPER_TIMEOUT_MS = 11 * 60_000;
+const PROJECT_IMPORT_TIMEOUT_MS = 31 * 60_000;
 const PUT_TIMEOUT_MS = 60_000;
 const PLAN_TIMEOUT_MS = 120_000;
 const COMMIT_TIMEOUT_MS = 60_000;
@@ -865,7 +866,7 @@ export function transferRoutes(
           dest.agentId,
           "transfer.helper",
           { request: parsed.request },
-          helperTimeoutMs,
+          options.helperTimeoutMs ?? (parsed.op === "import-session" ? PROJECT_IMPORT_TIMEOUT_MS : helperTimeoutMs),
         );
         return { reply };
       } finally {
