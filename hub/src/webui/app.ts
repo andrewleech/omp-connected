@@ -21,6 +21,12 @@ import { copyText, el } from "./lib/dom";
 import { type EdgeSwipeOptions, attachEdgeSwipe } from "./lib/edge-swipe";
 import { FileViewer } from "./lib/file-viewer";
 import { FilesPane } from "./lib/files-pane";
+import {
+  isNotifiable,
+  readOptIns,
+  showNotification,
+  writeOptIns,
+} from "./lib/idle-notify";
 import { ModelRolesPane } from "./lib/model-roles-pane";
 import {
   SCHEDULE_FEATURE,
@@ -222,6 +228,7 @@ async function loadPublicOrigin(): Promise<string | null> {
 const publicOrigin = loadPublicOrigin();
 
 function createDashboard(root: HTMLElement): void {
+  const notifyOptIn = readOptIns(localStorage);
   const state = {
     ...readWorkspace(localStorage),
     groups: [] as WorkspaceGroup[],
@@ -930,6 +937,12 @@ function createDashboard(root: HTMLElement): void {
         },
       },
       {
+        label: notifyOptIn.has(`${session.host_id}:${session.instanceId}`)
+          ? "Disable Notification"
+          : "Enable Notification",
+        onSelect: () => toggleIdleNotify(session),
+      },
+      {
         label: "Copy share link",
         disabled: session.access !== "control",
         onSelect: () => {
@@ -1126,12 +1139,21 @@ function createDashboard(root: HTMLElement): void {
           card.setAttribute("aria-description", label);
           card.append(dot);
         }
+        const notifyId = `${session.host_id}:${session.instanceId}`;
         card.append(
           el("span", {
             className: "session-label",
             text: sessionLabel(session),
           }),
         );
+        if (notifyOptIn.has(notifyId))
+          card.append(
+            el("span", {
+              className: "notify-bell",
+              text: "🔔",
+              title: "Notifies when this session stops",
+            }),
+          );
         // Control is the norm; only flag the exception.
         if (session.access !== "control")
           card.append(
@@ -1406,6 +1428,23 @@ function createDashboard(root: HTMLElement): void {
     const s = state.selectedSession;
     return s ? `${s.host_id}:${s.instanceId}` : null;
   }
+  function toggleIdleNotify(session: CollabSession): void {
+    const id = `${session.host_id}:${session.instanceId}`;
+    if (notifyOptIn.delete(id)) {
+      showStatus(`Notifications off for ${sessionLabel(session)}`, "ok");
+    } else {
+      notifyOptIn.add(id);
+      if (
+        typeof Notification !== "undefined" &&
+        Notification.permission === "default"
+      )
+        void Notification.requestPermission();
+      showStatus(`Will notify when ${sessionLabel(session)} stops`, "ok");
+    }
+    writeOptIns(localStorage, notifyOptIn);
+    const rail = root.querySelector("[data-session-rail]");
+    if (rail) renderRail(rail);
+  }
   function noteAgentTransitions(agents: AgentSummary[]): void {
     const seen = selectedAgentId();
     for (const a of agents) {
@@ -1415,6 +1454,21 @@ function createDashboard(root: HTMLElement): void {
       if (before !== undefined && before !== now) {
         if (now === "idle" && a.id !== seen) unseenIdle.add(a.id);
         else unseenIdle.delete(a.id);
+        if (
+          notifyOptIn.has(a.id) &&
+          isNotifiable(before, now) &&
+          !(a.id === seen && document.hasFocus())
+        ) {
+          const session = state.sessions.find(
+            (s) => `${s.host_id}:${s.instanceId}` === a.id,
+          );
+          const name = session ? sessionLabel(session) : a.id;
+          void showNotification(
+            name,
+            now === "waiting" ? "Waiting for your answer" : "Idle",
+            a.id,
+          );
+        }
       }
       lastAgentState.set(a.id, now);
     }
