@@ -422,6 +422,7 @@ test("PDF files render in the shared viewer and keep the original download", asy
   await list.locator('[data-name="preview.pdf"] a.file-name').click();
   await expect(viewer).toBeVisible();
   await expect(viewer.getByRole("group", { name: "PDF zoom" })).toBeVisible();
+  const pdf = viewer.locator(".file-viewer-pdf");
   const canvas = viewer.locator(".file-viewer-pdf-canvas");
   const initialSize = await canvas.evaluate((node) => {
     const canvas = node as HTMLCanvasElement;
@@ -436,6 +437,15 @@ test("PDF files render in the shared viewer and keep the original download", asy
     initialSize.outputScale,
     1,
   );
+  const fitWidth = await pdf.evaluate((node) => {
+    const style = getComputedStyle(node);
+    return (
+      node.clientWidth -
+      Number.parseFloat(style.paddingLeft) -
+      Number.parseFloat(style.paddingRight)
+    );
+  });
+  expect(initialSize.cssWidth / fitWidth).toBeCloseTo(2 / 3, 1);
   await viewer.getByRole("button", { name: "Zoom in" }).click();
   await expect
     .poll(() => canvas.evaluate((node) => node.getBoundingClientRect().width))
@@ -446,11 +456,14 @@ test("PDF files render in the shared viewer and keep the original download", asy
   await viewer.getByRole("button", { name: "Fit width" }).click();
   await expect
     .poll(() => canvas.evaluate((node) => node.getBoundingClientRect().width))
-    .toBeCloseTo(initialSize.cssWidth, 0);
+    .toBeGreaterThan(initialSize.cssWidth);
+  const fitWidthCssWidth = await canvas.evaluate(
+    (node) => node.getBoundingClientRect().width,
+  );
   await viewer.getByRole("button", { name: "Zoom out" }).click();
   await expect
     .poll(() => canvas.evaluate((node) => node.getBoundingClientRect().width))
-    .toBeLessThan(initialSize.cssWidth);
+    .toBeLessThan(fitWidthCssWidth);
   const centeredOffset = await canvas.evaluate((node) => {
     const page = node.getBoundingClientRect();
     const viewer = node.closest(".file-viewer-pdf");
@@ -462,7 +475,9 @@ test("PDF files render in the shared viewer and keep the original download", asy
   });
   expect(Math.abs(centeredOffset)).toBeLessThan(2);
   await viewer.getByRole("button", { name: "Fit width" }).click();
-  const pdf = viewer.locator(".file-viewer-pdf");
+  await expect
+    .poll(() => canvas.evaluate((node) => node.getBoundingClientRect().width))
+    .toBeCloseTo(fitWidthCssWidth, 0);
   await pdf.dispatchEvent("pointerdown", {
     pointerType: "touch",
     pointerId: 1,

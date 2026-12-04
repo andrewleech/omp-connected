@@ -98,7 +98,7 @@ export class FileViewer {
   #pdfDocument: PDFDocumentProxy | null = null;
   readonly #textLayers = new Set<TextLayer>();
   readonly #renderTasks = new Set<RenderTask>();
-  #pdfScale = 1;
+  #pdfScale = 2 / 3;
   #pdfRenderId = 0;
   readonly #pointers = new Map<number, { x: number; y: number }>();
   #pinchStart: { distance: number; scale: number } | null = null;
@@ -481,7 +481,7 @@ export class FileViewer {
     const task = this.#pdfTask;
     this.#pdfTask = null;
     this.#pdfDocument = null;
-    this.#pdfScale = 1;
+    this.#pdfScale = 2 / 3;
     this.#pointers.clear();
     this.#pinchStart = null;
     this.#pdf.replaceChildren();
