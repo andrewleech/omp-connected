@@ -11,11 +11,16 @@ export function normalizeCollabName(raw: string): string | null {
   return name === "" ? null : name;
 }
 
+/**
+ * The guest writes its "guest" default back to this key after connecting, so
+ * a stored "guest" means no name was ever chosen.
+ */
 export function storedCollabName(
   storage: Pick<Storage, "getItem">,
 ): string | null {
   try {
-    return normalizeCollabName(storage.getItem(COLLAB_NAME_KEY) ?? "");
+    const name = normalizeCollabName(storage.getItem(COLLAB_NAME_KEY) ?? "");
+    return name?.toLowerCase() === "guest" ? null : name;
   } catch {
     return null;
   }

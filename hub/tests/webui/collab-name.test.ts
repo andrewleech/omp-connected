@@ -21,6 +21,11 @@ describe("collab display name", () => {
     expect(storedCollabName({ getItem: () => null })).toBeNull();
   });
 
+  test("the guest's own default is not a chosen name", () => {
+    expect(storedCollabName({ getItem: () => "guest" })).toBeNull();
+    expect(storedCollabName({ getItem: () => " Guest " })).toBeNull();
+  });
+
   test("no prompt when a name is already stored", async () => {
     const storage = { getItem: () => "Ada", setItem: () => {} };
     await ensureCollabName(storage);
