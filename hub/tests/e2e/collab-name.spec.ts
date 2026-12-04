@@ -49,11 +49,20 @@ test.describe("collab display name", () => {
     );
   });
 
-  test("Use guest connects without storing a name", async ({ page }) => {
+  test("the prompt cannot be dismissed or answered with guest", async ({
+    page,
+  }) => {
     await page.goto("/");
     const dialog = page.getByRole("dialog", { name: "Your name" });
-    await dialog.getByRole("button", { name: "Use guest" }).click();
-    await expect(dialog).toHaveCount(0);
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByRole("button", { name: "Use guest" })).toHaveCount(
+      0,
+    );
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeVisible();
+    await dialog.getByLabel("Your name").fill("Guest");
+    await dialog.getByRole("button", { name: "Save" }).click();
+    await expect(dialog).toBeVisible();
     expect(
       await page.evaluate(() => localStorage.getItem("omp.collab.name")),
     ).toBeNull();

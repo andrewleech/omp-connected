@@ -29,8 +29,7 @@ export function storedCollabName(
 let pending: Promise<void> | null = null;
 
 /**
- * Resolves once a display name is stored, or the user dismissed the prompt
- * (the guest then sends "guest" and the prompt returns on the next connect).
+ * Resolves once a display name is stored. The prompt cannot be dismissed.
  * Concurrent callers share one dialog.
  */
 export function ensureCollabName(
@@ -69,16 +68,12 @@ function promptForName(storage: Pick<Storage, "setItem">): Promise<void> {
     "background:#111920;border:1px solid #3c4b59;border-radius:.4rem;color:inherit;font:inherit;padding:.5rem;width:100%;box-sizing:border-box";
   const actions = document.createElement("div");
   actions.style.cssText = "display:flex;gap:.5rem;justify-content:flex-end";
-  const skip = document.createElement("button");
-  skip.type = "button";
-  skip.textContent = "Use guest";
   const save = document.createElement("button");
   save.type = "submit";
   save.textContent = "Save";
-  for (const b of [skip, save])
-    b.style.cssText =
-      "background:#1d2a36;border:1px solid #3c4b59;border-radius:.45rem;color:inherit;cursor:pointer;font:inherit;padding:.45rem .8rem";
-  actions.append(skip, save);
+  save.style.cssText =
+    "background:#1d2a36;border:1px solid #3c4b59;border-radius:.45rem;color:inherit;cursor:pointer;font:inherit;padding:.45rem .8rem";
+  actions.append(save);
   form.append(title, note, input, actions);
   dialog.append(form);
 
@@ -86,6 +81,11 @@ function promptForName(storage: Pick<Storage, "setItem">): Promise<void> {
     event.preventDefault();
     const name = normalizeCollabName(input.value);
     if (name === null) return;
+    if (name.toLowerCase() === "guest") {
+      input.setCustomValidity("Choose a name other than guest");
+      input.reportValidity();
+      return;
+    }
     try {
       storage.setItem(COLLAB_NAME_KEY, name);
     } catch {
@@ -93,7 +93,8 @@ function promptForName(storage: Pick<Storage, "setItem">): Promise<void> {
     }
     dialog.close();
   };
-  skip.onclick = () => dialog.close();
+  input.addEventListener("input", () => input.setCustomValidity(""));
+  dialog.addEventListener("cancel", (event) => event.preventDefault());
   dialog.addEventListener("close", () => {
     dialog.remove();
     resolve();
