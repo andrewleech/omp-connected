@@ -117,9 +117,11 @@ export class TerminalWindow {
   readonly #status: HTMLElement;
   readonly #error: HTMLElement;
   readonly #mount: HTMLElement;
+  readonly #snapshot: HTMLElement;
   readonly #keys: HTMLElement;
   readonly #controlButton: HTMLButtonElement;
   readonly #altButton: HTMLButtonElement;
+  readonly #selectButton: HTMLButtonElement;
   readonly #splitButton: HTMLButtonElement;
   readonly #reconnect: HTMLButtonElement;
   readonly #close: HTMLButtonElement;
@@ -150,6 +152,10 @@ export class TerminalWindow {
     this.#error.setAttribute("role", "alert");
     this.#error.hidden = true;
     this.#mount = el("div", { className: "terminal-mount" });
+    this.#snapshot = el("pre", { className: "terminal-snapshot" });
+    this.#snapshot.hidden = true;
+    this.#snapshot.tabIndex = 0;
+    this.#snapshot.setAttribute("aria-label", "Terminal text snapshot");
     this.#keys = el("div", { className: "terminal-keys" });
     this.#reconnect = button("Reconnect", "small");
     this.#reconnect.hidden = true;
@@ -222,8 +228,18 @@ export class TerminalWindow {
       }
       this.#terminal?.focus();
     });
-    toolbar.append(primary, this.#splitButton);
-    this.#keys.append(toolbar, functionKeys);
+    this.#selectButton = button("Select text", "small");
+    this.#selectButton.setAttribute("aria-pressed", "false");
+    this.#selectButton.disabled = true;
+    this.#selectButton.addEventListener("click", () => {
+      this.#setSelectionMode(this.#snapshot.hidden);
+    });
+    toolbar.append(primary, this.#selectButton, this.#splitButton);
+    const selectionHint = el("p", {
+      className: "terminal-selection-hint",
+      text: "Select text opens a snapshot of the visible terminal. Or hold Shift while dragging (Option on Mac).",
+    });
+    this.#keys.append(toolbar, functionKeys, selectionHint);
     this.#dialog.append(header, this.#error, this.#mount, this.#keys);
     this.#dialog.addEventListener("close", () => {
       this.#attempt += 1;
@@ -267,6 +283,7 @@ export class TerminalWindow {
         cursorBlink: true,
         fontFamily: '"Cascadia Code", "SFMono-Regular", Consolas, monospace',
         fontSize: 14,
+        macOptionClickForcesSelection: true,
         scrollback: 5_000,
         theme: {
           background: "#101317",
@@ -280,6 +297,8 @@ export class TerminalWindow {
       terminal.loadAddon(new Unicode11Addon());
       terminal.unicode.activeVersion = "11";
       terminal.open(this.#mount);
+      this.#mount.append(this.#snapshot);
+      this.#selectButton.disabled = false;
       this.#terminal = terminal;
       this.#fit = fit;
       this.#resizeObserver = new ResizeObserver(() => this.#fitTerminal());
@@ -387,6 +406,23 @@ export class TerminalWindow {
     return body as TerminalEndpoint;
   }
 
+  #setSelectionMode(active: boolean): void {
+    if (active && this.#terminal) {
+      const { active: buffer } = this.#terminal.buffer;
+      const lines: string[] = [];
+      for (let row = 0; row < this.#terminal.rows; row++) {
+        lines.push(buffer.getLine(buffer.viewportY + row)?.translateToString(true) ?? "");
+      }
+      this.#snapshot.textContent = lines.join("\n");
+    }
+    this.#snapshot.hidden = !active;
+    this.#selectButton.textContent = active ? "Return to terminal" : "Select text";
+    this.#selectButton.classList.toggle("active", active);
+    this.#selectButton.setAttribute("aria-pressed", String(active));
+    if (active) this.#snapshot.focus();
+    else this.#terminal?.focus();
+  }
+
   #resetModifiers(): void {
     this.#controlKey = false;
     this.#altKey = false;
@@ -475,6 +511,8 @@ export class TerminalWindow {
 
   #disconnect(): void {
     this.#splitButton.disabled = true;
+    this.#setSelectionMode(false);
+    this.#selectButton.disabled = true;
     this.#resizeObserver?.disconnect();
     this.#resizeObserver = null;
     const socket = this.#socket;
