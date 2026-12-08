@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { type Socket, connect } from "node:net";
 import { type AgentConn, AgentRegistry } from "@/server/agent-registry";
+import { allowsMutationOrigin } from "@/server/index";
 import { terminalRoutes } from "@/server/terminal-routes";
 import { Elysia } from "elysia";
 
@@ -9,11 +10,28 @@ const INSTANCE_ID = "inst-terminal";
 let stopServer: (() => void) | undefined;
 const sockets: Socket[] = [];
 
-function start(options: { access?: string; features?: string[] } = {}) {
+function start(options: {
+  access?: string;
+  features?: string[];
+  publicOrigin?: string;
+  allowDashboardOrigin?: boolean;
+} = {}) {
   const registry = new AgentRegistry();
+  const terminalRequests: Array<{
+    ticket: string;
+    relayUrl: string;
+    clientOrigin: string;
+  }> = [];
+  const allowedOrigins: string[] = [];
   const conn: AgentConn = {
     send(data) {
-      const request = JSON.parse(data) as { id: string; method: string };
+      const request = JSON.parse(data) as {
+        id: string;
+        method: string;
+        params: { ticket: string; relayUrl: string; clientOrigin: string };
+      };
+      if (request.method === "terminal.open")
+        terminalRequests.push(request.params);
       queueMicrotask(() => {
         const result =
           request.method === "collab.list"
@@ -42,12 +60,21 @@ function start(options: { access?: string; features?: string[] } = {}) {
     conn,
   );
 
-  const app = new Elysia().use(terminalRoutes(registry));
+  const app = new Elysia()
+    .onRequest(({ request, set }) => {
+      if (!allowsMutationOrigin(request, options.publicOrigin)) {
+        set.status = 403;
+        return "same-origin request required";
+      }
+    })
+    .use(terminalRoutes(registry, options.publicOrigin, allowedOrigins));
   app.listen(0);
   const port = app.server?.port;
   if (!port) throw new Error("server did not report a port");
   stopServer = () => app.stop();
-  return { baseUrl: `http://localhost:${port}` };
+  const baseUrl = `http://localhost:${port}`;
+  if (options.allowDashboardOrigin) allowedOrigins.push(baseUrl);
+  return { baseUrl, terminalRequests };
 }
 
 afterEach(() => {
@@ -213,6 +240,39 @@ function webSocketUrl(url: string, role: "client" | "host"): string {
 }
 
 describe("terminal relay routes", () => {
+  test("uses the request origin for the client and host without a public origin", async () => {
+    const { baseUrl, terminalRequests } = start();
+    const { ticket, url } = await createTicket(baseUrl);
+    expect(url).toBe(webSocketUrl(baseUrl, "client"));
+    expect(terminalRequests).toEqual([
+      { ticket, relayUrl: webSocketUrl(baseUrl, "host"), clientOrigin: baseUrl },
+    ]);
+    await rawWebSocket(url, baseUrl);
+  });
+
+  test("uses the dashboard origin for the client and public origin for the host", async () => {
+    const publicOrigin = "https://hub.example.test";
+    const { baseUrl, terminalRequests } = start({
+      publicOrigin,
+      allowDashboardOrigin: true,
+    });
+    const { ticket, url } = await createTicket(baseUrl);
+    expect(url).toBe(webSocketUrl(baseUrl, "client"));
+    expect(terminalRequests).toEqual([
+      {
+        ticket,
+        relayUrl: "wss://hub.example.test/ws/terminal/host",
+        clientOrigin: baseUrl,
+      },
+    ]);
+    const client = await rawWebSocket(url, baseUrl);
+    const host = await rawWebSocket(webSocketUrl(baseUrl, "host"), baseUrl);
+    client.send(hello(ticket));
+    host.send(hello(ticket));
+    expect([...(await client.nextFrame()).payload]).toEqual([0, 1, 0]);
+    expect([...(await host.nextFrame()).payload]).toEqual([0, 1, 0]);
+  });
+
   test("requires same-origin access and Collab control before issuing a capability", async () => {
     const { baseUrl } = start({ access: "view" });
     const crossOrigin = await fetch(

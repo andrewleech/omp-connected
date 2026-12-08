@@ -125,6 +125,7 @@ $ts serve --bg https://hub-host.your-tailnet.ts.net:4816
 Disable key expiry for `ompc` in the admin console, or it drops off the
 tailnet after the tailnet's key expiry period. `OMP_HUB_RELAY_ALLOWED_ORIGINS`
 must include `https://ompc.<tailnet>.ts.net`.
+Terminal clients connect through the dashboard origin, including the `ompc` proxy; hosts connect to the configured hub origin.
 
 Set `OMP_HUB_URL` and `OMP_HUB_HOST_TOKEN` in every interactive OMP
 terminal to point it at this deployment.

@@ -65,8 +65,8 @@ export function terminalRoutes(
   const tickets = new Map<string, Ticket>();
   const limiter = new RateLimiter({ max: 20, windowMs: 10_000 });
   const byAgent = new Map<string, number>();
-  const urlFor = (request: Request, path: string) => {
-    const url = new URL(publicOrigin ?? request.url);
+  const urlFor = (origin: string, path: string) => {
+    const url = new URL(origin);
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
     url.pathname = path;
     url.search = "";
@@ -299,13 +299,13 @@ export function terminalRoutes(
           "terminal.open",
           {
             ticket: key,
-            relayUrl: urlFor(request, "/ws/terminal/host"),
+            relayUrl: urlFor(publicOrigin ?? request.url, "/ws/terminal/host"),
             ...(clientOrigin ? { clientOrigin } : {}),
           },
           10_000,
         );
         return {
-          url: urlFor(request, "/ws/terminal/client"),
+          url: urlFor(clientOrigin!, "/ws/terminal/client"),
           ticket: key,
           ...(result.directUrl && result.directTicket
             ? { directUrl: result.directUrl, directTicket: result.directTicket }
