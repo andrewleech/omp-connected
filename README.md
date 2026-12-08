@@ -460,7 +460,7 @@ There is no configuration file. Every host with omp-connected installed can send
 
 Both hosts must run the updated transfer helper protocol; update omp-connected and restart the connected sessions on both hosts before transferring.
 
-Sizes and destination paths are not restricted: a transfer can be any size and the project path can be any absolute path the destination user can write. The only path refused is one that overlaps the destination's own transfer state folder (`${XDG_STATE_HOME:-~/.local/state}/omp-connected/transfers/`). Planning checks free space against the session inventory, but does not scan the project or estimate its size; transferring the project can still run out of space.
+There is no configured total-byte limit. The project archive supports up to 1,000,000 entries and a 64 MiB manifest; project paths are limited to 4,096 bytes, with components up to 255 bytes. The destination project path can be any absolute path the destination user can write, except one that overlaps the destination's own transfer state folder (`${XDG_STATE_HOME:-~/.local/state}/omp-connected/transfers/`). Planning checks free space against the session inventory, but does not scan the project or estimate its size; transferring the project can still run out of space.
 
 ### Requirements
 
