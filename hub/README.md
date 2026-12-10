@@ -57,14 +57,14 @@ bun run typecheck
 bun run lint
 ```
 
-To run the TypeScript check on every commit, activate the tracked Git hook once
-in this clone:
+Install the `pre-commit` tool and hook once in each clone:
 
 ```sh
-git config --local core.hooksPath .githooks
+uv tool install pre-commit
+pre-commit install
 ```
 
-The hook runs `bun run typecheck` from `hub/`. Git can bypass local hooks, so
+The tracked `.pre-commit-config.yaml` runs `bun run typecheck` on every commit.
 CI also runs the check for pull requests.
 
 `bun run build` runs two steps:

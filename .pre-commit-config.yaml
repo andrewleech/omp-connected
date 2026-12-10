@@ -1,0 +1,9 @@
+repos:
+  - repo: local
+    hooks:
+      - id: hub-typecheck
+        name: Hub TypeScript check
+        entry: bash -c 'cd hub && bun run typecheck'
+        language: system
+        pass_filenames: false
+        always_run: true
