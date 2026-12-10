@@ -43,13 +43,13 @@ import { SessionLauncher } from "./lib/session-launcher";
 import { SessionPane } from "./lib/session-pane";
 import { buildShareUrl } from "./lib/share-link";
 import { TerminalWindow } from "./lib/terminal";
+import { TodoPane } from "./lib/todo-pane";
 import type { TransferView } from "./lib/transfer-api";
 import {
   type Handoff,
   MENU_LABEL,
   TransferDialog,
   dropHandoff,
-import { TodoPane } from "./lib/todo-pane";
   findDestinationSession,
   readHandoffs,
   sendToHostMenuState,
@@ -422,6 +422,7 @@ function createDashboard(root: HTMLElement): void {
     render();
   });
   const authPane = new AuthPane({ showStatus });
+  const todoPane = new TodoPane();
   let inspectorShell:
     | { tabs: Map<InspectorPane, HTMLButtonElement>; body: HTMLElement }
     | undefined;
@@ -429,7 +430,6 @@ function createDashboard(root: HTMLElement): void {
   function isCompactLayout(): boolean {
     return window.matchMedia("(max-width: 768px)").matches;
   }
-  const todoPane = new TodoPane();
 
   function setDrawer(
     drawer: "left" | "right",
@@ -1486,6 +1486,7 @@ function createDashboard(root: HTMLElement): void {
     session: "Session",
     files: "Files",
     agents: "Agents",
+    todo: "Todo",
     models: "Roles",
     auth: "Login",
   };
@@ -1540,10 +1541,11 @@ function createDashboard(root: HTMLElement): void {
     modelRolesPane.setSession(state.selectedSession);
     modelRolesPane.setView(inspector === "agents" ? "agents" : "roles");
     modelRolesPane.setActive(inspector === "models" || inspector === "agents");
-    todo: "Todo",
     filesPane.setActive(inspector === "files");
     authPane.setSession(state.selectedSession);
     authPane.setActive(inspector === "auth");
+    todoPane.setSession(state.selectedSession);
+    todoPane.setActive(inspector === "todo");
     const pane =
       inspector === "session"
         ? sessionPane.element
@@ -1600,8 +1602,6 @@ function createDashboard(root: HTMLElement): void {
         attachUnsupportedFileDrop(doc, {
           apiBase: sessionApiBase(session.host_id, session.instanceId),
           canUpload: frameIsCurrent,
-    todoPane.setSession(state.selectedSession);
-    todoPane.setActive(inspector === "todo");
           onError: (message) => showStatus(message, "warning"),
         });
       customizeCollabFrame(doc, localStorage);
