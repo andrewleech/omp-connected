@@ -8,7 +8,7 @@ test("encodes modified cursor and function keys in xterm format", () => {
     ["\x1bOD", "\x1b[1;3D", "\x1b[1;7D"],
     ["\x1bOP", "\x1b[1;3P", "\x1b[1;7P"],
     ["\x1b[24~", "\x1b[24;3~", "\x1b[24;7~"],
-  ]) {
+  ] as [string, string, string][]) {
     expect(modifiedTerminalInput(input!, false, true)).toBe(alt);
     expect(modifiedTerminalInput(input!, true, true)).toBe(both);
   }
@@ -28,7 +28,7 @@ test("encodes Home and End modifiers in xterm format", () => {
     ["\x1b[1;2F", "\x1b[1;6F", "\x1b[1;4F", "\x1b[1;8F"],
     ["\x1b[1~", "\x1b[1;5~", "\x1b[1;3~", "\x1b[1;7~"],
     ["\x1b[4~", "\x1b[4;5~", "\x1b[4;3~", "\x1b[4;7~"],
-  ]) {
+  ] as [string, string, string, string][]) {
     expect(modifiedTerminalInput(input!, true, false)).toBe(control);
     expect(modifiedTerminalInput(input!, false, true)).toBe(alt);
     expect(modifiedTerminalInput(input!, true, true)).toBe(both);

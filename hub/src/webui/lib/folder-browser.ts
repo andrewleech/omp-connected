@@ -220,12 +220,17 @@ export class FolderBrowser {
       const parts = listing.path.split("/").filter(Boolean);
       const ancestors: FolderListing[] = [];
       if (listing.path.startsWith("/")) {
+          const part = parts[i];
         for (let i = 0; i < parts.length; i++) {
           const ancestorPath = i ? `/${parts.slice(0, i).join("/")}` : "/";
           try {
             const ancestor = await this.#fetch(ancestorPath);
             if (request !== this.#request) return;
-            if (ancestor.path !== ancestorPath || !ancestor.entries.includes(parts[i])) {
+            if (
+              ancestor.path !== ancestorPath ||
+              part === undefined ||
+              !ancestor.entries.includes(part)
+            ) {
               ancestors.length = 0;
               break;
             }

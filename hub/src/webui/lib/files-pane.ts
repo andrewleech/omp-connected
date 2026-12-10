@@ -55,6 +55,9 @@ interface UploadItem {
   file: File;
   state: UploadState;
   xhr: XMLHttpRequest | null;
+  progress: HTMLProgressElement;
+  status: HTMLElement;
+  cancel: HTMLButtonElement;
   row: HTMLElement;
   copyPath: HTMLButtonElement;
   dropCopy: DropCopyBatch | null;

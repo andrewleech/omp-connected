@@ -431,10 +431,11 @@ export class FileViewer {
         const canvasContext = canvas.getContext("2d");
         if (!canvasContext) throw new Error("Canvas rendering is unavailable");
         const renderTask = page.render({
+          canvas,
           canvasContext,
           viewport,
           transform:
-            outputScale === 1 ? null : [outputScale, 0, 0, outputScale, 0, 0],
+            outputScale === 1 ? undefined : [outputScale, 0, 0, outputScale, 0, 0],
         });
         this.#renderTasks.add(renderTask);
         try {

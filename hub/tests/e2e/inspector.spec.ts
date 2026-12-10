@@ -273,12 +273,12 @@ test("Files tab copies successful paths when a temp upload is cancelled", async 
   expect(geometry.sessionHeight / geometry.tempHeight).toBeCloseTo(2, 0);
   await request;
   await firstUploadIntercepted;
-  await expect(uploads[0]).toHaveAttribute("data-state", "uploading");
-  await uploads[0].getByRole("button", { name: "Cancel" }).click();
+  await expect(uploads[0]!).toHaveAttribute("data-state", "uploading");
+  await uploads[0]!.getByRole("button", { name: "Cancel" }).click();
   releaseFirstUpload();
-  await expect(uploads[0]).toHaveAttribute("data-state", "cancelled");
-  await expect(uploads[1]).toHaveAttribute("data-state", "done");
-  await expect(uploads[2]).toHaveAttribute("data-state", "done");
+  await expect(uploads[0]!).toHaveAttribute("data-state", "cancelled");
+  await expect(uploads[1]!).toHaveAttribute("data-state", "done");
+  await expect(uploads[2]!).toHaveAttribute("data-state", "done");
   await expect
     .poll(() => page.evaluate(() => navigator.clipboard.readText()))
     .toBe("/tmp/second.txt\n/tmp/third.txt");

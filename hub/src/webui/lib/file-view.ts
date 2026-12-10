@@ -225,7 +225,7 @@ export async function renderMarkdownDocument(
     const mermaidTokens: Array<{ lang?: string | null; text: string }> = [];
     marked.walkTokens(tokens, (token) => {
       if (token.type === "code" && token.lang?.trim().toLowerCase() === "mermaid")
-        mermaidTokens.push(token);
+        mermaidTokens.push(token as { lang?: string | null; text: string });
     });
     for (const token of mermaidTokens) {
       try {

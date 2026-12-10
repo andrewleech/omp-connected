@@ -15,6 +15,7 @@
     "build:webui": "bun run scripts/build-webui.ts",
     "build:collab": "bash scripts/build-vendor-collab.sh",
     "build": "bun run build:webui && bun run build:collab",
+    "typecheck": "tsc --noEmit -p .",
     "test": "bun test tests/webui tests/server tests/relay",
     "test:e2e": "playwright test",
     "lint": "biome check .",

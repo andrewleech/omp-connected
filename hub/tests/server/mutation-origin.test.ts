@@ -118,7 +118,7 @@ test("hub WebSocket routes reject cross-origin upgrades", async () => {
     hostname: "127.0.0.1",
     fetch: () => new Response(),
   });
-  const port = reservation.port;
+  const port = reservation.port!;
   reservation.stop();
   const stateDir = mkdtempSync(join(tmpdir(), "hub-ws-origin-test-"));
   const hub = createHub({ host: "127.0.0.1", port, stateDir, relay: false });

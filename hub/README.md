@@ -53,8 +53,19 @@ bun install
 OMP_HUB_HOST_TOKEN=dev-secret bun run dev   # watches src/server
 bun run build                               # builds webui + vendors collab-web (see below)
 bun test
+bun run typecheck
 bun run lint
 ```
+
+To run the TypeScript check on every commit, activate the tracked Git hook once
+in this clone:
+
+```sh
+git config --local core.hooksPath .githooks
+```
+
+The hook runs `bun run typecheck` from `hub/`. Git can bypass local hooks, so
+CI also runs the check for pull requests.
 
 `bun run build` runs two steps:
 - `build:webui` — bundles `src/webui/app.ts` + `src/webui/index.html` into
