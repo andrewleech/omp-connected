@@ -8,6 +8,7 @@ import {
   resolveRelative,
   viewKind,
 } from "../../src/webui/lib/file-view";
+import { isPreviewableImage } from "../../src/webui/lib/file-paths";
 
 const images = {
   apiBase: "https://hub.test/api/hosts/h/sessions/s",
@@ -21,6 +22,7 @@ describe("which files open in the viewer", () => {
     expect(opensInViewer("LICENSE", 100)).toBe(true);
     expect(opensInViewer(".gitignore", 100)).toBe(true);
     expect(opensInViewer("photo.PNG", 100)).toBe(false);
+    expect(opensInViewer("diagram.SVG", 100)).toBe(false);
     expect(opensInViewer("firmware.uf2", 100)).toBe(false);
     expect(opensInViewer("report.PDF", 100)).toBe(true);
     expect(opensInViewer("report.pdf", MAX_VIEW_BYTES)).toBe(true);
@@ -37,6 +39,15 @@ describe("which files open in the viewer", () => {
     expect(viewKind("run.sh")).toBe("text");
     expect(viewKind("report.PDF")).toBe("pdf");
     expect(viewKind("LICENSE")).toBe("text");
+  });
+});
+
+describe("Files pane image previews", () => {
+  test("supports SVG alongside raster image formats", () => {
+    expect(isPreviewableImage("diagram.svg")).toBe(true);
+    expect(isPreviewableImage("diagram.SVG")).toBe(true);
+    expect(isPreviewableImage("photo.png")).toBe(true);
+    expect(isPreviewableImage("notes.txt")).toBe(false);
   });
 });
 

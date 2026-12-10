@@ -13,7 +13,7 @@ export type ViewKind = "markdown" | "html" | "text" | "pdf";
 
 const BINARY_EXTENSIONS = new Set(
   (
-    "png jpg jpeg gif webp ico bmp tif tiff heic avif zip gz tgz bz2 xz zst 7z rar tar " +
+    "png jpg jpeg gif webp svg ico bmp tif tiff heic avif zip gz tgz bz2 xz zst 7z rar tar " +
     "bin elf exe dll so o a obj lib dylib class jar war wasm pyc pyd whl " +
     "mp3 mp4 m4a mov avi mkv webm ogg wav flac woff woff2 ttf otf eot " +
     "sqlite sqlite3 db iso img dmg apk deb rpm uf2 hex dfu"

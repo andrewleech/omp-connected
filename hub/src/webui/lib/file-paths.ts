@@ -46,7 +46,7 @@ export function absolutePath(cwd: string, path: string): string {
 }
 
 export function isPreviewableImage(name: string): boolean {
-  return /\.(png|jpe?g|gif|webp)$/i.test(name);
+  return /\.(png|jpe?g|gif|webp|svg)$/i.test(name);
 }
 
 /** What a listing row opens: a directory, a downloadable file, or nothing. */
