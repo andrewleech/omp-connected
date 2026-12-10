@@ -3,8 +3,9 @@
 //
 // Markdown cannot run scripts. HTML runs scripts in an opaque-origin sandbox.
 
-import { marked } from "marked";
 import { joinPath, normalisePath } from "./file-paths";
+import { marked } from "marked";
+
 
 /** Files larger than 10 MiB are offered as downloads only. */
 export const MAX_VIEW_BYTES = 10 * 1024 * 1024;
@@ -96,6 +97,38 @@ img { max-width: 100%; }
 hr { border: 0; border-top: 1px solid #30363d; margin: 2em 0; }
 `;
 
+const SVG_ELEMENTS = new Set([
+  "svg", "g", "path", "rect", "circle", "ellipse", "line", "polyline",
+  "polygon", "text", "tspan", "title", "defs", "marker",
+]);
+const SVG_ATTRIBUTES = new Set([
+  "xmlns", "viewbox", "width", "height", "x", "y", "x1", "y1", "x2", "y2",
+  "cx", "cy", "r", "rx", "ry", "d", "points", "fill", "stroke",
+  "stroke-width", "stroke-dasharray", "text-anchor", "dominant-baseline",
+  "font-family", "font-size", "marker-end", "id", "transform",
+]);
+
+/** Keep embedded SVG to inert geometry and presentation attributes only. */
+function sanitizeSvg(source: string): string {
+  const withoutActive = source
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/<(script|foreignObject|style|iframe|audio|video)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "")
+    .replace(/<(script|foreignObject|style|iframe|audio|video)\b[^>]*\/?>/gi, "");
+  return withoutActive.replace(/<\/?([A-Za-z][\w:-]*)\b([^>]*)>/g, (tag, rawName: string, rawAttrs: string) => {
+    const name = rawName.toLowerCase();
+    if (!SVG_ELEMENTS.has(name)) return "";
+    if (tag.startsWith("</")) return `</${name}>`;
+    let attrs = "";
+    for (const match of rawAttrs.matchAll(/([A-Za-z][\w:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g)) {
+      const attr = match[1]!;
+      const value = match[2] ?? match[3] ?? match[4] ?? "";
+      if (!SVG_ATTRIBUTES.has(attr.toLowerCase()) || /^on/i.test(attr)) continue;
+      if ((attr === "marker-end" || attr === "fill" || attr === "stroke") && /url\s*\(/i.test(value)) continue;
+      attrs += ` ${attr}="${escapeHtml(value)}"`;
+    }
+    return `<${name}${attrs}${/\/\s*>$/.test(tag) ? "/>" : ">"}`;
+  });
+}
 /** Where a Markdown document's relative images are fetched from. */
 export interface ImageSource {
   /** Absolute origin plus the session API prefix, with no trailing slash. */
@@ -135,11 +168,12 @@ export function resolveRelative(dir: string, href: string): string | null {
 }
 
 /** A complete, self-contained document for the rendered view of Markdown. */
-export function renderMarkdownDocument(
+export async function renderMarkdownDocument(
   text: string,
   title: string,
   images: ImageSource,
-): string {
+  renderMermaid?: (source: string) => Promise<string>,
+): Promise<string> {
   const renderer = new marked.Renderer();
   const defaultLink = renderer.link.bind(renderer);
   renderer.link = (token) => {
@@ -164,6 +198,8 @@ export function renderMarkdownDocument(
   };
   // Inline `<img>` tags get the same treatment; the policy blocks whatever
   // is left pointing elsewhere.
+  renderer.code = (token) =>
+    `<pre><code${token.lang ? ` class="language-${escapeHtml(token.lang)}"` : ""}>${escapeHtml(token.text)}</code></pre>\n`;
   renderer.html = ({ text: html }) =>
     html.replace(
       /(<img\b[^>]*?\ssrc=)(["'])(.*?)\2/gi,
@@ -178,11 +214,29 @@ export function renderMarkdownDocument(
     const titleAttr = imageTitle ? ` title="${escapeHtml(imageTitle)}"` : "";
     return `<img src="${escapeHtml(src)}" alt="${escapeHtml(alt)}"${titleAttr}>`;
   };
-  const body = marked.parse(text, {
-    async: false,
-    gfm: true,
-    renderer,
-  }) as string;
+  // Sanitize before lexing: Marked can split an inline SVG into multiple HTML
+  // tokens, so token-level sanitizing alone cannot safely cover the whole SVG.
+  const safeText = text.replace(
+    /<svg\b[\s\S]*?<\/svg\s*>/gi,
+    (svg) => sanitizeSvg(svg),
+  );
+  const tokens = marked.lexer(safeText, { gfm: true });
+  if (renderMermaid) {
+    const mermaidTokens: Array<{ lang?: string | null; text: string }> = [];
+    marked.walkTokens(tokens, (token) => {
+      if (token.type === "code" && token.lang?.trim().toLowerCase() === "mermaid")
+        mermaidTokens.push(token);
+    });
+    for (const token of mermaidTokens) {
+      try {
+        const svg = await renderMermaid(token.text);
+        Object.assign(token, { type: "html", text: svg, block: true, pre: false });
+      } catch {
+        // Invalid Mermaid stays readable as escaped source.
+      }
+    }
+  }
+  const body = marked.parser(tokens, { gfm: true, renderer });
   const origin = new URL(images.apiBase).origin;
   return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">${cspMeta(`${origin} data:`)}<meta name="viewport" content="width=device-width, initial-scale=1"><title>${escapeHtml(title)}</title><style>${RENDERED_CSS}</style></head><body>${body}</body></html>`;
 }

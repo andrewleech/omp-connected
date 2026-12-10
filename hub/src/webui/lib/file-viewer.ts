@@ -1,3 +1,4 @@
+import mermaid from "mermaid";
 // The file viewer shows rendered Markdown, HTML or PDF, or raw text.
 
 import { GlobalWorkerOptions, TextLayer, getDocument } from "pdfjs-dist";
@@ -15,6 +16,21 @@ import {
   resolveRelative,
   viewKind,
 } from "./file-view";
+let markdownMermaidRenderId = 0;
+
+async function renderMarkdownMermaid(source: string): Promise<string> {
+  mermaid.initialize({
+    startOnLoad: false,
+    securityLevel: "strict",
+    suppressErrorRendering: true,
+    theme: "dark",
+  });
+  const { svg } = await mermaid.render(
+    `markdown-mermaid-${++markdownMermaidRenderId}`,
+    source,
+  );
+  return svg;
+}
 
 export interface ViewTarget {
   /** File name, shown in the title. */
@@ -319,10 +335,12 @@ export class FileViewer {
         ? target.path.slice(0, target.path.lastIndexOf("/"))
         : "";
       if (this.#kind === "markdown") {
-        this.#frame.srcdoc = renderMarkdownDocument(text, target.name, {
-          apiBase: target.apiBase,
-          dir,
-        });
+        this.#frame.srcdoc = await renderMarkdownDocument(
+          text,
+          target.name,
+          { apiBase: target.apiBase, dir },
+          renderMarkdownMermaid,
+        );
       } else if (this.#kind === "html") {
         this.#frame.srcdoc = renderHtmlDocument(
           text,

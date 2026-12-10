@@ -349,6 +349,31 @@ test("Files tab session-folder drops copy paths but picker uploads do not", asyn
     .toBe("/work/writer/session-drop.txt");
 });
 
+test("Markdown viewer renders Mermaid and SVG diagrams", async ({ page }) => {
+  await page.goto("/");
+  await page.getByRole("button", { name: "Files", exact: true }).click();
+  const list = page
+    .locator("[data-files-pane]")
+    .getByRole("list", { name: "Files" });
+  const viewer = page.locator("[data-file-viewer]");
+  await list.locator('[data-name="README.md"] a.file-name').click();
+
+  const rendered = viewer.frameLocator("iframe");
+  await expect(rendered.locator("svg")).toHaveCount(3);
+  await expect(rendered.locator("svg").nth(0)).toContainText("Start");
+  await expect(rendered.locator("svg").nth(0)).toContainText("Done");
+  await expect(rendered.locator("svg").nth(1)).toContainText("Hello");
+  await expect(rendered.locator("svg").nth(2).locator("rect")).toHaveCount(1);
+  const referencedSvg = rendered.getByRole("img", { name: "referenced diagram" });
+  await expect
+    .poll(() =>
+      referencedSvg.evaluate((image: HTMLImageElement) => image.naturalWidth),
+    )
+    .toBeGreaterThan(0);
+  await expect(viewer.locator("iframe")).toHaveAttribute("sandbox", "");
+  await expect(page).not.toHaveTitle("pwned");
+});
+
 test("a text file opens in a viewer with rendered and raw views and a download link", async ({
   page,
 }) => {

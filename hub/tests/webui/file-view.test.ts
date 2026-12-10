@@ -91,22 +91,22 @@ describe("resolveRelative", () => {
 });
 
 describe("renderMarkdownDocument", () => {
-  test("renders GitHub-style Markdown and restricts what the document may load", () => {
-    const doc = renderMarkdownDocument(
+  test("renders GitHub-style Markdown and restricts what the document may load", async () => {
+    const doc = await renderMarkdownDocument(
       "# T\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```sh\necho hi\n```\n",
       "n.md",
       images,
     );
     expect(doc).toContain("<h1>T</h1>");
     expect(doc).toContain("<table>");
-    expect(doc).toContain("<pre><code");
+    expect(doc).toContain('<code class="language-sh">echo hi</code>');
     expect(doc).toContain("default-src 'none'");
     expect(doc).toContain("img-src https://hub.test data:");
     expect(doc).not.toContain("max-width: 48em");
   });
 
-  test("links: web links open a new tab, fragments stay, everything else is inert", () => {
-    const doc = renderMarkdownDocument(
+  test("links: web links open a new tab, fragments stay, everything else is inert", async () => {
+    const doc = await renderMarkdownDocument(
       "[w](https://e.test) [f](#top) [r](other.md) [j](javascript:alert(1))",
       "n.md",
       images,
@@ -119,8 +119,8 @@ describe("renderMarkdownDocument", () => {
     expect(doc).not.toContain("javascript:");
   });
 
-  test("relative images load through the session file API; remote ones are dropped", () => {
-    const doc = renderMarkdownDocument(
+  test("relative images load through the session file API; remote ones are dropped", async () => {
+    const doc = await renderMarkdownDocument(
       "![a](pics/a.png) ![r](https://e.test/r.png)",
       "n.md",
       images,
@@ -131,8 +131,8 @@ describe("renderMarkdownDocument", () => {
     expect(doc).not.toContain("e.test/r.png");
   });
 
-  test("an inline <img> tag's relative src goes through the file API too", () => {
-    const doc = renderMarkdownDocument(
+  test("an inline <img> tag's relative src goes through the file API too", async () => {
+    const doc = await renderMarkdownDocument(
       '<p align="center"><img src="../logo.png" alt="logo" width="80"></p>',
       "n.md",
       images,
@@ -141,4 +141,55 @@ describe("renderMarkdownDocument", () => {
       'src="https://hub.test/api/hosts/h/sessions/s/files/download?path=logo.png&amp;inline=1"',
     );
   });
+
+  test("referenced SVG images use the session file API", async () => {
+    const doc = await renderMarkdownDocument("![diagram](images/diagram.svg)", "n.md", images);
+    expect(doc).toContain(
+      'src="https://hub.test/api/hosts/h/sessions/s/files/download?path=docs%2Fimages%2Fdiagram.svg&amp;inline=1"',
+    );
+  });
+
+  test("embedded SVG is restricted to inert markup", async () => {
+    const doc = await renderMarkdownDocument(
+      '<svg onload="alert(1)" viewBox="0 0 10 10"><script>alert(1)</script><rect width="10" height="10" onclick="alert(2)"/></svg>',
+      "n.md",
+      images,
+    );
+    expect(doc).toContain('<svg viewBox="0 0 10 10"><rect width="10" height="10"/></svg>');
+    expect(doc).not.toContain("<script>");
+    expect(doc).not.toContain("onload");
+    expect(doc).not.toContain("onclick");
+  });
+  test("renders Mermaid flowcharts and sequence diagrams before synchronous Marked parsing", async () => {
+    const doc = await renderMarkdownDocument(
+      "```js\nconst value = 1;\n```\n\n```mermaid\nflowchart TD\n  A --> B\n```\n\n```mermaid\nsequenceDiagram\n  Alice->>Bob: Hello\n```",
+      "n.md",
+      images,
+      async (source) => {
+        await Promise.resolve();
+        return `<svg><text>${source.includes("flowchart TD") ? "flowchart" : "sequence"} rendered</text></svg>`;
+      },
+    );
+    expect(doc).toContain('<code class="language-js">const value = 1;</code>');
+    expect(doc).toContain("<svg><text>flowchart rendered</text></svg>");
+    expect(doc).toContain("<svg><text>sequence rendered</text></svg>");
+    const fallback = await renderMarkdownDocument(
+      "```mermaid\n<svg onload=alert(1)>\n```",
+      "n.md",
+      images,
+      async () => {
+        throw new Error("invalid diagram");
+      },
+    );
+    expect(fallback).toContain("&lt;svg onload=alert(1)&gt;");
+  });
+  test("keeps Mermaid source readable when no browser renderer is supplied", async () => {
+    const doc = await renderMarkdownDocument(
+      "```mermaid\nflowchart TD\n  A[Start] --> B[Done]\n```",
+      "n.md",
+      images,
+    );
+    expect(doc).toContain('<code class="language-mermaid">flowchart TD');
+  });
+
 });

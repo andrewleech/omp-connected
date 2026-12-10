@@ -592,8 +592,12 @@ function resetWriter(): void {
   files.set(
     "README.md",
     new TextEncoder().encode(
-      "# Hello\n\nsome **bold** text <script>window.parent.document.title='pwned'</script>\n\n[site](https://example.com) [local](other.md)\n",
+      "# Hello\n\nsome **bold** text <script>window.parent.document.title='pwned'</script>\n\n[site](https://example.com) [local](other.md)\n\n```mermaid\nflowchart TD\n  A[Start] --> B[Done]\n```\n\n```mermaid\nsequenceDiagram\n  Alice->>Bob: Hello\n```\n\n![referenced diagram](images/diagram.svg)\n\n<svg viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\"/></svg>\n",
     ),
+  );
+  files.set(
+    "images/diagram.svg",
+    new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>'),
   );
   files.set("run.sh", new TextEncoder().encode("#!/bin/sh\necho hi\n"));
   files.set("preview.pdf", pdfFixture());
@@ -826,8 +830,14 @@ async function writerSessionApi(
     const data = files.get(path);
     if (!data || data === "dir")
       return Response.json({ error: "not found" }, { status: 404 });
+    const inline = url.searchParams.get("inline") === "1";
     return new Response(Buffer.from(data), {
-      headers: { "content-disposition": "attachment" },
+      headers: {
+        "content-disposition": inline ? "inline" : "attachment",
+        ...(path.toLowerCase().endsWith(".svg")
+          ? { "content-type": "image/svg+xml" }
+          : {}),
+      },
     });
   }
   return Response.json({ error: "not found" }, { status: 404 });
@@ -1117,10 +1127,13 @@ Bun.serve({
       return new Response(Bun.file(`${webui}/pdf.worker.min.mjs`), {
         headers: { "content-type": "text/javascript" },
       });
-    if (url.pathname === `/${appName}`)
-      return new Response(Bun.file(`${webui}/${appName}`), {
-        headers: { "content-type": "text/javascript" },
-      });
+    if (/^\/app\.[a-z0-9_-]+\.js$/.test(url.pathname)) {
+      const asset = Bun.file(`${webui}${url.pathname}`);
+      if (await asset.exists())
+        return new Response(asset, {
+          headers: { "content-type": "text/javascript" },
+        });
+    }
     return new Response("Not found", { status: 404 });
   },
 });
