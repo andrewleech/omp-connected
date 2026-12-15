@@ -188,6 +188,45 @@ describe("private Collab relay", () => {
     expect((await guestClose).code).toBe(4001);
   });
 
+  it("routes multi-megabyte envelopes in both directions", async () => {
+    relay = startCollabRelay({ port: 0 });
+    const host = socket(`/r/${ROOM}?role=host`);
+    await waitOpen(host);
+    const joined = waitText(host);
+    const guest = socket(`/r/${ROOM}?role=guest`);
+    await waitOpen(guest);
+    expect(JSON.parse(await joined)).toEqual({ t: "peer-joined", peer: 1 });
+
+    const frame = new Uint8Array(4 * 1024 * 1024 + 128);
+    frame.fill(42, 4);
+    new DataView(frame.buffer).setUint32(0, 1, false);
+    const toGuest = waitBinary(guest);
+    host.send(frame);
+    expect(await toGuest).toEqual(frame);
+
+    new DataView(frame.buffer).setUint32(0, 99, false);
+    const toHost = waitBinary(host);
+    guest.send(frame);
+    new DataView(frame.buffer).setUint32(0, 1, false);
+    expect(await toHost).toEqual(frame);
+
+    const largest = new Uint8Array(16 * 1024 * 1024);
+    largest.fill(73, 4);
+    new DataView(largest.buffer).setUint32(0, 1, false);
+    const atLimit = waitBinary(guest);
+    host.send(largest);
+    expect(await atLimit).toEqual(largest);
+  }, 30_000);
+
+  it("closes a connection that sends a frame over 16 MiB", async () => {
+    relay = startCollabRelay({ port: 0 });
+    const host = socket(`/r/${ROOM}?role=host`);
+    await waitOpen(host);
+    const closed = waitEvent<CloseEvent>(host, "close");
+    host.send(new Uint8Array(16 * 1024 * 1024 + 1));
+    await closed;
+  }, 30_000);
+
   it("rejects duplicate hosts, missing rooms, and room capacity overflow", async () => {
     relay = startCollabRelay({ maxGuestsPerRoom: 1 });
     const host = socket(`/r/${ROOM}?role=host`);

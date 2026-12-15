@@ -4,7 +4,7 @@ import type { Server, ServerWebSocket } from "bun";
 const ROOM_PATH_RE = /^\/r\/([A-Za-z0-9_-]{10,64})$/;
 const ENVELOPE_HEADER_LENGTH = 4;
 const ROOM_CLOSED = JSON.stringify({ t: "room-closed" });
-const MAX_FRAME_BYTES = 1_048_576;
+const MAX_FRAME_BYTES = 16 * 1_048_576;
 /** Host frames are handed to a guest's socket only while its send buffer is
  *  below this; the rest wait in the relay's own per-guest queue. Bun drops
  *  (not queues) sends once a socket passes its `backpressureLimit`, and a
@@ -103,6 +103,7 @@ export function startCollabRelay(
 
   const websocket = {
     maxPayloadLength: MAX_FRAME_BYTES,
+    backpressureLimit: GUEST_SEND_HIGH_WATER_BYTES + MAX_FRAME_BYTES,
     idleTimeout: 120,
     open(ws: RelaySocket): void {
       const { roomId, role } = ws.data;

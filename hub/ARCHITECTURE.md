@@ -20,6 +20,7 @@ starts it as a separate `Bun.serve()` listener and stops it on shutdown,
 and nothing else crosses the boundary. The server only ever hands out
 relay connection URLs (`wss://hub-host.your-tailnet.ts.net:7466/...`) inside
 `CollabLinkResult.url`, which the browser guest then connects to.
+The Collab relay accepts WebSocket messages up to 16 MiB, including the envelope header. Larger messages close the sending connection.
 
 ## Agent protocol: `/ws/agent`
 
