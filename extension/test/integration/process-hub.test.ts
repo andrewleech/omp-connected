@@ -15,6 +15,11 @@ type Handler = (event?: unknown, context?: unknown) => unknown;
 type Tool = { name: string; execute: (id: string, params: unknown) => Promise<{ content: { text: string }[] }> };
 
 /** The slice of ExtensionAPI the extension touches, recording what it registers. */
+const busListeners = new Map<string, Set<(data: unknown) => void>>();
+function emitBus(channel: string, data: unknown): void {
+	for (const listener of busListeners.get(channel) ?? []) listener(data);
+}
+
 function fakeSession() {
 	const handlers = new Map<string, Handler>();
 	const tools = new Map<string, Tool>();
@@ -23,6 +28,14 @@ function fakeSession() {
 	const sent: { message: unknown; options: unknown }[] = [];
 	const pi = {
 		on: (event: string, handler: Handler) => handlers.set(event, handler),
+		events: {
+			on: (channel: string, listener: (data: unknown) => void) => {
+				const listeners = busListeners.get(channel) ?? new Set();
+				listeners.add(listener);
+				busListeners.set(channel, listeners);
+				return () => listeners.delete(listener);
+			},
+		},
 		registerTool: (tool: Tool) => tools.set(tool.name, tool),
 		getSessionName: () => names.current,
 		setSessionName: async (name: string) => {
@@ -145,7 +158,7 @@ test("a successful exit request shuts down the owning session after answering th
 	await session.emit("session_shutdown");
 });
 
-test("the owning session reports turn start/end to the hub and a subagent's turns are ignored", async () => {
+test("the owning session stays busy until its detached subagent finishes", async () => {
 	const activity: unknown[] = [];
 	const server = Bun.serve({
 		port: 0,
@@ -175,15 +188,19 @@ test("the owning session reports turn start/end to the hub and a subagent's turn
 	expect(activity).toEqual([{ busy: false, waiting: false, compacting: false }]);
 
 	await parent.emit("agent_start");
-	await subagent.emit("agent_start");
-	await subagent.emit("agent_end");
+	emitBus("task:subagent:lifecycle", { id: "child-1", agent: "worker", status: "started", detached: true });
 	await parent.emit("agent_end");
 	await settled();
 	expect(activity).toEqual([
 		{ busy: false, waiting: false, compacting: false },
 		{ busy: true, waiting: false, compacting: false },
-		{ busy: false, waiting: false, compacting: false },
+		{ busy: true, waiting: false, compacting: false },
+		{ busy: true, waiting: false, compacting: false },
 	]);
+
+	emitBus("task:subagent:lifecycle", { id: "child-1", agent: "worker", status: "completed", detached: true });
+	await settled();
+	expect(activity.at(-1)).toEqual({ busy: false, waiting: false, compacting: false });
 
 	await parent.emit("session_shutdown");
 });

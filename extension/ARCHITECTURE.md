@@ -10,6 +10,8 @@ The same connection carries the hub's `session.*` and `files.*` requests (advert
 
 `session.info` reports `cacheUsage` from the newest assistant response on the active branch after the latest compaction. The hit count is `cacheRead`; the miss count is `input + cacheWrite`. It returns null when the response is unavailable, incomplete, aborted or an error, or when its token counts are invalid. It does not use an older response.
 
+The owner reports itself busy while its turn runs or any child task is active. It tracks `task:subagent:lifecycle` events on OMP's shared event bus, so detached children keep activity busy after the owner turn ends; completed, failed and aborted events clear each child.
+
 When the runtime context implements both `ctx.models.roles()` and `ctx.models.setRole()`, registration also advertises `session.model_roles.v1`. Its read method returns OMP's role configuration for view and control shares; its write method delegates assignment or reset to OMP and requires control access. Older OMP versions do not advertise the capability.
 `session.agent_roles.v1` is advertised with it. `agent-roles.ts` imports OMP's `task/discovery`, `task/settings`, `config/settings` and `config/model-resolver` modules (named wildcard exports, so a compiled omp binary serves them), lists the agents for the session's cwd and resolves each agent's effective model the way a subagent spawn would. It is read-only and available to view shares.
 `session.usage.v1` exposes the session's configured provider quota windows through `ctx.modelRegistry.authStorage.usage.reports()`. The extension returns only quota labels, amounts, status and reset times, not account identities or provider-specific raw payloads; the request requires control access.

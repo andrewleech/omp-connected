@@ -163,13 +163,30 @@ export function registerOmpConnected(pi: ExtensionAPI): void {
 	let compacting = false;
 	/** Tool call ids of `ask` calls still waiting for the user's answer. */
 	const asking = new Set<string>();
+	const activeSubagents = new Set<string>();
+	let unsubscribeSubagentLifecycle: (() => void) | undefined;
 
-	/** Tells the hub whether a turn is running and whether it is blocked on a
-	 *  question to the user. Best effort: the hub keeps the last value, and
+	function trackSubagentLifecycle(data: unknown): void {
+		if (typeof data !== "object" || data === null) return;
+		const payload = data as { id?: unknown; status?: unknown };
+		if (typeof payload.id !== "string") return;
+		if (payload.status === "started") activeSubagents.add(payload.id);
+		else if (
+			payload.status === "completed" ||
+			payload.status === "failed" ||
+			payload.status === "aborted"
+		) {
+			activeSubagents.delete(payload.id);
+		} else return;
+		reportActivity();
+	}
+
+	/** Tells the hub whether a turn or any child task is running, and whether
+	 *  the owner is blocked on a question. The hub keeps the last value and
 	 *  registration re-sends it after a reconnect. */
 	function reportActivity(): void {
 		if (!hub.transport || !hub.identity) return;
-		hub.transport.request("agent.activity", { busy, waiting: asking.size > 0, compacting }).catch(() => {});
+		hub.transport.request("agent.activity", { busy: busy || activeSubagents.size > 0, waiting: asking.size > 0, compacting }).catch(() => {});
 	}
 
 	function showScheduled(prompts: readonly ScheduledPrompt[]): void {
@@ -372,6 +389,9 @@ export function registerOmpConnected(pi: ExtensionAPI): void {
 		// connection; see ProcessHub.
 		if (hub.owner && hub.owner !== pi) return;
 		hub.owner = pi;
+		activeSubagents.clear();
+		unsubscribeSubagentLifecycle?.();
+		unsubscribeSubagentLifecycle = pi.events.on("task:subagent:lifecycle", trackSubagentLifecycle);
 		hub.shuttingDown = false;
 		ownerContext = ctx;
 		rememberSession(ctx);
@@ -522,6 +542,9 @@ export function registerOmpConnected(pi: ExtensionAPI): void {
 	pi.on("session_shutdown", async () => {
 		if (hub.owner !== pi) return;
 		hub.owner = undefined;
+		unsubscribeSubagentLifecycle?.();
+		unsubscribeSubagentLifecycle = undefined;
+		activeSubagents.clear();
 		busy = false;
 		compacting = false;
 		asking.clear();
