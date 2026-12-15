@@ -4,7 +4,7 @@ set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 version=${1:?usage: build-release.sh VERSION OUTPUT_DIRECTORY}
 out=${2:?usage: build-release.sh VERSION OUTPUT_DIRECTORY}
-: "${COLLAB_WEB_SRC:?Set COLLAB_WEB_SRC to the pinned fork's packages/collab-web directory}"
+: "${COLLAB_WEB_SRC:?Set COLLAB_WEB_SRC to the pinned fork packages/collab-web directory}"
 mkdir -p "$out"
 out=$(cd -- "$out" && pwd)
 stage=$(mktemp -d)
