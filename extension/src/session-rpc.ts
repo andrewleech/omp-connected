@@ -31,6 +31,9 @@ export const MODEL_ROLES_FEATURE = "session.model_roles.v1";
 export const AGENT_ROLES_FEATURE = "session.agent_roles.v1";
 /** Advertised by sessions that expose provider quota reports to control guests. */
 export const USAGE_FEATURE = "session.usage.v1";
+/** Advertised by sessions that can re-fetch provider model catalogues. */
+export const MODEL_REFRESH_FEATURE = "session.refresh_models.v1";
+const MODEL_REFRESH_INTERVAL_MS = 60_000;
 /** Advertised by sessions that serve `session.todos`, readable with either access level. */
 export const TODOS_FEATURE = "session.todos.v1";
 /** Advertised by sessions that can fork their current transcript into a new ompc session. */
@@ -266,6 +269,7 @@ export function createSessionRpc(deps: SessionRpcDeps): SessionRequestHandler {
 	/** Set while a compaction this handler started is running. */
 	let compacting = false;
 	const authPlatform = deps.authPlatform ?? loadAuthPlatform;
+	let modelRefreshAfter = 0;
 
 	function loginIdParam(params: unknown): string {
 		const { loginId } = paramsRecord(params);
@@ -481,6 +485,24 @@ export function createSessionRpc(deps: SessionRpcDeps): SessionRequestHandler {
 				.finally(() => {
 					compacting = false;
 				});
+			return { ok: true };
+		},
+		"session.refresh_models"() {
+			const { modelRegistry } = requireContext();
+			if (Date.now() >= modelRefreshAfter) {
+				modelRefreshAfter = Number.POSITIVE_INFINITY;
+				// Discovery can take seconds; later `session.info` polls pick up the result.
+				void modelRegistry
+					.refresh("online")
+					.catch((error: unknown) => {
+						pi.logger.warn("omp-connected: model refresh requested through omp-hub failed", {
+							err: error instanceof Error ? error.message : String(error),
+						});
+					})
+					.finally(() => {
+						modelRefreshAfter = Date.now() + MODEL_REFRESH_INTERVAL_MS;
+					});
+			}
 			return { ok: true };
 		},
 		async "session.set_model"(params) {

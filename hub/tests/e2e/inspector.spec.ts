@@ -29,7 +29,12 @@ test("Session tab searches available models and switches its model", async ({
   );
 
   const modelSearch = pane.getByRole("combobox", { name: "Search models" });
+  const refresh = page.waitForRequest(
+    (request) =>
+      request.method() === "POST" && request.url().endsWith("/refresh-models"),
+  );
   await modelSearch.fill("OPENAI");
+  await refresh;
   await expect(
     pane.getByRole("option", { name: "GPT B (openai)", exact: true }),
   ).toBeVisible();

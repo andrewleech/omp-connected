@@ -8,6 +8,7 @@ import {
   AGENT_ROLES_FEATURE,
   AUTH_FEATURE,
   FILES_TEMP_UPLOAD_FEATURE,
+  MODEL_REFRESH_FEATURE,
   MODEL_ROLES_FEATURE,
   SESSION_FORK_FEATURE,
   TODOS_FEATURE,
@@ -171,6 +172,23 @@ test("usage route forwards reports only to sessions advertising the feature", as
   const failure = await sessionRpcRoutes(unsupported).handle(
     new Request(`${BASE}/inst-1/usage`),
   );
+  expect(failure.status).toBe(501);
+});
+
+test("model refresh route forwards only to sessions advertising the feature", async () => {
+  const registry = new AgentRegistry();
+  const calls = registerSessionAgent(registry, () => ({ ok: true }), {
+    features: ["session.v1", MODEL_REFRESH_FEATURE],
+  });
+  const request = () =>
+    new Request(`${BASE}/inst-1/refresh-models`, { method: "POST" });
+  const response = await sessionRpcRoutes(registry).handle(request());
+  expect(response.status).toBe(200);
+  expect(calls).toEqual([{ method: "session.refresh_models", params: {} }]);
+
+  const unsupported = new AgentRegistry();
+  registerSessionAgent(unsupported, () => ({}), { features: ["session.v1"] });
+  const failure = await sessionRpcRoutes(unsupported).handle(request());
   expect(failure.status).toBe(501);
 });
 

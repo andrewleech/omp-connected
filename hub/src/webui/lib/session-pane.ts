@@ -11,6 +11,7 @@ import {
   ApiError,
   LatestResponseGate,
   MAX_COMPACT_INSTRUCTIONS,
+  MODEL_REFRESH_FEATURE,
   NEEDS_UPDATE_NOTE,
   type SessionInfo,
   type SessionUsage,
@@ -105,6 +106,7 @@ export class SessionPane {
       this.#modelSearch.value = "";
       this.#modelOpen = true;
       this.#renderModelOptions();
+      this.#refreshModels();
     });
     this.#modelSearch.addEventListener("input", () => {
       this.#modelOpen = true;
@@ -346,6 +348,20 @@ export class SessionPane {
     this.#modelValue = value;
     this.#pendingModel = value;
     void this.#act("Switching model", "/model", target);
+  }
+
+  /** Silent: a later info poll shows any new models. */
+  #refreshModels(): void {
+    const session = this.#session;
+    if (
+      !session?.features?.includes(MODEL_REFRESH_FEATURE) ||
+      this.#info?.access !== "control"
+    )
+      return;
+    void postJson(
+      `${sessionApiBase(session.host_id, session.instanceId)}/refresh-models`,
+      {},
+    ).catch(() => {});
   }
 
   #renderModelOptions(): void {

@@ -23,6 +23,7 @@ import {
   MAX_AUTH_INPUT,
   MAX_SCHEDULED_TEXT,
   MAX_SCHEDULE_DELAY_MS,
+  MODEL_REFRESH_FEATURE,
   MODEL_ROLES_FEATURE,
   SCHEDULE_FEATURE,
   SESSION_FEATURE,
@@ -436,6 +437,10 @@ export function sessionRpcRoutes(
         id: payload.id,
       });
     })
+
+    .post("/:id/sessions/:instanceId/refresh-models", ({ params, set }) =>
+      control(set, params, "session.refresh_models", {}, MODEL_REFRESH_FEATURE),
+    )
 
     .post("/:id/sessions/:instanceId/thinking", ({ params, body, set }) => {
       const payload = bodyObject(body);

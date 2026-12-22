@@ -397,6 +397,8 @@ export const EXIT_FEATURE = "session.exit.v1";
 export const SESSION_FORK_FEATURE = "session.fork.v1";
 /** Advertised by sessions that expose provider quota reports to control guests. */
 export const USAGE_FEATURE = "session.usage.v1";
+/** Advertised by sessions that can re-fetch provider model catalogues. */
+export const MODEL_REFRESH_FEATURE = "session.refresh_models.v1";
 /** Advertised by sessions that serve `session.todos`; either access level may read it. */
 export const TODOS_FEATURE = "session.todos.v1";
 
@@ -813,6 +815,7 @@ export interface SessionMethodParams {
   "session.agent_roles": Record<string, never>;
   "session.set_model_role": SetModelRoleParams;
   "session.usage": Record<string, never>;
+  "session.refresh_models": Record<string, never>;
   "session.todos": Record<string, never>;
   "terminal.open": { ticket: string; relayUrl: string };
   "transfer.helper": TransferHelperParams;
@@ -828,6 +831,7 @@ export interface SessionMethodResult {
   "session.exit": OkResult;
   "session.compact": OkResult;
   "session.set_model": OkResult;
+  "session.refresh_models": OkResult;
   "session.set_thinking": OkResult;
   "files.list": FilesListResult;
   "files.stat": FilesStatResult;

@@ -33,6 +33,7 @@ const sessions = {
       "session.model_roles.v1",
       "session.agent_roles.v1",
       "session.usage.v1",
+      "session.refresh_models.v1",
       "session.todos.v1",
       "files.temp_upload.v1",
       "session.auth.v1",
@@ -765,6 +766,8 @@ async function writerSessionApi(
       ],
     });
   }
+  if (route === "/refresh-models" && request.method === "POST")
+    return json({ ok: true });
   if (route === "/model" && request.method === "POST") {
     const body = (await request.json()) as { provider: string; id: string };
     const model = models.find(

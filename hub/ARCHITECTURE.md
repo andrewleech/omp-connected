@@ -116,6 +116,7 @@ An extension that registers with `features: ["session.v1"]` answers the inspecto
 "session.compact" { instructions?: string } -> { ok: true }  // starts compaction; busy while the session is working
 "session.set_model" { provider: string; id: string } -> { ok: true }
 "session.set_thinking" { level: string } -> { ok: true }
+"session.refresh_models" {} -> { ok: true }  // advertised as session.refresh_models.v1; re-fetches provider catalogues in the background, at most once a minute
 "files.list" { path } -> { path; entries: { name; type: "file" | "dir" | "symlink" | "other"; size; mtimeMs; target?: "file" | "dir" }[] }
 "files.stat" { path } -> { path; type; size; mtimeMs }  // a symlink reports its resolved target's size and mtime
 "files.read" { path; offset; length <= 262144; expect?: { size; mtimeMs } } -> { data: base64; size; mtimeMs; eof }
@@ -143,6 +144,7 @@ The extension advertises `session.model_roles.v1` only when its running OMP cont
 ```
 
 `session.usage.v1` adds a read-only `GET /api/hosts/:id/sessions/:instanceId/usage` endpoint. The inspector opens it from the Usage button beside Compact and shows the provider windows in a dialog.
+`session.refresh_models.v1` adds `POST /api/hosts/:id/sessions/:instanceId/refresh-models`. The inspector calls it when the model search gains focus and does not wait for the catalogues.
 `session.auth.v1` adds provider login and logout for the session's credential store. Every route needs `control` access (account labels are exposed) and answers `cache-control: no-store`; request bodies and pasted codes or API keys are never logged or echoed.
 
 ```ts

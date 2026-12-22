@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -76,6 +76,7 @@ function harness(
 		thinking: [] as string[],
 		forks: [] as { cwd: string; name: string; sessionFile: string }[],
 		refreshed: [] as string[],
+		catalogueRefreshes: [] as string[],
 		loginCalls: [] as { providerId: string; manualCodeInput: boolean }[],
 	};
 	const warnings: string[] = [];
@@ -101,6 +102,9 @@ function harness(
 						return (options.login ?? (async () => undefined))(providerId, callbacks);
 					},
 				},
+			},
+			refresh: async (strategy: string) => {
+				calls.catalogueRefreshes.push(strategy);
 			},
 			refreshProvider: async (provider: string) => {
 				calls.refreshed.push(provider);
@@ -351,10 +355,29 @@ test("session.usage returns quota values without provider account identity", asy
 	expect(JSON.stringify(result)).not.toContain("accessToken");
 });
 
+test("session.refresh_models goes online at most once a minute", async () => {
+	const { handle, calls } = harness();
+	const clock = spyOn(Date, "now").mockReturnValue(1_000_000);
+	try {
+		await handle("session.refresh_models", {});
+		await handle("session.refresh_models", {});
+		await Bun.sleep(0);
+		clock.mockReturnValue(1_059_999);
+		await handle("session.refresh_models", {});
+		expect(calls.catalogueRefreshes).toEqual(["online"]);
+		clock.mockReturnValue(1_060_000);
+		await handle("session.refresh_models", {});
+		expect(calls.catalogueRefreshes).toEqual(["online", "online"]);
+	} finally {
+		clock.mockRestore();
+	}
+});
+
 test("a view-only session answers session.info but refuses every other method as forbidden", async () => {
 	const { handle, calls } = harness({ access: "view" });
 	const gated: [string, unknown][] = [
 		["session.usage", {}],
+		["session.refresh_models", {}],
 		["session.abort", {}],
 		["session.exit", {}],
 		["session.fork", { name: "fork" }],

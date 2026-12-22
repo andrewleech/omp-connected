@@ -197,6 +197,8 @@ export function supportsSessionUsage(session: {
   return session.features?.includes(USAGE_FEATURE) ?? false;
 }
 
+export const MODEL_REFRESH_FEATURE = "session.refresh_models.v1";
+
 export const TODOS_FEATURE = "session.todos.v1";
 
 export type TodoStatus = "pending" | "in_progress" | "completed" | "abandoned";
