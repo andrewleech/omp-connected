@@ -275,6 +275,7 @@ interface FakeLogin {
 const authAccounts = new Map<string, FakeAccount[]>();
 const authLogins = new Map<string, FakeLogin>();
 let authSeq = 0;
+let mcpStatus = "disconnected";
 const authProviders = [
   { id: "anthropic", name: "Anthropic" },
   { id: "openrouter", name: "OpenRouter" },
@@ -643,6 +644,7 @@ async function writerSessionApi(
   if (route === "/info") return json(writerInfo);
   if (route === "/auth" && request.method === "GET") {
     return json({
+      mcpServers: [{ name: "tracker", status: mcpStatus }],
       providers: authProviders.map((provider) => {
         const accounts = authAccounts.get(provider.id) ?? [];
         return {
@@ -656,7 +658,10 @@ async function writerSessionApi(
   }
   if (route === "/auth/logins" && request.method === "POST") {
     const body = (await request.json()) as { providerId?: string };
-    if (!authProviders.some((provider) => provider.id === body.providerId))
+    if (
+      body.providerId !== "mcp:tracker" &&
+      !authProviders.some((provider) => provider.id === body.providerId)
+    )
       return Response.json({ error: "unknown provider" }, { status: 400 });
     if (
       [...authLogins.values()].some(
@@ -704,15 +709,18 @@ async function writerSessionApi(
         login.state = "done";
         login.identity = "fixture identity";
         login.progress.push("Login complete");
-        const accounts = authAccounts.get(login.providerId) ?? [];
-        accounts.push({
-          credentialId: accounts.length + 10,
-          label: "fixture identity",
-          detail: "OAuth",
-          type: "oauth",
-          active: accounts.length === 0,
-        });
-        authAccounts.set(login.providerId, accounts);
+        if (login.providerId === "mcp:tracker") mcpStatus = "connected";
+        else {
+          const accounts = authAccounts.get(login.providerId) ?? [];
+          accounts.push({
+            credentialId: accounts.length + 10,
+            label: "fixture identity",
+            detail: "OAuth",
+            type: "oauth",
+            active: accounts.length === 0,
+          });
+          authAccounts.set(login.providerId, accounts);
+        }
       }
       login.prompt = undefined;
       return json({ ok: true });

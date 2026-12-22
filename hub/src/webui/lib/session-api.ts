@@ -235,6 +235,11 @@ export interface AuthAccount {
   active: boolean;
 }
 
+export interface McpAuthServer {
+  name: string;
+  status: "connected" | "connecting" | "disconnected";
+}
+
 export interface AuthProvider {
   id: string;
   name: string;
@@ -288,7 +293,11 @@ export function isSafeLoginLink(link: string): boolean {
 }
 
 export interface AuthApi {
-  list(): Promise<{ providers: AuthProvider[] }>;
+  /** `mcpServers` is absent from extensions that cannot reauthorize them. */
+  list(): Promise<{
+    providers: AuthProvider[];
+    mcpServers?: McpAuthServer[];
+  }>;
   startLogin(providerId: string): Promise<AuthLoginStatus>;
   loginStatus(loginId: string): Promise<AuthLoginStatus>;
   submitInput(loginId: string, value: string): Promise<{ ok: true }>;

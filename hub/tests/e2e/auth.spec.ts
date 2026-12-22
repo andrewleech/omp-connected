@@ -140,3 +140,31 @@ test("view-only sessions have no Login tab", async ({ page }) => {
   await page.getByRole("button", { name: /^viewer view$/i }).click();
   await expect(page.locator('[data-inspector-tab="auth"]')).toBeHidden();
 });
+
+test("an MCP server is listed above the providers and reauthorizes with a pasted redirect", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await page.locator('[data-inspector-tab="auth"]').click();
+  const pane = page.locator("[data-auth-pane]");
+  const flow = pane.locator("[data-auth-flow]");
+  const tracker = pane.locator('[data-mcp-server="tracker"]');
+
+  await expect(pane.locator(".auth-list > *").nth(1)).toHaveAttribute(
+    "data-mcp-server",
+    "tracker",
+  );
+  await expect(tracker.locator(".auth-badge")).toHaveText("not connected");
+
+  await tracker.getByRole("button", { name: "Reauth", exact: true }).click();
+  await expect(flow).toContainText("Login: tracker");
+  await flow
+    .getByLabel("Login input")
+    .fill("http://localhost:3000/callback?code=fixture");
+  await flow.getByRole("button", { name: "Submit", exact: true }).click();
+  await expect(flow.locator("[data-auth-state]")).toHaveAttribute(
+    "data-auth-state",
+    "done",
+  );
+  await expect(tracker.locator(".auth-badge")).toHaveText("connected");
+});

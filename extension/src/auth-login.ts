@@ -11,8 +11,11 @@
 // Values the user submits are never stored in the status or logged; any
 // provider text echoing them is redacted.
 
+// MCP server OAuth runs as the same kind of flow; see `mcp-auth.ts`.
+//
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { RpcCode, RpcError } from "./protocol.js";
+import { loadMcpAuth } from "./mcp-auth.js";
 
 /** How long a finished login stays queryable. */
 export const LOGIN_RETENTION_MS = 5 * 60_000;
@@ -55,6 +58,12 @@ export interface AuthProvider {
 	available: boolean;
 	authenticated: boolean;
 	accounts: AuthAccount[];
+}
+
+/** An HTTP or SSE MCP server of the session that signs in with OAuth. */
+export interface McpAuthServer {
+	name: string;
+	status: "connected" | "connecting" | "disconnected";
 }
 
 /** The callbacks OMP's `AuthStorage.oauth.login` takes. */
@@ -342,6 +351,9 @@ export interface AuthPlatform {
 		providerId: string,
 		credentialId: number,
 	): Promise<{ removed: boolean; remainingSource?: string }>;
+	mcpServers(ctx: ExtensionContext): McpAuthServer[];
+	/** OMP's `/mcp reauth`, then a reconnect of the live server. */
+	reauthorizeMcp(ctx: ExtensionContext, name: string, callbacks: LoginCallbacks): Promise<void>;
 }
 
 interface LogoutAccount {
@@ -361,7 +373,7 @@ let platform: Promise<AuthPlatform> | undefined;
  */
 export function loadAuthPlatform(): Promise<AuthPlatform> {
 	platform ??= (async () => {
-		const [oauth, ai, logout] = await Promise.all([
+		const [oauth, ai, logout, mcp] = await Promise.all([
 			import("@oh-my-pi/pi-ai/oauth") as unknown as Promise<{
 				getOAuthProviders(): Array<{ id: string; name: string; available: boolean; storeCredentialsAs?: string }>;
 				getOAuthCredentialProvider(providerId: string): string;
@@ -376,6 +388,7 @@ export function loadAuthPlatform(): Promise<AuthPlatform> {
 					sessionId: string,
 				): Promise<{ removed: boolean; remainingSource?: string }>;
 			}>,
+			loadMcpAuth(),
 		]);
 		return {
 			providers: () => oauth.getOAuthProviders(),
@@ -397,6 +410,7 @@ export function loadAuthPlatform(): Promise<AuthPlatform> {
 			},
 			logout: (ctx, providerId, credentialId) =>
 				logout.logoutCredential(ctx.modelRegistry, providerId, credentialId, ctx.sessionManager.getSessionId()),
+			...mcp,
 		};
 	})().catch((error: unknown) => {
 		platform = undefined;

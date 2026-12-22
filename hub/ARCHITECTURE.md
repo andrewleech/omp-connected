@@ -145,11 +145,11 @@ The extension advertises `session.model_roles.v1` only when its running OMP cont
 
 `session.usage.v1` adds a read-only `GET /api/hosts/:id/sessions/:instanceId/usage` endpoint. The inspector opens it from the Usage button beside Compact and shows the provider windows in a dialog.
 `session.refresh_models.v1` adds `POST /api/hosts/:id/sessions/:instanceId/refresh-models`. The inspector calls it when the model search gains focus and does not wait for the catalogues.
-`session.auth.v1` adds provider login and logout for the session's credential store. Every route needs `control` access (account labels are exposed) and answers `cache-control: no-store`; request bodies and pasted codes or API keys are never logged or echoed.
+`session.auth.v1` adds provider login and logout for the session's credential store, and OAuth reauthorization of the session's HTTP and SSE MCP servers. Every route needs `control` access (account labels are exposed) and answers `cache-control: no-store`; request bodies and pasted codes or API keys are never logged or echoed.
 
 ```ts
-"session.auth_providers" {} -> { providers: { id; name; available; authenticated; accounts: { credentialId; label; detail; type: "api_key" | "oauth"; active }[] }[] }
-"session.auth_login_start" { providerId } -> AuthLoginStatus  // one login in flight per session (-32006); unknown provider -32004
+"session.auth_providers" {} -> { providers: { id; name; available; authenticated; accounts: { credentialId; label; detail; type: "api_key" | "oauth"; active }[] }[]; mcpServers?: { name; status: "connected" | "connecting" | "disconnected" }[] }
+"session.auth_login_start" { providerId } -> AuthLoginStatus  // providerId "mcp:<name>" reauthorizes an MCP server; one login in flight per session (-32006); unknown provider or server -32004
 "session.auth_login_status" { loginId } -> AuthLoginStatus  // -32001 when unknown; finished logins stay queryable for 5 minutes
 "session.auth_login_input" { loginId; value } -> { ok: true }  // answers the pending prompt; -32004 when none is pending
 "session.auth_login_cancel" { loginId } -> { ok: true }  // idempotent
@@ -232,7 +232,7 @@ REST routes built on top of the same live registry:
   - `GET info`, `POST abort`, `POST exit`, `POST fork` `{ name }`, `POST compact` `{ instructions? }`, `POST model` `{ provider, id }`, `POST thinking` `{ level }`, `GET usage`, `GET todos` (`session.todos.v1`).
   - `GET model-roles` returns ModelRolesInfo; `POST model-roles` `{ role, selector, scope? }` returns fresh ModelRolesInfo. GET permits view shares; POST requires control.
   - `GET agent-roles` returns AgentRolesInfo (`session.agent_roles.v1`); like `model-roles` GET it permits view shares.
-  - `session.auth.v1`: `GET auth` returns `{ providers }`; `POST auth/logins` `{ providerId }` starts a login; `GET auth/logins/:loginId` returns its status; `POST auth/logins/:loginId/input` `{ value }` (string, at most 100,000 characters) answers the pending prompt; `DELETE auth/logins/:loginId` cancels; `DELETE auth/accounts/:providerId/:credentialId` logs out one credential. Login starts, input, cancel and logout share the control rate limit.
+  - `session.auth.v1`: `GET auth` returns `{ providers, mcpServers? }`; `POST auth/logins` `{ providerId }` starts a login; `GET auth/logins/:loginId` returns its status; `POST auth/logins/:loginId/input` `{ value }` (string, at most 100,000 characters) answers the pending prompt; `DELETE auth/logins/:loginId` cancels; `DELETE auth/accounts/:providerId/:credentialId` logs out one credential. Login starts, input, cancel and logout share the control rate limit.
   - `GET usage` returns quota windows for configured providers and requires control access.
   - `GET files?path=` lists a directory, `POST files/mkdir` `{ path }` creates one.
   - `GET files/download?path=[&inline=1]` streams a file as `files.read` chunks of 256 KiB, each checked against the size and mtime of the initial `files.stat`, so a file that changes mid-download errors the stream instead of mixing versions. Responses carry `content-security-policy: sandbox` and `nosniff`. The `inline=1` option permits inline raster images and text; inline HTML also has a restrictive resource policy and cannot run scripts.

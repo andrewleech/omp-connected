@@ -10,6 +10,7 @@ import {
 	type AuthProvider,
 	type LoginManager,
 	loadAuthPlatform,
+	type McpAuthServer,
 } from "./auth-login.js";
 import type { FileService } from "./files-rpc.js";
 import { RpcCode, RpcError, paramsRecord } from "./protocol.js";
@@ -40,6 +41,8 @@ export const TODOS_FEATURE = "session.todos.v1";
 export const SESSION_FORK_FEATURE = "session.fork.v1";
 /** Advertised by sessions that can log providers in and out for the dashboard. */
 export const AUTH_FEATURE = "session.auth.v1";
+/** `session.auth_login_start` ids with this prefix name an MCP server instead of a model provider. */
+const MCP_LOGIN_PREFIX = "mcp:";
 /** Advertised by sessions that support uploads to the host temp directory. */
 export const FILES_TEMP_UPLOAD_FEATURE = "files.temp_upload.v1";
 /** Advertised when the send worker is installed. */
@@ -356,7 +359,7 @@ export function createSessionRpc(deps: SessionRpcDeps): SessionRequestHandler {
 				})),
 			};
 		},
-		async "session.auth_providers"(): Promise<{ providers: AuthProvider[] }> {
+		async "session.auth_providers"(): Promise<{ providers: AuthProvider[]; mcpServers: McpAuthServer[] }> {
 			const ctx = requireContext();
 			const platform = await authPlatform();
 			const { keys } = ctx.modelRegistry.authStorage;
@@ -384,7 +387,7 @@ export function createSessionRpc(deps: SessionRpcDeps): SessionRequestHandler {
 					accounts,
 				});
 			}
-			return { providers };
+			return { providers, mcpServers: platform.mcpServers(ctx) };
 		},
 		async "session.auth_login_start"(params): Promise<AuthLoginStatus> {
 			const { providerId } = paramsRecord(params);
@@ -393,6 +396,20 @@ export function createSessionRpc(deps: SessionRpcDeps): SessionRequestHandler {
 			}
 			const ctx = requireContext();
 			const platform = await authPlatform();
+			if (providerId.startsWith(MCP_LOGIN_PREFIX)) {
+				const name = providerId.slice(MCP_LOGIN_PREFIX.length);
+				if (!platform.mcpServers(ctx).some((server) => server.name === name)) {
+					throw new RpcError(RpcCode.Invalid, `unknown MCP server '${name}'`);
+				}
+				return deps.logins.start({
+					providerId,
+					manualCodeInput: true,
+					run: async (callbacks) => {
+						await platform.reauthorizeMcp(ctx, name, callbacks);
+						return undefined;
+					},
+				});
+			}
 			const info = platform.providers().find((provider) => provider.id === providerId);
 			if (!info) throw new RpcError(RpcCode.Invalid, `unknown provider '${providerId}'`);
 			if (!info.available) throw new RpcError(RpcCode.Invalid, `login for '${providerId}' is not available`);

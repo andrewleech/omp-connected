@@ -431,6 +431,11 @@ export interface AuthAccount {
   active: boolean;
 }
 
+export interface McpAuthServer {
+  name: string;
+  status: "connected" | "connecting" | "disconnected";
+}
+
 export interface AuthProvider {
   id: string;
   name: string;
@@ -842,7 +847,10 @@ export interface SessionMethodResult {
   "session.schedule_prompt": ScheduledPromptResult;
   "session.scheduled": { prompts: ScheduledPromptResult[] };
   "session.cancel_scheduled": OkResult;
-  "session.auth_providers": { providers: AuthProvider[] };
+  "session.auth_providers": {
+    providers: AuthProvider[];
+    mcpServers?: McpAuthServer[];
+  };
   "session.auth_login_start": AuthLoginStatus;
   "session.auth_login_status": AuthLoginStatus;
   "session.auth_login_input": OkResult;

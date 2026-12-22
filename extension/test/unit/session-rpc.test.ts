@@ -1,12 +1,14 @@
 import { afterEach, beforeEach, expect, test, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
+import { setImmediate } from "node:timers/promises";
 import * as path from "node:path";
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import {
 	type AuthAccount,
 	type AuthLoginStatus,
 	type AuthPlatform,
+	type McpAuthServer,
 	type AuthProvider,
 	type LoginCallbacks,
 	type LoginIdentity,
@@ -78,6 +80,7 @@ function harness(
 		refreshed: [] as string[],
 		catalogueRefreshes: [] as string[],
 		loginCalls: [] as { providerId: string; manualCodeInput: boolean }[],
+		reauthorized: [] as { name: string; pasted: string }[],
 	};
 	const warnings: string[] = [];
 	const stored: Record<string, AuthAccount[]> = {
@@ -166,6 +169,12 @@ function harness(
 			if (at === -1) return { removed: false };
 			accounts.splice(at, 1);
 			return { removed: true, remainingSource: "ANTHROPIC_API_KEY" };
+		},
+		mcpServers: () => [{ name: "tracker", status: "disconnected" }],
+		reauthorizeMcp: async (_ctx, name, callbacks) => {
+			callbacks.onAuth({ url: "https://mcp.example.test/authorize" });
+			const pasted = (await callbacks.onManualCodeInput?.(callbacks.signal)) ?? "";
+			calls.reauthorized.push({ name, pasted });
 		},
 	};
 	const logins = new LoginManager();
@@ -778,6 +787,23 @@ test("ending the session aborts the running login and forgets it", async () => {
 	logins.clear();
 	expect(aborted).toBe(true);
 	expect(await rpcCode(handle("session.auth_login_status", { loginId: started.loginId }))).toBe(RpcCode.NotFound);
+});
+
+test("an MCP server reauthorizes through the login flow, taking the pasted redirect URL", async () => {
+	const { handle, calls } = harness();
+	const listed = (await handle("session.auth_providers", {})) as { mcpServers: McpAuthServer[] };
+	expect(listed.mcpServers).toEqual([{ name: "tracker", status: "disconnected" }]);
+
+	const started = (await handle("session.auth_login_start", { providerId: "mcp:tracker" })) as AuthLoginStatus;
+	const waiting = await loginStatus(handle, started.loginId);
+	expect(waiting).toMatchObject({ state: "awaiting_input", url: "https://mcp.example.test/authorize" });
+
+	const pasted = "http://localhost:3000/callback?code=abc123456789&state=s1";
+	await handle("session.auth_login_input", { loginId: started.loginId, value: pasted });
+	await setImmediate();
+	expect((await loginStatus(handle, started.loginId)).state).toBe("done");
+	expect(calls.reauthorized).toEqual([{ name: "tracker", pasted }]);
+	expect(await rpcCode(handle("session.auth_login_start", { providerId: "mcp:nope" }))).toBe(RpcCode.Invalid);
 });
 
 test("session.auth_logout removes a stored account and reports what still authenticates the provider", async () => {

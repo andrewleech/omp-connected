@@ -1,5 +1,6 @@
-// The inspector's Login tab: sign in to OAuth providers, enter API keys and
-// log out stored credentials for the selected session.
+// The inspector's Login tab: reauthorize MCP servers, sign in to OAuth
+// providers, enter API keys and log out stored credentials for the selected
+// session.
 //
 // Like the other panes this is one persistent element tree. The provider list
 // is rebuilt only when its content changes; the login flow panel updates its
@@ -13,6 +14,7 @@ import {
   type AuthLoginStatus,
   type AuthProvider,
   LatestResponseGate,
+  type McpAuthServer,
   authApi,
   isLoginActive,
   isSafeLoginLink,
@@ -24,7 +26,13 @@ import { type CollabSession, sessionKey } from "./workspace";
 
 export const LOGIN_POLL_MS = 1_000;
 const MAX_INPUT_CHARS = 100_000;
-
+/** Prefix the extension expects on a login that names an MCP server. */
+const MCP_LOGIN_PREFIX = "mcp:";
+const MCP_STATUS_LABELS: Record<McpAuthServer["status"], string> = {
+  connected: "connected",
+  connecting: "connecting",
+  disconnected: "not connected",
+};
 const STATE_LABELS: Record<AuthLoginStatus["state"], string> = {
   starting: "Starting…",
   awaiting_auth: "Waiting for sign-in",
@@ -64,6 +72,7 @@ export class AuthPane {
   #session: CollabSession | null = null;
   #key: string | null = null;
   #providers: AuthProvider[] | null = null;
+  #mcpServers: McpAuthServer[] = [];
   #providerSignature = "";
   #loadError: string | null = null;
   #actionError: string | null = null;
@@ -179,6 +188,7 @@ export class AuthPane {
       this.#loginGate.invalidate();
       this.#stopPolling();
       this.#providers = null;
+      this.#mcpServers = [];
       this.#providerSignature = "";
       this.#loadError = null;
       this.#actionError = null;
@@ -241,6 +251,7 @@ export class AuthPane {
       const result = await api.list();
       if (!this.#listGate.accept(ticket, this.#key)) return;
       this.#providers = result.providers;
+      this.#mcpServers = result.mcpServers ?? [];
       this.#loadError = null;
     } catch (error) {
       if (!this.#listGate.accept(ticket, this.#key)) return;
@@ -257,7 +268,7 @@ export class AuthPane {
     else this.#actionError = (error as Error).message;
   }
 
-  async #startLogin(provider: AuthProvider): Promise<void> {
+  async #startLogin(providerId: string): Promise<void> {
     const api = this.#api();
     const key = this.#key;
     if (!api || !key || !this.#usable() || this.#busy || this.#loginActive())
@@ -266,7 +277,7 @@ export class AuthPane {
     this.#actionError = null;
     this.#update();
     try {
-      const status = await api.startLogin(provider.id);
+      const status = await api.startLogin(providerId);
       this.#loginIds.set(key, status.loginId);
       if (this.#key !== key) return;
       this.#loginGate.invalidate();
@@ -468,12 +479,47 @@ export class AuthPane {
   #renderProviders(): void {
     const providers = this.#providers ?? [];
     const writable = this.#usable() && !this.#busy && !this.#loginActive();
-    const signature = JSON.stringify([providers, writable, this.#busy]);
+    const signature = JSON.stringify([
+      this.#mcpServers,
+      providers,
+      writable,
+      this.#busy,
+    ]);
     if (signature === this.#providerSignature) return;
     this.#providerSignature = signature;
-    this.#list.replaceChildren(
-      ...providers.map((provider) => this.#providerRow(provider, writable)),
+    const rows = providers.map((provider) =>
+      this.#providerRow(provider, writable),
     );
+    if (this.#mcpServers.length) {
+      rows.unshift(
+        el("h3", { text: "MCP servers" }),
+        ...this.#mcpServers.map((server) => this.#mcpRow(server, writable)),
+        el("h3", { text: "Model providers" }),
+      );
+    }
+    this.#list.replaceChildren(...rows);
+  }
+
+  #mcpRow(server: McpAuthServer, writable: boolean): HTMLElement {
+    const row = el("div", { className: "auth-provider" });
+    row.dataset.mcpServer = server.name;
+    const head = el("div", { className: "auth-provider-head" });
+    const reauth = button("Reauth", "small");
+    reauth.disabled = !writable;
+    reauth.addEventListener(
+      "click",
+      () => void this.#startLogin(`${MCP_LOGIN_PREFIX}${server.name}`),
+    );
+    head.append(
+      el("strong", { text: server.name }),
+      el("span", {
+        className: `auth-badge${server.status === "connected" ? " ok" : ""}`,
+        text: MCP_STATUS_LABELS[server.status],
+      }),
+      reauth,
+    );
+    row.append(head);
+    return row;
   }
 
   #providerRow(provider: AuthProvider, writable: boolean): HTMLElement {
@@ -494,7 +540,7 @@ export class AuthPane {
     login.dataset.authLogin = provider.id;
     login.disabled = !writable || !provider.available;
     if (!provider.available) login.title = "Not available on this host";
-    login.addEventListener("click", () => void this.#startLogin(provider));
+    login.addEventListener("click", () => void this.#startLogin(provider.id));
     head.append(login);
     row.append(head);
     for (const account of provider.accounts) {
@@ -536,9 +582,10 @@ export class AuthPane {
       this.#linkValue = null;
       return;
     }
-    const providerName =
-      this.#providers?.find((provider) => provider.id === login.providerId)
-        ?.name ?? login.providerId;
+    const providerName = login.providerId.startsWith(MCP_LOGIN_PREFIX)
+      ? login.providerId.slice(MCP_LOGIN_PREFIX.length)
+      : (this.#providers?.find((provider) => provider.id === login.providerId)
+          ?.name ?? login.providerId);
     setText(this.#flowTitle, `Login: ${providerName}`);
     setText(this.#flowState, STATE_LABELS[login.state]);
     this.#flowState.dataset.authState = login.state;
