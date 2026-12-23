@@ -451,7 +451,7 @@ describe("session-rpc-routes: info, controls, listing", () => {
     });
     const app = sessionRpcRoutes(registry);
 
-    for (let i = 0; i < 10; i++) {
+    for (let i = 0; i < 100; i++) {
       expect((await app.handle(post("abort"))).status).toBe(200);
       expect(
         (await app.handle(post("thinking", { level: "low" }))).status,
@@ -1231,7 +1231,7 @@ describe("session-rpc-routes: model roles", () => {
       },
     ]);
 
-    for (let i = 0; i < 19; i++) {
+    for (let i = 0; i < 199; i++) {
       expect(
         (
           await app.handle(

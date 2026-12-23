@@ -204,7 +204,7 @@ Folder browsing uses the `host.folders.v1` capability. `host.folders.list { path
 
 The session list's **Fork session** action targets one specific session instance through the `session.fork.v1` capability, rather than the host-wide history launcher. The extension requires control access, an idle session with no queued prompts, and a persisted session file, then starts `ompc --detach --new <suffix> --fork <session-file>`. OMP's built-in `--fork` creates a new session from the complete current head; the source session remains active and unchanged. The context-menu action is disabled for view-only, busy or older sessions.
 
-REST: `GET /api/hosts/:id/session-history` and `POST /api/hosts/:id/sessions` expose those results and parameters. Requests share a host limit of 20 per 10 seconds, with a 30-second RPC deadline. A disconnected host answers 404, no capable extension answers 501, and remote errors use the session RPC HTTP mapping.
+REST: `GET /api/hosts/:id/session-history` and `POST /api/hosts/:id/sessions` expose those results and parameters. Each host allows 20 session launches per 10 seconds; session history and folder requests together allow 600. RPCs have a 30-second deadline. A disconnected host answers 404, no capable extension answers 501, and remote errors use the session RPC HTTP mapping.
 `POST /api/hosts/:id/sessions/:instanceId/fork` sends a named current-head fork request to that exact session instance and requires `session.fork.v1`.
 
 **No independent identity check.** `agent.register` is token-gated
@@ -237,7 +237,7 @@ REST routes built on top of the same live registry:
   - `GET files?path=` lists a directory, `POST files/mkdir` `{ path }` creates one.
   - `GET files/download?path=[&inline=1]` streams a file as `files.read` chunks of 256 KiB, each checked against the size and mtime of the initial `files.stat`, so a file that changes mid-download errors the stream instead of mixing versions. Responses carry `content-security-policy: sandbox` and `nosniff`. The `inline=1` option permits inline raster images and text; inline HTML also has a restrictive resource policy and cannot run scripts.
   - `PUT files/upload?path=&overwrite=0|1` streams the raw body into `files.write` chunks of 256 KiB, awaiting each before reading on; over 256 MiB answers 413 and aborts the upload.
-- Control actions (abort, exit, fork, compact, model, thinking, role writes, mkdir, queueing or cancelling a scheduled prompt, and login start, input, cancel and logout) are limited to 20 requests per 10 s per session, and each session has at most 4 transfers in flight; both answer 429.
+- Control actions (abort, exit, fork, compact, model, thinking, role writes, mkdir, queueing or cancelling a scheduled prompt, and login start, input, cancel and logout) are limited to 200 requests per 10 s per session, and each session has at most 4 transfers in flight; both answer 429.
 - `GET /api/agents` → `{ agents: AgentSummary[] }`.
 - `/api/groups`: dashboard session groups, see [Session groups](#session-groups).
 - `POST /api/agents/:id/send` `{ content, replyTo?, idempotencyKey }` →
@@ -287,7 +287,7 @@ REST routes, one per dashboard action, so edits from several dashboards each app
 - `DELETE /api/groups/:id` deletes a group and ungroups its sessions; 404 when unknown. The rail's custom group headings have a delete button.
 - `POST /api/groups/import` `{ groups: { name, sessions }[] }` replaces an empty list; 409 once the hub has any group. The dashboard uses it once to upload groups it kept in `localStorage` before the hub stored them, translating their `host:instance:generation` members through the current session listing and dropping members no listed session matches. While an unmatched member's host is connected but has not listed successfully, it waits and retries after each session load; members of hosts that are not connected are dropped. A group change in that tab runs the import first without waiting, so the tab's own change never makes the hub refuse it. The local copy is removed once imported, or when the hub already had groups from elsewhere (409 or a non-empty list) before the attempt.
 
-Names are trimmed and must be 1-64 characters without control characters; there are at most 100 groups and 1000 grouped sessions. Invalid input answers 400. Writes share one limit of 30 per 10 s (429), as the dashboard has no per-user identity. A failed save answers 500 and leaves the groups unchanged.
+Names are trimmed and must be 1-64 characters without control characters; there are at most 100 groups and 1000 grouped sessions. Invalid input answers 400. Writes share one limit of 300 per 10 s (429), as the dashboard has no per-user identity. A failed save answers 500 and leaves the groups unchanged.
 
 After every change the hub pushes `{ event: "groups.changed", revision, groups, order }` to `/ws/dashboard`. `revision` increments with every change, so a dashboard ignores a list older than the one it shows. It loads the list at start and again after its event socket reconnects, then accepts any revision, as a restarted hub with a new state file counts from 0.
 
@@ -398,7 +398,7 @@ Deadlines: 10 s for `dest.info`, 11 minutes for `helper`, 60 s for `put`. `mode`
 
 ### REST
 
-Dashboard side. These share the mutation-origin check and a limit of 20 requests per 10 s (per agent for the session routes, per host instance for cancel and recover); there is no per-user authentication, so access follows the other session controls.
+Dashboard side. These share the mutation-origin check and a limit of 200 requests per 10 s (per agent for the session routes, per host instance for cancel and recover); there is no per-user authentication, so access follows the other session controls.
 
 - `POST /api/hosts/:id/sessions/:instanceId/transfer/destinations` returns `TransferDestination[]`, `{ hostId, label, available, reason?, home? }`. The hub builds it from its registry, not from the source extension. The source session must be live and advertise `session.transfer.v1`. The list holds every host with a connected agent except the source host. A host is `available` only when one of its connected agents advertises `transfer.dest.v1` and answers `transfer.dest.info` with `hasHelper: true`; otherwise it is listed with a short `reason`: `restart ompc there` (no connected session advertises the feature), `omp-connected not installed` (the helper is missing) or `no answer` (the host did not answer, failed, sent an invalid reply or reported another host id). `transfer.dest.info` answers, failures included, are cached for 30 s per host.
 - `.../transfer/plan` `{ destination, destinationPath? }` and `.../transfer/commit` `{ destination, destinationPath?, planId, planDigest, acceptIncomplete? }`. `destination` is a host id different from the source host, and one of its agents must advertise `transfer.dest.v1`, else the answer is 503 with `code: "destination-offline"`. Extension error codes map to HTTP like the other session calls (not found 404, exists 409, forbidden 403, invalid 400, changed 409, busy 409, unknown method 501); no reply in time answers 504 and anything else 502.

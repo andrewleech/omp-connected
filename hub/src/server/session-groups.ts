@@ -438,13 +438,13 @@ function field(value: unknown, key: string): unknown {
 export function sessionGroupRoutes(store: SessionGroupStore) {
   // Writes are global (the dashboard has no per-user identity), so they
   // share one limit.
-  const limiter = new RateLimiter({ max: 30, windowMs: 10_000 });
+  const limiter = new RateLimiter({ max: 300, windowMs: 10_000 });
 
   function change<T>(set: Context["set"], apply: () => T) {
     if (!limiter.allow("groups")) {
       set.status = 429;
       set.headers["retry-after"] = "1";
-      return { error: "Rate limit: group changes (30 per 10s)" };
+      return { error: "Rate limit: group changes (300 per 10s)" };
     }
     try {
       return apply();

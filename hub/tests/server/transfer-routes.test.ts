@@ -387,7 +387,7 @@ describe("transfer-routes: forwarding and gates", () => {
   test("dashboard mutations are rate limited; worker routes are not", async () => {
     const env = setup();
     const started = await start(env);
-    for (let i = 0; i < 19; i++)
+    for (let i = 0; i < 199; i++)
       expect((await sessionPost(env, "destinations")).status).toBe(200);
     expect((await sessionPost(env, "destinations")).status).toBe(429);
     for (let i = 0; i < 40; i++)
@@ -1637,7 +1637,7 @@ describe("transfer-routes: hub-computed destinations", () => {
       (await sessionPost(setup(), "destinations", {}, "other")).status,
     ).toBe(404);
     const env = setup();
-    for (let i = 0; i < 20; i++)
+    for (let i = 0; i < 200; i++)
       expect((await sessionPost(env, "destinations")).status).toBe(200);
     expect((await sessionPost(env, "destinations")).status).toBe(429);
   });

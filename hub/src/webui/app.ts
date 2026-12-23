@@ -527,10 +527,13 @@ function createDashboard(root: HTMLElement): void {
     const response = await fetch(path, init);
     const body = await response.json().catch(() => ({}));
     if (!response.ok)
-      throw new Error(
-        typeof body.error === "string"
-          ? body.error
-          : `Request failed (${response.status})`,
+      throw Object.assign(
+        new Error(
+          typeof body.error === "string"
+            ? body.error
+            : `Request failed (${response.status})`,
+        ),
+        { status: response.status },
       );
     return body as T;
   }
@@ -586,7 +589,16 @@ function createDashboard(root: HTMLElement): void {
             showStatus((error as Error).message, "warning"),
           );
         } catch (error) {
-          showStatus(`${host.hostId}: ${(error as Error).message}`, "warning");
+          // A rate-limited listing is retried by the next poll.
+          const retried =
+            error instanceof Error &&
+            "status" in error &&
+            error.status === 429;
+          if (!retried)
+            showStatus(
+              `${host.hostId}: ${(error as Error).message}`,
+              "warning",
+            );
         }
         settledHosts.add(host.hostId);
         if (settledHosts.size < state.hosts.length) apply();

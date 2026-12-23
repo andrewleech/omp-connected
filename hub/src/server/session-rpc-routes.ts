@@ -126,7 +126,7 @@ export function sessionRpcRoutes(
 ) {
   const rpcTimeoutMs = options.rpcTimeoutMs ?? RPC_TIMEOUT_MS;
   const maxUploadBytes = options.maxUploadBytes ?? MAX_UPLOAD_BYTES;
-  const controlLimiter = new RateLimiter({ max: 20, windowMs: 10_000 });
+  const controlLimiter = new RateLimiter({ max: 200, windowMs: 10_000 });
   const activeTransfers = new Map<string, number>();
 
   /** The agent id to call, or the 400/404/501 that stops the request. */
@@ -158,7 +158,7 @@ export function sessionRpcRoutes(
     set.headers["retry-after"] = "1";
     return fail(set, {
       status: 429,
-      error: "Rate limit: session controls (20 per 10s)",
+      error: "Rate limit: session controls (200 per 10s)",
     });
   }
 

@@ -159,7 +159,8 @@ async function run(target: ShareTarget): Promise<void> {
     } catch (error) {
       const status = (error as { status?: number }).status;
       if (status === 404) show("Host is not connected. Waiting…");
-      else if (!attached) show((error as Error).message, Boolean(target.cwd));
+      else if (status !== 429 && !attached)
+        show((error as Error).message, Boolean(target.cwd));
     }
   }
 

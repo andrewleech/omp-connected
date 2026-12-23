@@ -18,7 +18,7 @@ export function collabRpcRoutes(
   agentRegistry: AgentRegistry,
   groups?: SessionGroupStore,
 ) {
-  const collabLimiter = new RateLimiter({ max: 20, windowMs: 10_000 });
+  const collabLimiter = new RateLimiter({ max: 200, windowMs: 10_000 });
   let sequence = 0;
   const observed = new Map<string, number>();
 
@@ -34,7 +34,7 @@ export function collabRpcRoutes(
       if (!collabLimiter.allow(hostId)) {
         set.status = 429;
         set.headers["retry-after"] = "1";
-        return { error: "Rate limit: collab (20 per 10s)" };
+        return { error: "Rate limit: collab (200 per 10s)" };
       }
       const requestSequence = ++sequence;
       try {
@@ -121,7 +121,7 @@ export function collabRpcRoutes(
       if (!collabLimiter.allow(hostId)) {
         set.status = 429;
         set.headers["retry-after"] = "1";
-        return { error: "Rate limit: collab (20 per 10s)" };
+        return { error: "Rate limit: collab (200 per 10s)" };
       }
       try {
         const result = await agentRegistry.callOnHost(

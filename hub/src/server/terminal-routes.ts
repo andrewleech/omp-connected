@@ -63,7 +63,7 @@ export function terminalRoutes(
   allowedOrigins: string[] = [],
 ) {
   const tickets = new Map<string, Ticket>();
-  const limiter = new RateLimiter({ max: 20, windowMs: 10_000 });
+  const limiter = new RateLimiter({ max: 200, windowMs: 10_000 });
   const byAgent = new Map<string, number>();
   const urlFor = (origin: string, path: string) => {
     const url = new URL(origin);

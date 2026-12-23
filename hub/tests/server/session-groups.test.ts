@@ -249,10 +249,11 @@ test("a failed write answers 500 and keeps the previous groups", async () => {
 test("group changes are rate limited", async () => {
   const app = sessionGroupRoutes(new SessionGroupStore(dir));
   const statuses: number[] = [];
-  for (let index = 0; index < 31; index++)
+  // Refused writes count too, so the loop can pass the 100-group maximum.
+  for (let index = 0; index < 301; index++)
     statuses.push((await call(app, post("", { name: `G${index}` }))).status);
-  expect(statuses.slice(0, 30).every((status) => status === 200)).toBe(true);
-  expect(statuses[30]).toBe(429);
+  expect(statuses.slice(0, 300)).not.toContain(429);
+  expect(statuses[300]).toBe(429);
 });
 
 test("every change pushes the full list to dashboard sockets", async () => {

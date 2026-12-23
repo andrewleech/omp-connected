@@ -358,7 +358,7 @@ export function transferRoutes(
   const putSlots = new PutSlots();
   const helperSlots = new HelperSlots(options.maxHelperPerHost);
   // Dashboard mutations only; worker routes are not limited.
-  const limiter = new RateLimiter({ max: 20, windowMs: 10_000 });
+  const limiter = new RateLimiter({ max: 200, windowMs: 10_000 });
 
   function fail(
     set: Context["set"],

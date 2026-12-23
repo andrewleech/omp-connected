@@ -20,10 +20,18 @@ const HTTP_ERRORS: Record<number, number> = {
 };
 
 export function hostSessionRoutes(registry: AgentRegistry) {
-  const sessionLimiter = new RateLimiter({ max: 20, windowMs: 10_000 });
-  const folderLimiter = new RateLimiter({ max: 60, windowMs: 10_000 });
+  // Starting a session launches an OMP process; everything else is a read or
+  // a mkdir.
+  const startLimiter = new RateLimiter({ max: 20, windowMs: 10_000 });
+  const readLimiter = new RateLimiter({ max: 600, windowMs: 10_000 });
 
-  async function call<M extends "host.sessions.list" | "host.sessions.start" | "host.folders.list" | "host.folders.mkdir">(
+  async function call<
+    M extends
+      | "host.sessions.list"
+      | "host.sessions.start"
+      | "host.folders.list"
+      | "host.folders.mkdir",
+  >(
     hostId: string,
     method: M,
     params: HostMethodParams[M],
@@ -48,13 +56,15 @@ export function hostSessionRoutes(registry: AgentRegistry) {
               : "Restart an OMP session on this host to enable dashboard session launching.",
       };
     }
-    const isFolderRequest = feature === HOST_FOLDERS_FEATURE;
-    if (!(isFolderRequest ? folderLimiter : sessionLimiter).allow(hostId)) {
+    const isStart = method === "host.sessions.start";
+    if (!(isStart ? startLimiter : readLimiter).allow(hostId)) {
       set.status = 429;
       set.headers["retry-after"] = "1";
-      return { error: isFolderRequest
-        ? "Rate limit: host folder requests (60 per 10s)"
-        : "Rate limit: host session requests (20 per 10s)" };
+      return {
+        error: isStart
+          ? "Rate limit: host session launches (20 per 10s)"
+          : "Rate limit: host requests (600 per 10s)",
+      };
     }
     try {
       return await registry.callOnHost(
@@ -83,17 +93,34 @@ export function hostSessionRoutes(registry: AgentRegistry) {
         set.status = 400;
         return { error: "Provide a valid folder path." };
       }
-      return call(params.id, "host.folders.list", { path }, set, HOST_FOLDERS_FEATURE);
+      return call(
+        params.id,
+        "host.folders.list",
+        { path },
+        set,
+        HOST_FOLDERS_FEATURE,
+      );
     })
     .post("/:id/folders", ({ params, body, set }) => {
-      const value = body && typeof body === "object" && !Array.isArray(body)
-        ? (body as Record<string, unknown>)
-        : undefined;
-      if (typeof value?.path !== "string" || !value.path || value.path.includes("\0")) {
+      const value =
+        body && typeof body === "object" && !Array.isArray(body)
+          ? (body as Record<string, unknown>)
+          : undefined;
+      if (
+        typeof value?.path !== "string" ||
+        !value.path ||
+        value.path.includes("\0")
+      ) {
         set.status = 400;
         return { error: "Provide a valid folder path." };
       }
-      return call(params.id, "host.folders.mkdir", { path: value.path }, set, HOST_FOLDERS_FEATURE);
+      return call(
+        params.id,
+        "host.folders.mkdir",
+        { path: value.path },
+        set,
+        HOST_FOLDERS_FEATURE,
+      );
     })
     .get("/:id/session-history", ({ params, set }) =>
       call(params.id, "host.sessions.list", {}, set),
