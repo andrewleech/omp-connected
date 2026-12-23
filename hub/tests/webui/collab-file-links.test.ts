@@ -4,14 +4,11 @@ import {
   collabFilePathFromHref,
 } from "@/webui/lib/collab-frame";
 
-const page = "https://hub.example/collab/#relay-capability";
-
 describe("collabFilePathFromHref", () => {
   test("maps relative guest links to session-relative paths", () => {
     expect(
       collabFilePathFromHref(
         "cve-backfill/owner-review/2025-10-05_2026-10-05/review.html",
-        page,
       ),
     ).toBe("cve-backfill/owner-review/2025-10-05_2026-10-05/review.html");
   });
@@ -36,15 +33,10 @@ describe("collabFilePathFromHref", () => {
         onClick = listener as (event: MouseEvent) => void;
       },
       defaultView: { Element: Target },
-      location: { href: page },
     } as unknown as Document;
-    attachCollabFileLinks(
-      doc,
-      (path) => {
-        opened = path;
-      },
-      () => undefined,
-    );
+    attachCollabFileLinks(doc, (path) => {
+      opened = path;
+    });
 
     const event: { defaultPrevented: boolean } & Record<string, unknown> = {
       target: new Target(),
@@ -63,39 +55,23 @@ describe("collabFilePathFromHref", () => {
   });
 
   test("decodes URL-escaped path names", () => {
-    expect(collabFilePathFromHref("reports/review%20copy.html", page)).toBe(
+    expect(collabFilePathFromHref("reports/review%20copy.html")).toBe(
       "reports/review copy.html",
     );
   });
 
-  test("maps absolute paths under the session folder", () => {
-    const cwd = "/home/user/project";
-    expect(
-      collabFilePathFromHref("/home/user/project/erp/a%20b.md", page, cwd),
-    ).toBe("erp/a b.md");
-    expect(
-      collabFilePathFromHref("/home/user/project-2/a.md", page, cwd),
-    ).toBeNull();
-    expect(
-      collabFilePathFromHref("/home/user/project/../secret", page, cwd),
-    ).toBeNull();
-    expect(collabFilePathFromHref("/home/user/a.md", page)).toBeNull();
+  test("keeps absolute, home and parent paths for the host to resolve", () => {
+    for (const path of ["/home/user/a.md", "~/a.md", "../other/a.md"])
+      expect(collabFilePathFromHref(path)).toBe(path);
   });
 
-  test("leaves external links, fragments and other hub paths alone", () => {
+  test("leaves external links, fragments and hub routes alone", () => {
     expect(
-      collabFilePathFromHref("https://example.com/review.html", page),
+      collabFilePathFromHref("https://example.com/review.html"),
     ).toBeNull();
-    expect(collabFilePathFromHref("#summary", page)).toBeNull();
-    expect(
-      collabFilePathFromHref("/api/hosts/h/sessions/s/files", page),
-    ).toBeNull();
-  });
-
-  test("rejects paths that escape the session folder or have invalid escapes", () => {
-    expect(collabFilePathFromHref("../private.txt", page)).toBeNull();
-    expect(collabFilePathFromHref("%2e%2e%2fprivate.txt", page)).toBeNull();
-    expect(collabFilePathFromHref("%2fetc/passwd", page)).toBeNull();
-    expect(collabFilePathFromHref("reports/%E0%A4%A.html", page)).toBeNull();
+    expect(collabFilePathFromHref("//example.com/review.html")).toBeNull();
+    expect(collabFilePathFromHref("#summary")).toBeNull();
+    expect(collabFilePathFromHref("/api/hosts/h/sessions/s/files")).toBeNull();
+    expect(collabFilePathFromHref("reports/%E0%A4%A.html")).toBeNull();
   });
 });

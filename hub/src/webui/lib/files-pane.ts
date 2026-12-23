@@ -1,5 +1,5 @@
-// The inspector's Files tab: browse, download, preview and upload files in
-// the selected session's working directory.
+// The inspector's Files tab: browse, download, preview and upload files on the
+// selected session's host, starting in its working directory.
 //
 // Like the Session tab, the pane is one persistent element tree that the
 // dashboard re-attaches on each render. The listing is rebuilt only when a
@@ -13,14 +13,16 @@ import {
   entryTarget,
   folderNameError,
   formatBytes,
+  isHostPath,
   isPreviewableImage,
   joinPath,
-  normalisePath,
+  sessionPath,
 } from "./file-paths";
 import { opensInViewer } from "./file-view";
 import { FileViewer } from "./file-viewer";
 import {
   ApiError,
+  FILES_HOST_PATHS_FEATURE,
   FILES_TEMP_UPLOAD_FEATURE,
   type FileEntry,
   type FileListing,
@@ -104,6 +106,10 @@ export class FilesPane {
   readonly #refreshButton: HTMLButtonElement;
   readonly #fileInput: HTMLInputElement;
   readonly #crumbs: HTMLElement;
+  readonly #crumbNav: HTMLElement;
+  readonly #editPath: HTMLButtonElement;
+  readonly #pathForm: HTMLFormElement;
+  readonly #pathInput: HTMLInputElement;
   readonly #errorLine: HTMLElement;
   readonly #list: HTMLElement;
   readonly #previewFigure: HTMLElement;
@@ -157,9 +163,39 @@ export class FilesPane {
     );
 
     this.#crumbs = el("ol", { className: "breadcrumb" });
-    const crumbNav = el("nav");
-    crumbNav.setAttribute("aria-label", "Folder");
-    crumbNav.append(this.#crumbs);
+    this.#crumbNav = el("nav");
+    this.#crumbNav.setAttribute("aria-label", "Folder");
+    this.#editPath = button("Edit path", "small");
+    this.#editPath.addEventListener("click", () => {
+      const cwd = this.#cwd();
+      this.#pathInput.value = cwd ? absolutePath(cwd, this.#path) : this.#path;
+      this.#setPathEditing(true);
+      this.#pathInput.select();
+    });
+    this.#crumbNav.append(this.#crumbs, this.#editPath);
+    this.#pathForm = document.createElement("form");
+    this.#pathForm.className = "path-form";
+    this.#pathForm.hidden = true;
+    this.#pathInput = document.createElement("input");
+    this.#pathInput.type = "text";
+    this.#pathInput.spellcheck = false;
+    this.#pathInput.autocapitalize = "off";
+    this.#pathInput.setAttribute("aria-label", "Path on the host");
+    this.#pathInput.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      this.#setPathEditing(false);
+    });
+    const go = button("Go", "small");
+    go.type = "submit";
+    const cancelPath = button("Cancel", "small");
+    cancelPath.addEventListener("click", () => this.#setPathEditing(false));
+    this.#pathForm.append(this.#pathInput, go, cancelPath);
+    this.#pathForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      this.#setPathEditing(false);
+      void this.load(this.#pathInput.value.trim(), true);
+    });
     this.#errorLine = el("p", { className: "pane-note error" });
     this.#errorLine.setAttribute("role", "alert");
     this.#list = el("ul", { className: "file-list" });
@@ -202,7 +238,8 @@ export class FilesPane {
     this.#browser = el("div", { className: "files-browser" });
     this.#browser.append(
       toolbar,
-      crumbNav,
+      this.#crumbNav,
+      this.#pathForm,
       this.#errorLine,
       this.#list,
       this.#previewFigure,
@@ -252,6 +289,7 @@ export class FilesPane {
       this.#error = null;
       this.#blocked = null;
       this.#preview = null;
+      this.#setPathEditing(false);
       this.#render();
       this.#renderUploads();
       if (this.#active) void this.load("");
@@ -269,7 +307,7 @@ export class FilesPane {
     if (active) void this.load(this.#path);
   }
 
-  /** Opens a session-relative file link from the embedded Collab transcript. */
+  /** Opens a file named by a transcript link or a listing row. */
   openFilePath(path: string): void {
     const session = this.#session;
     if (!session || !supportsSessionV1(session)) {
@@ -279,20 +317,19 @@ export class FilesPane {
       );
       return;
     }
+    const target = sessionPath(path, this.#cwd());
     if (
-      path.startsWith("/") ||
-      path.includes("\0") ||
-      path.split("/").some((segment) => segment === "..")
+      isHostPath(target) &&
+      !session.features?.includes(FILES_HOST_PATHS_FEATURE)
     ) {
       this.#host.showStatus(
-        "File link is outside the session folder.",
+        "Files outside the session folder need the updated extension; restart this session",
         "warning",
       );
       return;
     }
-    const target = normalisePath(path);
     const name = target.split("/").pop();
-    if (!target || !name) {
+    if (!name) {
       this.#host.showStatus("File link does not name a file.", "warning");
       return;
     }
@@ -305,7 +342,8 @@ export class FilesPane {
     });
   }
 
-  async load(path: string): Promise<void> {
+  /** Lists `path`; with `openFiles`, a path naming a file opens it instead. */
+  async load(path: string, openFiles = false): Promise<void> {
     const session = this.#session;
     const key = this.#key;
     if (!session || !key) return;
@@ -314,7 +352,7 @@ export class FilesPane {
       this.#render();
       return;
     }
-    const target = normalisePath(path);
+    const target = sessionPath(path, this.#cwd());
     const ticket = this.#gate.begin(key);
     this.#loads += 1;
     this.#render();
@@ -327,6 +365,27 @@ export class FilesPane {
       this.#loads -= 1;
       if (!this.#gate.accept(ticket, this.#key)) return this.#render();
       const status = error instanceof ApiError ? error.status : 0;
+      const message = (error as Error).message;
+      if (
+        openFiles &&
+        status === 400 &&
+        message.endsWith("is not a directory")
+      ) {
+        this.#render();
+        return this.openFilePath(target);
+      }
+      // 403 is also a file permission error, which only fails this folder.
+      const viewOnly = status === 403 && message.includes("view-only");
+      // A folder that cannot be listed leaves the current one on screen.
+      if (
+        this.#listing &&
+        target !== this.#path &&
+        !viewOnly &&
+        status !== 501
+      ) {
+        this.#host.showStatus(message, "warning");
+        return this.#render();
+      }
       if (status === 404 && target !== "") {
         this.#host.showStatus(
           `${target} no longer exists; showing the session folder`,
@@ -335,20 +394,25 @@ export class FilesPane {
         return this.load("");
       }
       this.#listing = null;
-      if (status === 403) this.#blocked = "view-only";
+      if (viewOnly) this.#blocked = "view-only";
       else if (status === 501) this.#blocked = "unsupported";
-      else this.#error = (error as Error).message;
+      else this.#error = message;
       return this.#render();
     }
     this.#loads -= 1;
     if (!this.#gate.accept(ticket, this.#key)) return this.#render();
-    this.#listing = listing;
-    this.#path = listing.path;
+    this.#path = sessionPath(listing.path, this.#cwd());
+    this.#listing = { ...listing, path: this.#path };
     this.#error = null;
     this.#blocked = null;
     if (this.#preview && !this.#preview.startsWith(joinPath(this.#path, "")))
       this.#preview = null;
     this.#render();
+  }
+
+  #setPathEditing(editing: boolean): void {
+    this.#pathForm.hidden = !editing;
+    this.#crumbNav.hidden = editing;
   }
 
   #apiBase(session: CollabSession): string {
@@ -382,6 +446,11 @@ export class FilesPane {
     const canWrite = this.#canWrite();
     this.#uploadButton.disabled = !canWrite;
     this.#mkdirButton.disabled = !canWrite;
+    const hostPaths = session.features?.includes(FILES_HOST_PATHS_FEATURE);
+    this.#editPath.disabled = !hostPaths;
+    this.#editPath.title = hostPaths
+      ? "Go to any path on the host"
+      : "Needs the updated extension; restart this session";
     this.#list.setAttribute("aria-busy", String(this.#loads > 0));
     this.#errorLine.hidden = !this.#error;
     this.#errorLine.textContent = this.#error ?? "";

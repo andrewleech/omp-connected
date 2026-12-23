@@ -139,8 +139,9 @@ export interface ImageSource {
 
 /**
  * Resolves `href` against `dir` the way a browser would for a relative URL,
- * returning the session-root-relative path, or null when it is absolute,
- * protocol-relative, or climbs out of the root.
+ * returning a path in the same form as `dir` (session-root-relative or
+ * absolute), or null when `href` has a scheme, is protocol-relative, or climbs
+ * above the start of `dir`.
  */
 export function resolveRelative(dir: string, href: string): string | null {
   if (/^[a-z][a-z0-9+.-]*:/i.test(href) || href.startsWith("//")) return null;
@@ -164,7 +165,8 @@ export function resolveRelative(dir: string, href: string): string | null {
       segments.push(segment);
     }
   }
-  return segments.length ? joinPath("", segments.join("/")) : null;
+  if (!segments.length) return null;
+  return joinPath(dir.startsWith("/") ? "/" : "", segments.join("/"));
 }
 
 /** A complete, self-contained document for the rendered view of Markdown. */

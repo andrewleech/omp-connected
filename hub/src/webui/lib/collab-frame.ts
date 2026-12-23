@@ -34,53 +34,23 @@ html, body { overscroll-behavior-y: auto; touch-action: pan-x pan-y; }
 `;
 
 /**
- * Maps a same-origin guest link to a path in the session's file API: relative
- * links, and absolute file paths under the session's `cwd`.
+ * The file a guest link names, for the session's file API: any link without a
+ * scheme is a path, apart from the hub's own routes.
  */
-export function collabFilePathFromHref(
-  href: string,
-  pageUrl: string,
-  cwd?: string,
-): string | null {
-  if (!href || href.startsWith("#") || href.startsWith("//")) return null;
-  let page: URL;
-  let target: URL;
-  try {
-    page = new URL(pageUrl);
-    target = new URL(href, page);
-  } catch {
-    return null;
-  }
-  const prefix = "/collab/";
-  if (page.pathname !== prefix || target.origin !== page.origin) return null;
+export function collabFilePathFromHref(href: string): string | null {
+  if (/^([a-z][a-z0-9+.-]*:|\/\/|\/(api|collab)\/)/i.test(href)) return null;
   let path: string;
   try {
-    path = decodeURIComponent(target.pathname);
+    path = decodeURIComponent(href.split(/[?#]/, 1)[0] ?? "");
   } catch {
     return null;
   }
-  const root = cwd ? `${cwd.replace(/\/+$/, "")}/` : null;
-  if (root && href.startsWith("/") && path.startsWith(root))
-    path = path.slice(root.length);
-  else if (path.startsWith(prefix)) path = path.slice(prefix.length);
-  else return null;
-  const segments = path.split("/");
-  if (
-    !path ||
-    path.startsWith("/") ||
-    path.includes("\0") ||
-    segments.some(
-      (segment) => segment === "" || segment === "." || segment === "..",
-    )
-  )
-    return null;
-  return path;
+  return path && !path.includes("\0") ? path : null;
 }
 
 export function attachCollabFileLinks(
   doc: Document,
   openFile: (path: string) => void,
-  cwd: () => string | undefined,
 ): void {
   doc.addEventListener(
     "click",
@@ -97,11 +67,7 @@ export function attachCollabFileLinks(
         event.shiftKey
       )
         return;
-      const path = collabFilePathFromHref(
-        anchor.getAttribute("href") ?? "",
-        doc.location.href,
-        cwd(),
-      );
+      const path = collabFilePathFromHref(anchor.getAttribute("href") ?? "");
       if (path === null) return;
       event.preventDefault();
       openFile(path);

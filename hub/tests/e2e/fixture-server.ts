@@ -36,6 +36,7 @@ const sessions = {
       "session.refresh_models.v1",
       "session.todos.v1",
       "files.temp_upload.v1",
+      "files.host_paths.v1",
       "session.auth.v1",
       "session.transfer.v1",
     ],

@@ -45,6 +45,8 @@ export const AUTH_FEATURE = "session.auth.v1";
 const MCP_LOGIN_PREFIX = "mcp:";
 /** Advertised by sessions that support uploads to the host temp directory. */
 export const FILES_TEMP_UPLOAD_FEATURE = "files.temp_upload.v1";
+/** Advertised by sessions whose `files.*` methods accept paths outside the session root. */
+export const FILES_HOST_PATHS_FEATURE = "files.host_paths.v1";
 /** Advertised when the send worker is installed. */
 export const TRANSFER_FEATURE = "session.transfer.v1";
 /** Advertised by sessions of a host that can receive transfers; they serve

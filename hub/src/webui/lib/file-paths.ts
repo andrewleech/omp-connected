@@ -1,19 +1,46 @@
 // Pure path and formatting helpers for the Files inspector tab. Paths are
-// POSIX and relative to the session root; "" is the root itself.
+// POSIX: relative to the session root ("" is the root itself), or absolute /
+// `~/` for files elsewhere on the host.
 
 import type { FileEntry } from "./session-api";
 
-/** Drops empty and "." segments and surrounding slashes. */
+/** Drops empty and "." segments and trailing slashes; keeps a leading slash. */
 export function normalisePath(path: string): string {
-  return path
+  const relative = path
     .split("/")
     .filter((segment) => segment !== "" && segment !== ".")
     .join("/");
+  return path.startsWith("/") ? `/${relative}` : relative;
 }
 
 export function joinPath(dir: string, name: string): string {
   const base = normalisePath(dir);
-  return base ? `${base}/${name}` : name;
+  return base ? `${base.replace(/\/$/, "")}/${name}` : name;
+}
+
+/** Whether a `sessionPath` result lies outside the session folder. */
+export function isHostPath(path: string): boolean {
+  return /^(\/|~(\/|$)|\.\.(\/|$))/.test(path);
+}
+
+/**
+ * `path` as the Files tab addresses it: relative when it is inside `cwd`,
+ * absolute when it is elsewhere. `~/` paths are left for the host to expand.
+ */
+export function sessionPath(path: string, cwd: string): string {
+  const clean = normalisePath(path);
+  if (!cwd || clean === "~" || clean.startsWith("~/")) return clean;
+  const segments: string[] = [];
+  const full = clean.startsWith("/") ? clean : `${cwd}/${clean}`;
+  for (const segment of full.split("/")) {
+    if (segment === "..") segments.pop();
+    else if (segment && segment !== ".") segments.push(segment);
+  }
+  const absolute = `/${segments.join("/")}`;
+  const root = normalisePath(cwd);
+  if (absolute === root) return "";
+  const prefix = `${root.replace(/\/$/, "")}/`;
+  return absolute.startsWith(prefix) ? absolute.slice(prefix.length) : absolute;
 }
 
 export interface Crumb {
@@ -23,17 +50,20 @@ export interface Crumb {
 
 /**
  * Breadcrumb trail from the root, which is labelled with the cwd basename
- * (or "/" for a filesystem-root cwd, "root" when the cwd is unknown).
+ * (or "/" for a filesystem-root cwd, "root" when the cwd is unknown). An
+ * absolute `path` is trailed from the filesystem root instead.
  */
 export function breadcrumbs(cwd: string | undefined, path: string): Crumb[] {
-  const rootLabel =
-    cwd === undefined || cwd === ""
+  const absolute = path.startsWith("/");
+  const rootLabel = absolute
+    ? "/"
+    : cwd === undefined || cwd === ""
       ? "root"
       : (cwd.split("/").filter(Boolean).pop() ?? "/");
-  const trail: Crumb[] = [{ label: rootLabel, path: "" }];
-  let current = "";
+  let current = absolute ? "/" : "";
+  const trail: Crumb[] = [{ label: rootLabel, path: current }];
   for (const segment of normalisePath(path).split("/").filter(Boolean)) {
-    current = current ? `${current}/${segment}` : segment;
+    current = joinPath(current, segment);
     trail.push({ label: segment, path: current });
   }
   return trail;
@@ -42,6 +72,7 @@ export function breadcrumbs(cwd: string | undefined, path: string): Crumb[] {
 export function absolutePath(cwd: string, path: string): string {
   const relative = normalisePath(path);
   if (!relative) return cwd;
+  if (relative.startsWith("/") || relative.startsWith("~/")) return relative;
   return `${cwd.replace(/\/+$/, "")}/${relative}`;
 }
 

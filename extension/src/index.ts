@@ -15,6 +15,7 @@ import {
 	createSessionRpc,
 	EXIT_FEATURE,
 	FILES_TEMP_UPLOAD_FEATURE,
+	FILES_HOST_PATHS_FEATURE,
 	AUTH_FEATURE,
 	AGENT_ROLES_FEATURE,
 	MODEL_ROLES_FEATURE,
@@ -292,6 +293,7 @@ export function registerOmpConnected(pi: ExtensionAPI): void {
 						features: [
 							SESSION_FEATURE,
 							FILES_TEMP_UPLOAD_FEATURE,
+							FILES_HOST_PATHS_FEATURE,
 							SCHEDULE_FEATURE,
 							EXIT_FEATURE,
 							SESSION_FORK_FEATURE,

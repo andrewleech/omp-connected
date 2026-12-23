@@ -1,7 +1,7 @@
-// `files.*` requests pushed by omp-hub: browse and download inside the
-// session's root directory, and upload inside that root or the host temp
-// directory. Every path is POSIX and relative to its selected root; realpath
-// checks prevent symlinks from escaping that root.
+// `files.*` requests pushed by omp-hub: browse, download and upload files on
+// the session's host. Paths are POSIX: relative ones start at the session's
+// root directory (or the host temp directory for temp uploads), and absolute
+// or `~/` ones name any file the session's user can reach.
 
 import { constants, type Stats } from "node:fs";
 import * as fs from "node:fs/promises";
@@ -24,7 +24,7 @@ export interface FileEntry {
 	type: EntryType;
 	size: number;
 	mtimeMs: number;
-	/** What a symlink resolves to; present only when it resolves inside the root. */
+	/** What a symlink resolves to; absent when it resolves to nothing usable. */
 	target?: "file" | "dir";
 }
 
@@ -118,28 +118,16 @@ function uploadIdParam(value: unknown): string {
 }
 
 /**
- * Validates a request path and returns it normalised: `""` for the selected
- * root, otherwise a relative POSIX path without `.` segments. Rejects
- * non-strings, NUL bytes, absolute paths, empty segments (e.g. a trailing
- * slash) and anything that climbs above the root lexically. Symlink escapes
- * are caught later, when the path is resolved.
+ * Validates a request path and returns it normalised: `""` for the session
+ * root, otherwise a POSIX path without `.` segments or a trailing slash, with
+ * `~` expanded to the home directory.
  */
-export function normalizeRelPath(value: unknown): string {
+export function normalizeFilePath(value: unknown): string {
 	if (typeof value !== "string") throw invalid("path must be a string");
 	if (value.includes("\0")) throw invalid("path contains a NUL byte");
-	if (value.startsWith("/")) throw invalid("path must be relative to its destination root");
-	if (path.sep === "\\" && /[\\:]/.test(value)) {
-		throw invalid("path must use relative POSIX segments");
-	}
-	const normalised = path.posix.normalize(value === "" ? "." : value);
-	if (normalised === ".") return "";
-	if (normalised === ".." || normalised.startsWith("../")) {
-		throw new RpcError(RpcCode.Forbidden, "path is outside the destination root");
-	}
-	if (normalised.split("/").some((segment) => segment === "" || segment === ".")) {
-		throw invalid("path has an empty segment");
-	}
-	return normalised;
+	const expanded = value === "~" || value.startsWith("~/") ? `${os.homedir()}${value.slice(1)}` : value;
+	const normalised = path.posix.normalize(expanded === "" ? "." : expanded).replace(/(?<=.)\/+$/, "");
+	return normalised === "." ? "" : normalised;
 }
 
 type UploadDestination = "root" | "temp";
@@ -148,6 +136,13 @@ function uploadDestination(value: unknown): UploadDestination {
 	if (value === undefined) return "root";
 	if (value === "temp") return value;
 	throw invalid("destination must be 'temp'");
+}
+
+/** A temp upload stays inside the temp directory. */
+function checkTempPath(rel: string): void {
+	if (path.isAbsolute(rel) || rel === ".." || rel.startsWith("../")) {
+		throw new RpcError(RpcCode.Forbidden, "path is outside the temp directory");
+	}
 }
 
 function tempName(name: string, uploadId: string): string {
@@ -174,17 +169,9 @@ export class FileService {
 		return this.#uploads.size;
 	}
 
-	#insideRoot(real: string, root: string): boolean {
-		return real === root || real.startsWith(root.endsWith(path.sep) ? root : `${root}${path.sep}`);
-	}
-
-	/** Realpath of an existing `rel`, refused when it resolves outside `root`. */
+	/** Realpath of an existing `rel`, resolved against `root`. */
 	async #resolveExistingAt(root: string, rel: string): Promise<string> {
-		const real = await attempt(rel, () => fs.realpath(path.join(root, rel)));
-		if (!this.#insideRoot(real, root)) {
-			throw new RpcError(RpcCode.Forbidden, `${describe(rel)} resolves outside its destination root`);
-		}
-		return real;
+		return attempt(rel, () => fs.realpath(path.resolve(root, rel)));
 	}
 
 	async #resolveExisting(rel: string): Promise<string> {
@@ -192,9 +179,9 @@ export class FileService {
 	}
 
 	/** For a path that need not exist yet: the realpath of its parent
-	 *  directory (which must exist inside `root`) and its final name. */
+	 *  directory (which must exist) and its final name. */
 	async #resolveParentAt(root: string, rel: string): Promise<{ dir: string; name: string }> {
-		if (rel === "") throw invalid("the destination root is not a valid target");
+		if (rel === "" || rel === "/") throw invalid("a root directory is not a valid target");
 		const parentRel = path.posix.dirname(rel);
 		const parent = parentRel === "." ? "" : parentRel;
 		let dir: string;
@@ -216,7 +203,7 @@ export class FileService {
 	}
 
 	async list(params: unknown): Promise<{ path: string; entries: FileEntry[] }> {
-		const rel = normalizeRelPath(paramsRecord(params).path);
+		const rel = normalizeFilePath(paramsRecord(params).path);
 		const real = await this.#resolveExisting(rel);
 		const stats = await attempt(rel, () => fs.stat(real));
 		if (!stats.isDirectory()) throw invalid(`${describe(rel)} is not a directory`);
@@ -246,7 +233,6 @@ export class FileService {
 		if (entry.type !== "symlink") return entry;
 		try {
 			const real = await fs.realpath(full);
-			if (!this.#insideRoot(real, this.root)) return entry;
 			const target = await fs.stat(real);
 			const targetType = typeOf(target);
 			if (targetType !== "file" && targetType !== "dir") return entry;
@@ -260,16 +246,16 @@ export class FileService {
 	 *  `size` and `mtimeMs` come from what it resolves to, which is what
 	 *  `files.read` compares its `expect` against. */
 	async stat(params: unknown): Promise<{ path: string; type: EntryType; size: number; mtimeMs: number }> {
-		const rel = normalizeRelPath(paramsRecord(params).path);
+		const rel = normalizeFilePath(paramsRecord(params).path);
 		const real = await this.#resolveExisting(rel);
-		const own = await attempt(rel, () => fs.lstat(path.join(this.root, rel)));
+		const own = await attempt(rel, () => fs.lstat(path.resolve(this.root, rel)));
 		const resolved = await attempt(rel, () => fs.stat(real));
 		return { path: rel, type: typeOf(own), size: resolved.size, mtimeMs: resolved.mtimeMs };
 	}
 
 	async read(params: unknown): Promise<{ data: string; size: number; mtimeMs: number; eof: boolean }> {
 		const p = paramsRecord(params);
-		const rel = normalizeRelPath(p.path);
+		const rel = normalizeFilePath(p.path);
 		const offset = nonNegativeInteger(p.offset, "offset");
 		const length = nonNegativeInteger(p.length, "length");
 		if (length > MAX_CHUNK_BYTES) throw invalid(`length must be at most ${MAX_CHUNK_BYTES}`);
@@ -333,8 +319,9 @@ export class FileService {
 
 	async write(params: unknown): Promise<{ ok: true; path: string; size: number }> {
 		const p = paramsRecord(params);
-		const rel = normalizeRelPath(p.path);
+		const rel = normalizeFilePath(p.path);
 		const destination = uploadDestination(p.destination);
+		if (destination === "temp") checkTempPath(rel);
 		const root = destination === "temp" ? await fs.realpath(os.tmpdir()) : this.root;
 		const uploadId = uploadIdParam(p.uploadId);
 		const offset = nonNegativeInteger(p.offset, "offset");
@@ -395,7 +382,7 @@ export class FileService {
 			const size = offset + bytes.length;
 			if (!final) {
 				this.#armIdleTimer(uploadId, active);
-				return { ok: true, path: destination === "temp" ? path.join(root, rel) : rel, size };
+				return { ok: true, path: destination === "temp" ? path.resolve(root, rel) : rel, size };
 			}
 
 			let mode: number | undefined;
@@ -449,8 +436,9 @@ export class FileService {
 
 	async writeAbort(params: unknown): Promise<{ ok: true }> {
 		const p = paramsRecord(params);
-		const rel = normalizeRelPath(p.path);
+		const rel = normalizeFilePath(p.path);
 		const destination = uploadDestination(p.destination);
+		if (destination === "temp") checkTempPath(rel);
 		const root = destination === "temp" ? await fs.realpath(os.tmpdir()) : this.root;
 		const uploadId = uploadIdParam(p.uploadId);
 		const upload = this.#uploads.get(uploadId);
@@ -473,7 +461,7 @@ export class FileService {
 	}
 
 	async mkdir(params: unknown): Promise<{ ok: true }> {
-		const rel = normalizeRelPath(paramsRecord(params).path);
+		const rel = normalizeFilePath(paramsRecord(params).path);
 		const { dir, name } = await this.#resolveParent(rel);
 		await attempt(rel, () => fs.mkdir(path.join(dir, name)));
 		return { ok: true };

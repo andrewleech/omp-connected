@@ -383,7 +383,8 @@ export const AGENT_RPC_ERRORS = {
 // Session inspection and file transfer.
 // Server -> extension JSON-RPC requests sent to ONE agent connection (see
 // AgentRegistry.callOnAgent), served by extensions that advertise the
-// "session.v1" feature. Paths are POSIX, relative to the session root.
+// "session.v1" feature. Paths are POSIX, relative to the session root; files.*
+// paths may also be absolute with the "files.host_paths.v1" feature.
 // ---------------------------------------------------------------------------
 
 export const SESSION_FEATURE = "session.v1";

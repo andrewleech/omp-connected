@@ -332,7 +332,7 @@ export class FileViewer {
 
       this.#raw.textContent = text;
       const dir = target.path.includes("/")
-        ? target.path.slice(0, target.path.lastIndexOf("/"))
+        ? target.path.slice(0, target.path.lastIndexOf("/")) || "/"
         : "";
       if (this.#kind === "markdown") {
         this.#frame.srcdoc = await renderMarkdownDocument(

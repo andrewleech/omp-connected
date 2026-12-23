@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, jest, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { FileService, MAX_CHUNK_BYTES, normalizeRelPath } from "../../src/files-rpc.js";
+import { FileService, MAX_CHUNK_BYTES, normalizeFilePath } from "../../src/files-rpc.js";
 import { RpcCode } from "../../src/protocol.js";
 
 let base: string;
@@ -48,49 +48,38 @@ function chunk(
 	return service.write({ path: p, uploadId, offset, data: b64(text), final, overwrite, destination });
 }
 
-test("normalizeRelPath maps the root spellings to '' and folds inner dot segments", () => {
-	expect(normalizeRelPath("")).toBe("");
-	expect(normalizeRelPath(".")).toBe("");
-	expect(normalizeRelPath("./a/../b/c")).toBe("b/c");
+test("normalizeFilePath folds dot segments and trailing slashes and expands ~", () => {
+	expect(normalizeFilePath("")).toBe("");
+	expect(normalizeFilePath(".")).toBe("");
+	expect(normalizeFilePath("./a/../b/c/")).toBe("b/c");
+	expect(normalizeFilePath("/")).toBe("/");
+	expect(normalizeFilePath("~/a")).toBe(path.join(os.homedir(), "a"));
 });
 
-test("normalizeRelPath rejects absolute paths, NUL bytes, trailing slashes and non-strings as invalid", async () => {
-	for (const bad of ["/etc/passwd", "a\0b", "a/", 42, undefined]) {
-		expect(await rpcCode(() => normalizeRelPath(bad))).toBe(RpcCode.Invalid);
+test("normalizeFilePath rejects NUL bytes and non-strings as invalid", async () => {
+	for (const bad of ["a\0b", 42, undefined]) {
+		expect(await rpcCode(() => normalizeFilePath(bad))).toBe(RpcCode.Invalid);
 	}
 });
 
-test("normalizeRelPath refuses paths that climb above the root", async () => {
-	for (const bad of ["..", "../outside", "a/../../outside"]) {
-		expect(await rpcCode(() => normalizeRelPath(bad))).toBe(RpcCode.Forbidden);
-	}
-});
-
-test("a symlink pointing outside the root cannot be listed, read, written through or created under", async () => {
+test("files outside the root are reachable by absolute path, parent path and symlink", async () => {
 	await fs.symlink(outside, path.join(root, "escape"));
-	await fs.symlink(path.join(outside, "secret.txt"), path.join(root, "secret-link"));
-
-	expect(await rpcCode(service.list({ path: "escape" }))).toBe(RpcCode.Forbidden);
-	expect(await rpcCode(service.stat({ path: "secret-link" }))).toBe(RpcCode.Forbidden);
-	expect(await rpcCode(service.read({ path: "escape/secret.txt", offset: 0, length: 10 }))).toBe(RpcCode.Forbidden);
-	expect(await rpcCode(service.read({ path: "secret-link", offset: 0, length: 10 }))).toBe(RpcCode.Forbidden);
-	expect(await rpcCode(chunk("escape/new.txt", "upload-01", 0, "x", true))).toBe(RpcCode.Forbidden);
-	expect(await rpcCode(service.mkdir({ path: "escape/newdir" }))).toBe(RpcCode.Forbidden);
-	expect(await fs.readdir(outside)).toEqual(["secret.txt"]);
-
-	// Listed, but without a target, because the target is outside the root.
+	for (const dir of [outside, "../outside", "escape"]) {
+		expect((await service.list({ path: dir })).entries.map((e) => e.name)).toContain("secret.txt");
+		expect((await service.stat({ path: `${dir}/secret.txt` })).size).toBe(6);
+	}
+	await chunk(path.join(outside, "new.txt"), "upload-01", 0, "x", true);
+	await service.mkdir({ path: path.join(outside, "newdir") });
+	expect((await fs.readdir(outside)).sort()).toEqual(["new.txt", "newdir", "secret.txt"]);
 	const listing = await service.list({ path: "" });
-	expect(listing.entries.find((e) => e.name === "escape")).toMatchObject({ type: "symlink" });
-	expect(listing.entries.find((e) => e.name === "escape")?.target).toBeUndefined();
+	expect(listing.entries.find((e) => e.name === "escape")?.target).toBe("dir");
 });
 
-test("a root reached through a symlinked cwd confines to the resolved directory", async () => {
+test("a root reached through a symlinked cwd resolves to the real directory", async () => {
 	const linkedRoot = path.join(base, "linked-root");
 	await fs.symlink(root, linkedRoot);
 	const linked = await FileService.open(linkedRoot);
 	expect(linked.root).toBe(root);
-	await fs.writeFile(path.join(root, "a.txt"), "hello");
-	expect((await linked.stat({ path: "a.txt" })).size).toBe(5);
 });
 
 test("list sorts directories and symlinks to directories first, then by name, and reports types", async () => {
