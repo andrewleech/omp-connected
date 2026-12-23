@@ -1617,7 +1617,11 @@ function createDashboard(root: HTMLElement): void {
           onError: (message) => showStatus(message, "warning"),
         });
       customizeCollabFrame(doc, localStorage);
-      attachCollabFileLinks(doc, (path) => filesPane.openFilePath(path));
+      attachCollabFileLinks(
+        doc,
+        (path) => filesPane.openFilePath(path),
+        () => (session && sessionPane.cwdFor(session)) ?? session?.cwd,
+      );
       attachEdgeSwipe(
         doc,
         edgeSwipeOptions(() => frame.getBoundingClientRect().left),

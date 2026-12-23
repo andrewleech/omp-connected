@@ -38,9 +38,13 @@ describe("collabFilePathFromHref", () => {
       defaultView: { Element: Target },
       location: { href: page },
     } as unknown as Document;
-    attachCollabFileLinks(doc, (path) => {
-      opened = path;
-    });
+    attachCollabFileLinks(
+      doc,
+      (path) => {
+        opened = path;
+      },
+      () => undefined,
+    );
 
     const event: { defaultPrevented: boolean } & Record<string, unknown> = {
       target: new Target(),
@@ -62,6 +66,20 @@ describe("collabFilePathFromHref", () => {
     expect(collabFilePathFromHref("reports/review%20copy.html", page)).toBe(
       "reports/review copy.html",
     );
+  });
+
+  test("maps absolute paths under the session folder", () => {
+    const cwd = "/home/user/project";
+    expect(
+      collabFilePathFromHref("/home/user/project/erp/a%20b.md", page, cwd),
+    ).toBe("erp/a b.md");
+    expect(
+      collabFilePathFromHref("/home/user/project-2/a.md", page, cwd),
+    ).toBeNull();
+    expect(
+      collabFilePathFromHref("/home/user/project/../secret", page, cwd),
+    ).toBeNull();
+    expect(collabFilePathFromHref("/home/user/a.md", page)).toBeNull();
   });
 
   test("leaves external links, fragments and other hub paths alone", () => {

@@ -33,10 +33,14 @@ html, body { overscroll-behavior-y: auto; touch-action: pan-x pan-y; }
 @media (prefers-color-scheme: dark) { :root:not([data-theme]) { --fg-faint: #9a9aa4; } }
 `;
 
-/** Maps a same-origin relative guest link to a path in the session's file API. */
+/**
+ * Maps a same-origin guest link to a path in the session's file API: relative
+ * links, and absolute file paths under the session's `cwd`.
+ */
 export function collabFilePathFromHref(
   href: string,
   pageUrl: string,
+  cwd?: string,
 ): string | null {
   if (!href || href.startsWith("#") || href.startsWith("//")) return null;
   let page: URL;
@@ -48,18 +52,18 @@ export function collabFilePathFromHref(
     return null;
   }
   const prefix = "/collab/";
-  if (
-    page.pathname !== prefix ||
-    target.origin !== page.origin ||
-    !target.pathname.startsWith(prefix)
-  )
-    return null;
+  if (page.pathname !== prefix || target.origin !== page.origin) return null;
   let path: string;
   try {
-    path = decodeURIComponent(target.pathname.slice(prefix.length));
+    path = decodeURIComponent(target.pathname);
   } catch {
     return null;
   }
+  const root = cwd ? `${cwd.replace(/\/+$/, "")}/` : null;
+  if (root && href.startsWith("/") && path.startsWith(root))
+    path = path.slice(root.length);
+  else if (path.startsWith(prefix)) path = path.slice(prefix.length);
+  else return null;
   const segments = path.split("/");
   if (
     !path ||
@@ -76,6 +80,7 @@ export function collabFilePathFromHref(
 export function attachCollabFileLinks(
   doc: Document,
   openFile: (path: string) => void,
+  cwd: () => string | undefined,
 ): void {
   doc.addEventListener(
     "click",
@@ -95,6 +100,7 @@ export function attachCollabFileLinks(
       const path = collabFilePathFromHref(
         anchor.getAttribute("href") ?? "",
         doc.location.href,
+        cwd(),
       );
       if (path === null) return;
       event.preventDefault();
