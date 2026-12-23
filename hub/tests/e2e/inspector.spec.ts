@@ -135,6 +135,7 @@ test("Files tab browses, uploads and asks before overwriting", async ({
   await expect(list.locator("[data-name]")).toHaveText([
     /docs/,
     /blob\.dat/,
+    /preview\.pdf/,
     /README\.md/,
     /run\.sh/,
   ]);

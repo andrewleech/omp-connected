@@ -289,6 +289,7 @@ export class FileViewer {
     this.#download.href = downloadUrl;
     this.#download.download = target.name;
     this.#kind = viewKind(target.name);
+    this.#modes.hidden = this.#kind === "text" || this.#kind === "pdf";
     this.#pdfZoom.hidden = this.#kind !== "pdf";
     this.#raw.textContent = "";
     this.#frame.removeAttribute("srcdoc");
