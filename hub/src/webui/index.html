@@ -223,8 +223,8 @@ button.small { font-size: .78rem; padding: .2rem .45rem; }button.danger { border
   .omp-shell[data-left-drawer-open="true"] .session-rail { transform: translateX(0); }
   .omp-shell[data-right-drawer-open="true"] .inspector { transform: translateX(0); }
   .drawer-header { display: flex; }
-  .inspector .tabs { gap: .2rem; }
-  .inspector .tabs button { font-size: .9rem; padding-inline: .05rem; }
+  .inspector .tabs { gap: .5rem; }
+  .inspector .tabs button { flex: 1 0 auto; font-size: clamp(.8rem, 3.8vw, 1rem); padding-inline: 0; }
   .drawer-backdrop { background: rgba(0,0,0,.58); border: 0; inset: 0; margin: 0; padding: 0; position: fixed; width: 100%; z-index: 5; }
   .drawer-backdrop[hidden] { display: none; }
   .terminal-dialog { border: 0; border-radius: 0; height: 100dvh; inset: 0; margin: 0; width: 100vw; }
